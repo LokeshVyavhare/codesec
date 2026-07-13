@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Sentinel — Source-Code Security Academy</title>
+  <meta name="description" content="A handbook and course on GitHub, source-code security and vulnerabilities — from first principles to real audits." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%235b9dff' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="assets/theme.css" />
+</head>
+<body data-page="dashboard">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <main id="main" class="page">
+    <section class="hero">
+      <div class="eyebrow">Source-Code Security · Handbook &amp; Course</div>
+      <h1>Read code the way an attacker does.</h1>
+      <p class="lead">A from-first-principles course and reference on GitHub security, the full vulnerability catalog, and how to actually run a source-code review — across web, mobile, desktop, hardware, algorithms, and agentic AI.</p>
+      <div class="btn-row" style="justify-content:center">
+        <a class="btn primary" id="start-btn" href="#">▶ Start the course</a>
+        <a class="btn" href="handbook.html">Browse the handbook</a>
+        <a class="btn" href="map.html">Open the map</a>
+      </div>
+    </section>
+
+    <div id="continue"></div>
+
+    <section id="overview">
+      <div class="section-head"><h2>Your progress</h2><span class="muted" id="ov-sub"></span></div>
+      <div class="stat-row" id="stats"></div>
+    </section>
+
+    <section>
+      <div class="section-head">
+        <h2>Entry points</h2>
+        <span class="muted">Three ways into the same material</span>
+      </div>
+      <div class="entry-grid">
+        <a class="entry" href="#" id="entry-course" style="--entry-c:#5b9dff">
+          <div class="e-icon">🎓</div><h3>Guided course</h3>
+          <p>A linear path from foundations to advanced review. Progress is tracked as you go.</p>
+        </a>
+        <a class="entry" href="handbook.html" style="--entry-c:#f2545b">
+          <div class="e-icon">📖</div><h3>Reference handbook</h3>
+          <p>Every weakness class, searchable and filterable by domain, CWE, and OWASP category.</p>
+        </a>
+        <a class="entry" href="map.html" style="--entry-c:#a78bfa">
+          <div class="e-icon">🌌</div><h3>Course map</h3>
+          <p>A zoomable deepfield view of the whole curriculum. Dive from domains to lessons.</p>
+        </a>
+        <a class="entry" href="checklists.html" style="--entry-c:#34d399">
+          <div class="e-icon">✅</div><h3>Audit checklists</h3>
+          <p>Copy-ready review checklists and tool playbooks to run against a real codebase.</p>
+        </a>
+      </div>
+    </section>
+
+    <section>
+      <div class="section-head">
+        <h2>The core path</h2>
+        <span class="muted">If you read nothing else, read these in order</span>
+      </div>
+      <div id="core-path"></div>
+    </section>
+
+    <section>
+      <div class="section-head">
+        <h2>All domains</h2>
+        <span class="muted" id="dom-sub"></span>
+      </div>
+      <div class="card-grid" id="domain-grid"></div>
+    </section>
+  </main>
+
+  <script src="assets/curriculum.js"></script>
+  <script src="assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="assets/app.js"></script>
+  <script>
+  document.addEventListener("sentinel:ready", function () {
+    var S = window.Sentinel, C = S.C, el = S.el;
+    var all = S.LESSONS, total = all.length;
+    var doneCount = all.filter(function (l) { return S.isDone(l.slug); }).length;
+
+    // start / resume
+    var last = S.lastVisited();
+    var firstSlug = C.corePath[0] || all[0].slug;
+    var startSlug = last && S.BY_SLUG[last.slug] ? last.slug : firstSlug;
+    ["start-btn", "entry-course"].forEach(function (id) {
+      var b = document.getElementById(id); if (b) b.setAttribute("href", S.href(startSlug));
+    });
+    document.getElementById("start-btn").textContent = last ? "▶ Resume the course" : "▶ Start the course";
+
+    // continue card
+    if (last && S.BY_SLUG[last.slug]) {
+      var l = S.BY_SLUG[last.slug];
+      var cont = el("a", { href: S.href(l.slug), "class": "continue-card", style: "--domain:" + l.domainColor + ";text-decoration:none;margin:8px 0 4px" }, [
+        el("div", { style: "font-size:1.6rem" }, ["↩"]),
+        el("div", { "class": "cc-body" }, [
+          el("div", { "class": "cc-k" }, ["Continue where you left off"]),
+          el("div", { "class": "cc-t" }, [l.title]),
+          el("div", { "class": "muted", style: "font-size:.85rem" }, [l.domainTitle + " · " + l.moduleTitle])
+        ]),
+        el("span", { "class": "btn" }, ["Open →"])
+      ]);
+      document.getElementById("continue").appendChild(cont);
+    }
+
+    // stats
+    var pct = total ? Math.round(doneCount / total * 100) : 0;
+    var stats = document.getElementById("stats");
+    [["Lessons", total], ["Domains", C.domains.length], ["Completed", doneCount + " · " + pct + "%"], ["Est. reading", Math.round(all.reduce(function (a, l) { return a + l.minutes; }, 0) / 60) + " h"]].forEach(function (s) {
+      stats.appendChild(el("div", { "class": "stat" }, [el("div", { "class": "n" }, [String(s[1])]), el("div", { "class": "l" }, [s[0]])]));
+    });
+    document.getElementById("ov-sub").textContent = doneCount + " of " + total + " lessons complete";
+
+    // core path
+    var cp = document.getElementById("core-path");
+    C.corePath.forEach(function (slug, i) {
+      var l = S.BY_SLUG[slug]; if (!l) return;
+      cp.appendChild(el("a", { href: S.href(slug), "class": "lesson-row" + (S.isDone(slug) ? " done" : "") }, [
+        el("span", { "class": "mono", style: "color:var(--text-mute);width:22px;text-align:right" }, [String(i + 1)]),
+        el("span", { "class": "lr-dom", style: "background:" + l.domainColor }),
+        el("span", { "class": "lr-body" }, [
+          el("span", { "class": "lr-t" }, [(S.isDone(slug) ? "✓ " : "") + l.title]),
+          el("span", { "class": "lr-s" }, [l.summary])
+        ]),
+        el("span", { "class": "lr-meta" }, [el("span", { "class": "badge diff-" + l.difficulty }, [l.difficulty]), el("span", { "class": "badge" }, [l.minutes + " min"])])
+      ]));
+    });
+
+    // domain grid
+    var grid = document.getElementById("domain-grid");
+    C.domains.forEach(function (d) {
+      var dp = S.domainProgress(d.id);
+      var lessons = d.modules.reduce(function (a, m) { return a + m.lessons.length; }, 0);
+      var first = d.modules[0].lessons[0];
+      grid.appendChild(el("a", { href: S.href(first.slug), "class": "domain-card", style: "--dc:" + d.color }, [
+        el("div", { "class": "dc-n" }, ["DOMAIN " + d.n]),
+        el("h3", {}, [d.title]),
+        el("p", {}, [d.subtitle]),
+        el("div", { "class": "progress-bar", style: "--dc:" + d.color }, [el("i", { style: "width:" + dp.pct + "%" })]),
+        el("div", { "class": "dc-foot" }, [
+          el("span", {}, [lessons + " lessons · " + d.modules.length + " modules"]),
+          el("span", {}, [dp.done + "/" + dp.total + " done"])
+        ])
+      ]));
+    });
+    document.getElementById("dom-sub").textContent = C.domains.length + " domains · " + total + " lessons";
+  });
+  </script>
+</body>
+</html>

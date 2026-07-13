@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Trust Boundaries, Attack Surface &amp; Sources → Sinks — Sentinel</title>
+  <meta name="description" content="The single most useful lens in code review: where untrusted data enters, where it does damage, and the boundary in between." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%235b9dff' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="trust-boundaries">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Trust Boundaries, Attack Surface &amp; Sources → Sinks</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Almost every vulnerability is the same shape:</strong> data you do not control (a <em>source</em>) reaches an operation that can do harm (a <em>sink</em>) without being made safe in between. The line the data crosses is a <em>trust boundary</em>. Learn to see those three things — boundary, source, sink — and most of the vulnerability catalog stops being a list of tricks and becomes one repeating pattern you can find on sight.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Every program runs on assumptions. "This string is a real email." "This ID belongs to the logged-in user." "This file path stays inside the uploads folder." A <strong>trust boundary</strong> is any point where data or control crosses from somewhere those assumptions hold into somewhere they do not — or the reverse. Code inside the boundary is trusted; anything arriving from outside is not, until you have checked it.</p>
+          <p>Two definitions do the heavy lifting for the rest of this course:</p>
+          <ul>
+            <li>A <strong>source</strong> is any place untrusted data enters your program: an HTTP query string, a request body, a header or cookie, a URL, an uploaded file's name and contents, a message off a queue, a row a <em>previous</em> request stored in the database, an environment variable on a shared host, even the output of another service you do not control.</li>
+            <li>A <strong>sink</strong> is any operation whose behavior <em>changes</em> depending on the bytes you hand it: a SQL query, a shell command, an HTML response, a file path, an HTTP request the server makes on your behalf, a deserializer, a redirect target, an <code>eval</code>.</li>
+          </ul>
+          <p>The vulnerability is not the source and not the sink. It is an unbroken <strong>path</strong> from one to the other that crosses a trust boundary without the data being validated, encoded, or parameterized for that specific sink. Data on such a path is called <em>tainted</em>. Break the path — or cleanse the data at the boundary — and the bug is gone.</p>
+          <div class="code" data-lang="text">
+            <div class="code-bar"><span class="lang">the universal shape</span></div>
+            <pre><code>  [ untrusted input ]  ──crosses──▶  | TRUST BOUNDARY |  ──reaches──▶  [ dangerous sink ]
+        source                       (validate / encode                     SQL, shell,
+   req.query, body,                   / parameterize                        HTML, path,
+   header, DB row,                     here — or don't,                     redirect, exec
+   upstream service                    and it's a bug)</code></pre>
+          </div>
+          <p>The <strong>attack surface</strong> is just the full set of sources: every entry point an attacker can reach. Enumerating it is the first move of any review, because a source nobody wrote down is a source nobody defended. Note the word <em>reach</em> — an internal admin RPC that is not exposed to the internet is a smaller surface than the public login form, and that difference in reachability is what turns a raw sink into a ranked list of what to look at first.</p>
+          <div class="callout note">
+            <div class="callout-title">Why this is the master lens</div>
+            SQL injection, command injection, XSS, SSRF, path traversal, and insecure deserialization are <em>the same bug</em> with a different sink. Once you think in source → sink, learning a new vulnerability class is mostly learning to recognize a new sink. See <a href="attacker-mindset.html">The Attacker Mindset</a> for the other half of the picture — <em>why</em> an attacker pushes on these boundaries.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The point of these examples is not the individual bug — it is to train your eye on the <em>shape</em>: a value that came from outside, arriving at a sink with nothing meaningful done to it at the boundary.</p>
+
+          <h3>Marking the boundary: an entry point</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">files.py</span><span class="lang">python</span></div>
+              <pre><code>@app.get("/download")
+def download():
+    # source: query string, fully attacker-controlled
+    name = request.args["file"]
+    # sink: filesystem path — no boundary check
+    path = os.path.join("/var/app/uploads", name)
+    return send_file(path)        # ../../etc/passwd escapes the dir</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">files.py</span><span class="lang">python</span></div>
+              <pre><code>UPLOADS = Path("/var/app/uploads").resolve()
+
+@app.get("/download")
+def download():
+    name = request.args["file"]
+    # cleanse AT the boundary: resolve, then prove containment
+    path = (UPLOADS / name).resolve()
+    if not path.is_relative_to(UPLOADS):
+        abort(404)
+    return send_file(path)</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a value read straight from <code>request.*</code> and handed to a filesystem, query, or command call with no line in between that constrains it. Read the function top to bottom: where does the value <em>enter</em>, and what is the first dangerous thing it <em>touches</em>? If nothing sits between those two points, you have found the boundary crossing. See <a href="path-traversal.html">Path Traversal</a>.</p></div>
+
+          <h3>A boundary the code forgot was there</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">profile.js</span><span class="lang">javascript</span></div>
+              <pre><code>// The DB looks trusted — but this row's bio came from a
+// user request last week. The boundary was the WRITE, not now.
+const row = await db.getProfile(userId);
+res.send(`&lt;div class="bio"&gt;${row.bio}&lt;/div&gt;`);  // stored XSS</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">profile.js</span><span class="lang">javascript</span></div>
+              <pre><code>const row = await db.getProfile(userId);
+// encode for THIS sink (HTML) at the moment of use
+res.send(`&lt;div class="bio"&gt;${escapeHtml(row.bio)}&lt;/div&gt;`);</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> data pulled from a database, cache, or config and treated as safe. Ask "who wrote this value, and did it ever cross a boundary on the way in?" A field an end user could set is tainted forever after — this is <strong>second-order</strong> or <strong>stored</strong> input, and it is the boundary most reviewers miss. See <a href="xss.html">Cross-Site Scripting</a>.</p></div>
+
+          <h3>Trust between services is still a boundary</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">gateway.go</span><span class="lang">go</span></div>
+              <pre><code>// "internal" header set by the frontend proxy — but the
+// service also listens on the pod network. Anyone inside
+// can send this header. That is a trust boundary.
+role := r.Header.Get("X-User-Role")
+if role == "admin" {
+    deleteAllTheThings()
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">gateway.go</span><span class="lang">go</span></div>
+              <pre><code>// derive identity from a signed token the caller cannot forge,
+// and verify it on THIS side of the boundary every time
+claims, err := verifyJWT(r.Header.Get("Authorization"))
+if err != nil || !claims.HasRole("admin") {
+    http.Error(w, "forbidden", 403); return
+}
+deleteAllTheThings()</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a decision made on data that a peer service, header, or client "promised" is trustworthy. If the value can be set by anything on the wrong side of the boundary, it is a source — an internal network is not a trust boundary by itself. See <a href="microservice-trust.html">Microservice Trust</a> and <a href="access-control.html">Access Control</a>.</p></div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>The method is two passes: build a <strong>sink inventory</strong>, build a <strong>source inventory</strong>, then look for any path connecting them across a boundary. <a href="taint-mapping.html">Taint Mapping</a> is this technique made systematic; here is the fast version.</p>
+
+          <h4>1. Inventory the sinks</h4>
+          <p>Grep for the operations that can do damage, then read each hit and ask what data reaches it:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># dangerous sinks across common stacks
+rg -n "execute\(|\.query\(|\.raw\(|system\(|exec\(|popen|subprocess|\
+os\.path\.join|send_file|open\(|innerHTML|dangerouslySetInnerHTML|\
+requests\.(get|post)|http\.(Get|Post)|urlopen|Unmarshal|pickle\.loads|\
+yaml\.load|eval\(|redirect\(" \
+  --type-add 'code:*.{py,js,ts,java,go,rb,php}' -tcode</code></pre>
+          </div>
+
+          <h4>2. Inventory the sources (the attack surface)</h4>
+          <p>Then find where untrusted data enters. The union of these hits <em>is</em> your attack surface:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code>rg -n "request\.(args|form|json|body|params|cookies|headers|files)|\
+req\.(query|body|params|headers|cookies)|r\.(URL|Header|FormValue)|\
+process\.env|os\.environ|@(Get|Post|Request)Mapping" -tcode</code></pre>
+          </div>
+
+          <h4>3. Recognize the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Source flows straight to sink</td><td><code>exec(request.args["cmd"])</code></td><td class="diff-advanced">Almost always a bug</td></tr>
+                <tr><td>Cleansed at the boundary</td><td>validated / parameterized / encoded before the sink</td><td class="diff-intro">Safe for that sink</td></tr>
+                <tr><td>Second-order (stored) source</td><td>DB/cache value that a user once wrote</td><td class="diff-core">Tainted — check the sink</td></tr>
+                <tr><td>Cross-service "trusted" input</td><td>an internal header or peer response</td><td class="diff-core">A boundary — verify it</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>4. Let a taint engine walk the path for you</h4>
+          <p>Grep finds endpoints; a taint-mode rule finds the <em>connection</em>. This Semgrep rule flags a request value reaching a shell call with nothing in between:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">taint-source-to-sink.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: request-input-reaches-shell
+    languages: [python]
+    severity: ERROR
+    message: &gt;
+      Untrusted request data reaches an OS command. Validate at the
+      trust boundary or avoid the shell sink entirely.
+    mode: taint
+    pattern-sources:
+      - pattern: flask.request.$ANY
+    pattern-sinks:
+      - pattern: os.system(...)
+      - pattern: subprocess.$M(...)
+    pattern-sanitizers:
+      - pattern: shlex.quote(...)</code></pre>
+          </div>
+          <p>The <code>pattern-sanitizers</code> block is the trust boundary expressed as code: data that passes through it is considered clean. That is exactly the mental model, encoded. See <a href="semgrep.html">Writing Semgrep Rules</a> and <a href="codeql.html">CodeQL</a>, whose whole model is source → sanitizer → sink.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <p>There is one fix, applied at the boundary, in one of three forms — pick the one that matches the <em>sink</em>:</p>
+          <ul>
+            <li><strong>Validate</strong> against a positive model when the value has a knowable shape: an allow-list, an enum, a length + charset + range check. Reject anything that does not match. Good for identifiers, enums, and structural fields.</li>
+            <li><strong>Encode / escape</strong> for the exact sink at the moment of use: HTML-encode for HTML, parameterize for SQL, <code>shlex.quote</code> for a shell arg, URL-encode for a URL. The right encoding depends entirely on where the data is going.</li>
+            <li><strong>Parameterize / structurally separate</strong> so the data can never be parsed as code: bound query parameters, <code>argv</code> arrays instead of shell strings, a template engine's auto-escaping. This is the strongest form — it removes the ambiguity rather than trying to sanitize it.</li>
+          </ul>
+          <p><strong>Defense in depth:</strong> put the check at the boundary <em>and</em> constrain the sink. Least privilege on the DB account, an egress allow-list on outbound requests, a read-only upload directory — none of these stop the bug alone, but each caps the blast radius when a source you missed slips through. See <a href="security-principles.html">Defense in Depth &amp; Least Privilege</a>.</p>
+          <div class="callout danger">
+            <div class="callout-title">Broken "fix": cleaning at the wrong boundary</div>
+            A single global input filter that strips <code>&lt;</code> and <code>'</code> on the way in feels like a boundary, but it is the wrong one. Encoding must match the <em>sink</em>: data that is safe for HTML is still dangerous in a shell, a SQL identifier, or a file path, and a value can reach several different sinks. "Sanitize once at the front door" also misses second-order flows (stored data used later) and mangles legitimate input. Cleanse for the specific sink, at the point of use — not once, generically, at the edge.
+          </div>
+          <div class="callout tip">
+            <div class="callout-title">Make boundaries visible in the code</div>
+            The most durable fix is architectural: give untrusted data a distinct type (a <code>RawInput</code> / <code>Untrusted&lt;T&gt;</code> wrapper) so it <em>cannot</em> reach a sink until a function unwraps it. The compiler then enforces the boundary that reviewers otherwise have to remember.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>The failure to validate untrusted input at a trust boundary is catalogued as <a href="https://cwe.mitre.org/data/definitions/20.html" target="_blank" rel="noopener">CWE-20: Improper Input Validation</a> — the parent class from which most injection and traversal weaknesses descend. It is a design-level pattern rather than a single OWASP category, but it underlies the entire <strong>A03:2021 – Injection</strong> family and drives large parts of <strong>A01 – Broken Access Control</strong> and <strong>A10 – SSRF</strong>.</p>
+          <ul>
+            <li>CWE-20 appears year after year near the top of the <strong>CWE Top 25 Most Dangerous Software Weaknesses</strong>, precisely because it is the root of so many specific bugs — you are not learning one vulnerability here, you are learning the family tree.</li>
+            <li>The classic <strong>SSRF</strong> boundary failure — trusting a user-supplied URL and letting the server fetch it — has driven major cloud breaches by reaching internal metadata endpoints from the server's trusted network position. The URL was a source; the outbound request was the sink; the internal network was mistaken for a boundary. See <a href="ssrf.html">SSRF</a>.</li>
+            <li>Countless "internal service, no auth needed" designs fail the same way: the network perimeter is treated as a trust boundary, and any foothold inside it becomes full access. Zero-trust architectures exist to reject exactly that assumption.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>A value comes from your own database, not from the request. Is it trusted?</summary>
+            <div class="answer">Not necessarily. Trust follows <em>origin</em>, not current location. If any earlier request let a user write that row, the value crossed a trust boundary on the way in and is tainted for every future read. This is second-order (stored) input — the source of stored XSS and stored SQL injection. Encode or validate it for the sink at the moment you use it, exactly as if it had just arrived in the request.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your service only listens on the internal cluster network. Is the network a trust boundary?</summary>
+            <div class="answer">No — a network location is not, by itself, a trust boundary. If anything on that network (a compromised pod, another team's service, a misrouted request) can send you data, that data is a source and the callers are on the untrusted side. Derive identity from something unforgeable (a verified signed token), and validate inputs regardless of where they came from. "Inside the perimeter" is not the same as "trusted."</div>
+          </details>
+          <details class="quiz">
+            <summary>You HTML-encode all user input as soon as it arrives. Are you safe?</summary>
+            <div class="answer">No. Encoding must match the sink, and you cleaned at the wrong boundary. HTML-encoded data is still dangerous inside a shell command, a SQL identifier, a file path, or a URL, and the same value may flow to several sinks. It also corrupts legitimate input and misses stored/second-order flows. Cleanse for the specific sink, at the point of use — parameterize for SQL, escape for HTML, quote for the shell — not once, generically, at the front door.</div>
+          </details>
+          <details class="quiz">
+            <summary>What is the difference between the attack surface and a sink?</summary>
+            <div class="answer">The attack surface is the set of <em>sources</em> — every entry point where untrusted data can enter (routes, headers, cookies, files, queues, upstream services). A sink is a dangerous <em>operation</em> that data reaches (a query, a shell call, an HTML write). A vulnerability is a path from a source in your attack surface to a sink, crossing a trust boundary without the data being made safe. You enumerate both, then look for the connections.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every entry point (route, header, cookie, query/body param, uploaded file, queue message, upstream response, env var) is listed as a source — that list is the attack surface.</span></li>
+            <li><span>Every dangerous sink (SQL, shell, HTML, filesystem path, outbound request, deserializer, redirect, <code>eval</code>) is inventoried.</span></li>
+            <li><span>For each source→sink path, something meaningful happens at the boundary: validation, sink-specific encoding, or parameterization.</span></li>
+            <li><span>Cleansing matches the <em>sink</em>, not a generic front-door filter, and happens at the point of use.</span></li>
+            <li><span>Values read from the database, cache, or config are treated as tainted if a user could ever have written them (second-order input).</span></li>
+            <li><span>No decision trusts an internal network, header, or peer service purely because of where the request came from; identity is verified from something unforgeable.</span></li>
+            <li><span>Sinks are additionally constrained by least privilege / allow-lists so a missed source has a small blast radius.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Nearly every vulnerability is one shape: an untrusted <strong>source</strong> reaching a dangerous <strong>sink</strong> across a <strong>trust boundary</strong> with nothing safe done in between.</li>
+            <li>The <strong>attack surface</strong> is the full set of sources; enumerating it first is the highest-leverage move in any review.</li>
+            <li>Trust follows <strong>origin, not location</strong> — stored data and internal networks are boundaries too.</li>
+            <li>Fix <em>at the boundary</em> with the form that matches the sink: <strong>validate, encode, or parameterize</strong> — never a generic global filter.</li>
+            <li>Once you see source → sink, learning a new bug class is mostly learning a new sink. Carry this lens into <a href="taint-mapping.html">Taint Mapping</a> and <a href="hunting-patterns.html">Hunting Patterns</a>.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/20.html" target="_blank" rel="noopener">CWE-20</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Input_Validation_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Input Validation Cheat Sheet</a> · <a href="https://owasp.org/www-community/Threat_Modeling" target="_blank" rel="noopener">OWASP Threat Modeling</a> · <a href="https://cwe.mitre.org/top25/" target="_blank" rel="noopener">CWE Top 25</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>About — Sentinel</title>
+  <meta name="description" content="How to use the Sentinel source-code security academy, and the standards it draws on." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%235b9dff' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="assets/theme.css" />
+</head>
+<body data-page="about">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <main id="main" class="page">
+    <div class="prose" style="margin:0 auto">
+      <h1>About Sentinel</h1>
+      <p class="lead dim">A self-contained handbook and course on GitHub security, source-code security, and vulnerabilities — built for engineers who want to <em>read code the way an attacker does</em> and run real source-code reviews.</p>
+
+      <h2>How to use it</h2>
+      <p>There are three doors into the same material, and you can move between them freely:</p>
+      <ul>
+        <li><strong>The guided course</strong> — start at <a href="index.html">the dashboard</a> and follow the linear path. Each lesson has a <em>Mark complete</em> control, and your progress is saved in this browser.</li>
+        <li><strong>The handbook</strong> — <a href="handbook.html">a searchable reference</a> of every weakness class, filterable by domain, CWE, and OWASP category.</li>
+        <li><strong>The map</strong> — <a href="map.html">a zoomable deepfield view</a> of the whole curriculum; dive from domains into individual lessons.</li>
+      </ul>
+      <p>Press <kbd>/</kbd> or <kbd>Ctrl</kbd>+<kbd>K</kbd> anywhere to open the search palette. Every lesson also carries <strong>vulnerable → fixed code labs</strong>, a <strong>self-check quiz</strong>, and a <strong>review checklist</strong> that is aggregated into the <a href="checklists.html">audit checklists</a> page.</p>
+
+      <div class="callout tip">
+        <div class="callout-title">Works offline</div>
+        This is a static site with no build step and no network calls. You can open it straight from the filesystem (<code>index.html</code>) or serve it locally with <code class="mono">node serve.mjs</code>. Search, progress, and the map all work either way.
+      </div>
+
+      <h2>Scope</h2>
+      <p>The course covers the platform (GitHub &amp; CI/CD), the full vulnerability catalog, supply-chain security, review methodology, and per-domain deep dives for <strong>web &amp; API, mobile, desktop &amp; native, hardware &amp; firmware, algorithms &amp; cryptography, and agentic AI</strong>. It is written from first principles: no prior security background is assumed.</p>
+
+      <h2>Standards &amp; sources</h2>
+      <p>Lessons map to the industry standards you will meet in real work. See the <a href="lessons/standards-map.html">standards map</a> and <a href="lessons/cross-reference.html">CWE ↔ OWASP ↔ CVSS cross-reference</a> for the full picture. Primary references include:</p>
+      <ul>
+        <li>OWASP Top 10, OWASP API Security Top 10, OWASP LLM Top 10, ASVS, and MASVS</li>
+        <li>MITRE CWE (weakness taxonomy) and the CWE Top 25</li>
+        <li>CVSS and EPSS scoring; the CISA KEV catalog</li>
+        <li>NIST Secure Software Development Framework (SSDF) and SLSA</li>
+      </ul>
+
+      <div class="callout note">
+        <div class="callout-title">Use responsibly</div>
+        Everything here is for defensive work: reviewing code you are authorized to review and building safer software. Techniques are taught so you can find and fix weaknesses, not exploit systems you do not own.
+      </div>
+
+      <h2>Extending it</h2>
+      <p>The whole course is driven by one data file, <code class="mono">assets/curriculum.js</code>. To add a lesson, add an entry there and create a matching <code class="mono">lessons/&lt;slug&gt;.html</code> following <code class="mono">docs/CONTENT-SPEC.md</code>. See <code class="mono">README.md</code> and <code class="mono">CLAUDE.md</code> for the architecture.</p>
+    </div>
+  </main>
+
+  <script src="assets/curriculum.js"></script>
+  <script src="assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>The Attacker Mindset &amp; Security Properties — Sentinel</title>
+  <meta name="description" content="How attackers reason about software and the core properties (CIA, AAA) that source-code security tries to protect." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%235b9dff' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="attacker-mindset">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>The Attacker Mindset &amp; Security Properties</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Security is not a feature you add; it is a set of properties you keep from breaking.</strong> An engineer asks "how do I make this work?" An attacker asks "how do I make this do something the author never intended?" Learn to ask the second question about your own code, and give yourself a fixed checklist of things worth protecting — confidentiality, integrity, availability, and the three A's of authentication, authorization, and accounting — and you can predict where bugs will hurt before you have read a single line.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Every program is a set of rules the author expected users to follow. Click the button, fill the form, pay for the item. The attacker treats those rules as suggestions. They read the same code you wrote, but through one question: <em>where did you assume something that I control?</em></p>
+          <p>This is the core mental flip. Normal engineering reasons about the <strong>happy path</strong> — the inputs and sequences you designed for. Security reasons about the <strong>abuse case</strong> — every input and sequence the system will physically <em>accept</em>, whether you meant it to or not. The gap between "what I designed for" and "what the code actually accepts" is the attack surface.</p>
+          <div class="callout note">
+            <div class="callout-title">Feature vs. abuse case</div>
+            A feature says: "a user can download their own invoice at <code>/invoice?id=1042</code>." The abuse case asks: "what happens when I request <code>id=1043</code>, or <code>id=../../etc/passwd</code>, or <code>id=1042 OR 1=1</code>, or the same URL with someone else's session?" Same endpoint, four different attacks, none of them in the spec.
+          </div>
+          <p>To turn that instinct into a discipline you need a fixed list of <em>what</em> is worth attacking. Two classic acronyms cover almost everything.</p>
+          <h3>CIA — the three properties of data</h3>
+          <ul>
+            <li><strong>Confidentiality</strong> — only authorized parties can read the data. Broken when a secret leaks: another user's records, a private key, a password hash, an internal API response.</li>
+            <li><strong>Integrity</strong> — only authorized parties can change the data, and only in allowed ways. Broken when an attacker edits a price, forges a token, tampers with a message, or writes a file they should not.</li>
+            <li><strong>Availability</strong> — authorized parties can use the system when they need it. Broken by a crash, a resource-exhaustion loop, or a query that a single request can make run for an hour.</li>
+          </ul>
+          <p>These three trade against each other. A system that refuses every request has perfect confidentiality and integrity and zero availability. Security is choosing the right balance <em>on purpose</em>, not by accident.</p>
+          <h3>AAA — the three questions of access</h3>
+          <p>Most confidentiality and integrity failures trace back to a mix-up among three <em>separate</em> questions that beginners routinely collapse into one:</p>
+          <ul>
+            <li><strong>Authentication (AuthN)</strong> — <em>who are you?</em> Proving identity: a password, a token, a key.</li>
+            <li><strong>Authorization (AuthZ)</strong> — <em>what are you allowed to do?</em> Deciding whether <em>this</em> identity may perform <em>this</em> action on <em>this</em> object.</li>
+            <li><strong>Accounting / Auditing</strong> — <em>what did you do?</em> An immutable-enough record so that abuse can be detected and attributed later.</li>
+          </ul>
+          <p>The classic bug is treating "logged in" as "allowed." Knowing <em>who</em> a user is tells you nothing about <em>what</em> they may touch. Every request that acts on a specific object must re-ask the authorization question for <em>that</em> object. Hold this separation; it is the lens for a whole family of lessons (<a href="broken-auth.html">Broken Authentication</a>, <a href="access-control.html">Access Control</a>).</p>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The attacker mindset is not abstract — it shows up as concrete missing checks. Train your eye on the shape of an <em>assumption the attacker controls</em>.</p>
+
+          <h3>Confusing authentication with authorization (Python / Flask)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">invoices.py</span><span class="lang">python</span></div>
+              <pre><code>@app.get("/invoice/&lt;int:doc_id&gt;")
+@login_required                 # proves WHO — not WHAT they may see
+def invoice(doc_id):
+    # any logged-in user can read any invoice by id
+    return db.invoice(doc_id).pdf()</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">invoices.py</span><span class="lang">python</span></div>
+              <pre><code>@app.get("/invoice/&lt;int:doc_id&gt;")
+@login_required
+def invoice(doc_id):
+    inv = db.invoice(doc_id)
+    if inv.owner_id != current_user.id:   # re-ask AuthZ per object
+        abort(404)                        # don't confirm it exists
+    return inv.pdf()</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> an object is fetched by an id taken from the request, and the only gate is a login check. Grep for handlers where a resource is loaded by request-supplied id with no comparison against the current user's identity. This is a broken-integrity/confidentiality abuse case hiding behind a valid session.</div>
+
+          <h3>The happy path assumes a benign input (JavaScript / Express)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">report.js</span><span class="lang">javascript</span></div>
+              <pre><code>app.get("/report", (req, res) =&gt; {
+  // designed for pages 1..50; attacker sends ?rows=100000000
+  const rows = Number(req.query.rows);
+  const data = db.slowScan(rows);   // availability: one request, hours of CPU
+  res.json(data);
+});</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">report.js</span><span class="lang">javascript</span></div>
+              <pre><code>app.get("/report", (req, res) =&gt; {
+  const rows = Number(req.query.rows);
+  if (!Number.isInteger(rows) || rows &lt; 1 || rows &gt; 500) {
+    return res.status(400).json({ error: "rows must be 1..500" });
+  }
+  res.json(db.slowScan(rows));      // bounded work per request
+});</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a request value flows into a size, loop bound, timeout, or allocation with no upper limit. Ask "what is the biggest value an attacker can send here, and what does the server do then?" Unbounded work from one request is an availability abuse case (<a href="complexity-dos.html">Complexity DoS</a>).</div>
+
+          <h3>Trusting a client-supplied value that decides access (Python)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">checkout.py</span><span class="lang">python</span></div>
+              <pre><code>def checkout(req):
+    # price sent by the browser — attacker sets it to 0.01
+    price = Decimal(req.form["price"])
+    charge(req.user, price)
+    return "ok"</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">checkout.py</span><span class="lang">python</span></div>
+              <pre><code>def checkout(req):
+    item = db.item(req.form["item_id"])
+    price = item.price          # integrity: server owns the truth
+    charge(req.user, price)
+    return "ok"</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a security- or money-relevant decision uses a value the client sent, rather than one the server owns. Grep the request object (<code>req.form</code>, <code>req.body</code>, <code>request.args</code>) for prices, roles, user ids, <code>is_admin</code>, quantities — any field that, if the attacker lied, changes the outcome. That is a trust-boundary crossing (<a href="trust-boundaries.html">Trust Boundaries</a>).</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>You cannot grep for "insecure." But you <em>can</em> grep for the places where trust decisions and untrusted input meet, then apply the mindset to each hit. The method is: enumerate entry points, then for each one ask the CIA and AAA questions out loud.</p>
+
+          <h4>1. Inventory where untrusted input enters</h4>
+          <p>Every request accessor is a source of attacker-controlled data. List them, then read each caller:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># request-input sources across common web stacks
+rg -n "req\.(query|body|params|headers|cookies)|request\.(args|form|json|files)|\.GetQuery|c\.Param" \
+  --type-add 'code:*.{py,js,ts,java,go,rb,php}' -tcode</code></pre>
+          </div>
+
+          <h4>2. Ask the mindset questions per hit</h4>
+          <p>For each entry point, the abuse case is one of a small number of shapes:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Property</th><th>Question to ask the code</th><th>Smell</th></tr></thead>
+              <tbody>
+                <tr><td>Authentication</td><td>Is identity actually verified, not just asserted?</td><td class="diff-advanced">Trusting a header/cookie for <em>who</em></td></tr>
+                <tr><td>Authorization</td><td>Is <em>this</em> user allowed on <em>this</em> object?</td><td class="diff-advanced">Fetch-by-id with only a login check</td></tr>
+                <tr><td>Confidentiality</td><td>Can the response leak data across users?</td><td class="diff-core">Object id straight from the request</td></tr>
+                <tr><td>Integrity</td><td>Does the server own the security-relevant value?</td><td class="diff-advanced">Price / role / id read from the client</td></tr>
+                <tr><td>Availability</td><td>Is per-request work bounded?</td><td class="diff-core">Unbounded size / loop / allocation</td></tr>
+                <tr><td>Accounting</td><td>Would we detect the abuse afterward?</td><td class="diff-core">No log on the sensitive action</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode one abuse case as a Semgrep rule</h4>
+          <p>Turn a recurring assumption into a rule that fires on every PR. This one flags security-relevant fields read directly from the client, the "server should own this value" integrity smell:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">client-trusted-field.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: security-field-from-client
+    languages: [python]
+    severity: WARNING
+    message: &gt;
+      A trust-relevant field is read from the request. The server
+      should own price/role/is_admin/user_id, not the client.
+    patterns:
+      - pattern-either:
+          - pattern: request.form["$K"]
+          - pattern: request.args.get("$K")
+      - metavariable-regex:
+          metavariable: $K
+          regex: (?i)(price|amount|role|is_admin|admin|user_?id|owner)</code></pre>
+          </div>
+          <p>This is intentionally noisy — the mindset, not the tool, decides each hit. See <a href="stride-threat-modeling.html">STRIDE Threat Modeling</a> to make the abuse-case hunt systematic per component.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Name the property before you fix.</strong> "This is a broken-authorization bug" tells you the fix (check the object owner) far better than "this looks sketchy." Every finding maps to CIA or AAA.</li>
+            <li><strong>Server owns the truth.</strong> Any value that influences a security decision — price, role, quantity, object owner — must be derived on the server from trusted state, never accepted from the client.</li>
+            <li><strong>Re-ask authorization at every object access.</strong> Authentication once at the door does not authorize the thousand actions behind it. Check "may <em>this</em> subject do <em>this</em> to <em>this</em> object" at each access.</li>
+            <li><strong>Bound the work.</strong> Give every request a ceiling on size, iterations, memory, and time to protect availability.</li>
+            <li><strong>Defense in depth.</strong> Assume any single check will one day be bypassed. Layer input validation, authorization, least privilege, and logging so one failure is not total (<a href="security-principles.html">Security Principles</a>).</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"The UI never sends that" is not a control</div>
+            Hiding the admin button, disabling a form field, or validating only in JavaScript protects nothing. The attacker never uses your UI — they send raw HTTP requests with <code>curl</code> and any value they like. A control that lives only in the client, or that relies on a step being "hard to reach," is not a security boundary. Every check that matters must run on the server, on data the server trusts.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>The attacker mindset is a foundation, not a single defect, so it has no one CWE. It is the habit that makes the whole catalog visible. The property most engineers miss first — authorization per object — is catalogued as <a href="https://cwe.mitre.org/data/definitions/639.html" target="_blank" rel="noopener">CWE-639: Authorization Bypass Through User-Controlled Key</a> and its cousin <a href="https://cwe.mitre.org/data/definitions/862.html" target="_blank" rel="noopener">CWE-862: Missing Authorization</a>. In the OWASP Top 10, this whole family sits at the top as <strong>A01:2021 – Broken Access Control</strong>, the most common category by prevalence in OWASP's data.</p>
+          <ul>
+            <li><strong>Broken object-level authorization (BOLA/IDOR)</strong> — requesting another user's record by changing an id — is consistently the number-one issue in the <a href="https://owasp.org/API-Security/editions/2023/en/0xa1-broken-object-level-authorization/" target="_blank" rel="noopener">OWASP API Security Top 10</a>. It is the "confusing AuthN with AuthZ" abuse case, at scale, across the industry.</li>
+            <li><strong>Availability abuse cases are cheap.</strong> A single crafted request that triggers unbounded work (algorithmic complexity, ReDoS, huge allocations) can take a service down without any privilege at all — pure attacker-mindset thinking about the availability leg of CIA.</li>
+            <li>The recurring lesson across breach write-ups is not exotic exploits but <em>missing checks the author assumed were unreachable</em> — an endpoint nobody thought was exposed, a value nobody thought the client could change.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>A page is behind <code>@login_required</code>. Is it protected from other users reading data they shouldn't?</summary>
+            <div class="answer">No. <code>@login_required</code> is <em>authentication</em> — it proves the requester is <em>some</em> valid user. It says nothing about <em>authorization</em>: whether this particular user may read this particular object. If the handler loads a record by a request-supplied id without checking ownership, any logged-in user can read anyone's data. Authentication and authorization are separate questions; you must answer both.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your form validates the price in JavaScript before submitting. Why is that not a fix?</summary>
+            <div class="answer">Because the attacker does not use your form. They send the HTTP request directly with any value they want, so client-side checks are advisory at best. This is an <em>integrity</em> failure: a security-relevant value (the price) is trusted from an untrusted source. The server must derive the price from its own state, never accept it from the client.</div>
+          </details>
+          <details class="quiz">
+            <summary>Which property does a request that makes the server run for an hour attack, and why does it matter without any data theft?</summary>
+            <div class="answer"><em>Availability</em>, the third leg of CIA. No data is read or changed, but authorized users can no longer use the system. It matters because "the site is down" is a real, often trivially cheap, attacker goal. The fix is to bound the work any single request can cause: cap sizes, iterations, memory, and time.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every request entry point (<code>req.body</code>, <code>request.args</code>, headers, cookies) has been inventoried as attacker-controlled.</span></li>
+            <li><span>For each sensitive action I asked all six questions: authentication, authorization, confidentiality, integrity, availability, accounting.</span></li>
+            <li><span>Authorization is re-checked per object — no handler trusts a login as permission to touch a specific resource.</span></li>
+            <li><span>No security- or money-relevant value (price, role, <code>is_admin</code>, owner id) is read from the client instead of server-owned state.</span></li>
+            <li><span>Per-request work is bounded (size, iteration, memory, time) so one request cannot exhaust the service.</span></li>
+            <li><span>Sensitive actions are logged well enough to detect and attribute abuse afterward.</span></li>
+            <li><span>No control relies only on the UI hiding something or a step being "hard to reach."</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>The mindset flip: stop asking "how does this work?" and start asking "how do I make it do what the author never intended?"</li>
+            <li><strong>CIA</strong> names <em>what</em> is worth protecting — confidentiality, integrity, availability; every finding breaks one of the three.</li>
+            <li><strong>AAA</strong> keeps three questions separate — who you are (authentication), what you may do (authorization), what you did (accounting); collapsing them is the classic bug.</li>
+            <li>The abuse case lives in the gap between what you designed for and what the code actually accepts; that gap is the attack surface.</li>
+            <li>Controls that live only in the client are decoration — every check that matters runs on the server, on data the server trusts.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/862.html" target="_blank" rel="noopener">CWE-862 Missing Authorization</a> · <a href="https://owasp.org/Top10/A01_2021-Broken_Access_Control/" target="_blank" rel="noopener">OWASP A01:2021 Broken Access Control</a> · <a href="https://owasp.org/API-Security/editions/2023/en/0xa1-broken-object-level-authorization/" target="_blank" rel="noopener">OWASP API BOLA</a> · <a href="https://csrc.nist.gov/glossary/term/cia_triad" target="_blank" rel="noopener">NIST: CIA triad</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

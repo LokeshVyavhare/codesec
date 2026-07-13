@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>RNG/PRNG Weaknesses — Sentinel</title>
+  <meta name="description" content="Predictable randomness undermines tokens, keys, and nonces — how to tell a CSPRNG from a toy PRNG in code and fix insecure randomness." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23a3e635' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="rng-weaknesses">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>RNG/PRNG Weaknesses</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Security leans on numbers an attacker cannot guess:</strong> session tokens, password-reset links, API keys, cryptographic salts, IVs, and nonces. If those values come from a <em>statistical</em> random generator instead of a <em>cryptographic</em> one, they are predictable — and a predictable token is a stolen account, a forged reset, or a broken key. The whole vulnerability is choosing the wrong generator, and it hides behind an innocent-looking call to <code>random()</code>.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Computers cannot produce true randomness on their own, so they run a <strong>pseudo-random number generator</strong> (PRNG): an algorithm that starts from a <em>seed</em> and stretches it into a long stream of numbers that <em>look</em> random. Two properties decide whether that stream is safe for security.</p>
+          <ul>
+            <li><strong>Predictability.</strong> A statistical PRNG (like a linear congruential generator or a Mersenne Twister) is fully deterministic. Given its internal state — or enough consecutive outputs to recover that state — you can compute every future output exactly. These generators are built for speed and even distribution, not secrecy.</li>
+            <li><strong>The seed.</strong> If the seed is guessable — the current time, a process ID, a small counter — an attacker can just replay the generator. Seeding <code>rand()</code> with <code>time(NULL)</code> means the entire key stream is a function of "roughly when the program started."</li>
+          </ul>
+          <p>A <strong>cryptographically secure PRNG</strong> (CSPRNG) fixes both. It is seeded from the operating system's entropy pool (hardware noise, interrupt timing) and its design makes output <em>computationally infeasible</em> to predict even after you observe a long run of it. That is the only property that matters when the output is a secret.</p>
+          <p>Here is the core danger in one line. A Mersenne Twister exposes its full 19937-bit state, and that state is recoverable from just <strong>624 consecutive 32-bit outputs</strong>:</p>
+          <div class="code" data-lang="text">
+            <div class="code-bar"><span class="lang">text</span></div>
+            <pre><code>observe 624 outputs  →  reconstruct internal state  →  predict every future value</code></pre>
+          </div>
+          <p>So if a service hands out "random" tokens from <code>Math.random()</code> or Python's <code>random</code>, an attacker who collects a handful of tokens can predict the next user's token. No brute force required.</p>
+          <div class="callout note">
+            <div class="callout-title">The trust boundary is the generator</div>
+            The value crosses from your process to an attacker's hands (a token in a URL, a cookie, an email link). The question in review is always the same: <em>could the attacker who sees these outputs compute the next one?</em> For statistical PRNGs the answer is yes. See <a href="trust-boundaries.html">Trust Boundaries</a> and <a href="key-management.html">Key Management</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The bug always has the same shape: a <strong>general-purpose random API used to produce a secret.</strong> The fix is always the same idea: use the platform's CSPRNG. Train your eye on the API name.</p>
+
+          <h3>JavaScript / Node — a session token</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">token.js</span><span class="lang">javascript</span></div>
+              <pre><code>function makeToken() {
+  // Math.random() is a fast statistical PRNG — NOT secret-safe
+  let t = "";
+  for (let i = 0; i &lt; 32; i++)
+    t += Math.floor(Math.random() * 16).toString(16);
+  return t;   // attacker who sees a few tokens can predict the rest
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">token.js</span><span class="lang">javascript</span></div>
+              <pre><code>import { randomBytes } from "node:crypto";
+
+function makeToken() {
+  // OS-seeded CSPRNG; output is unpredictable
+  return randomBytes(16).toString("hex");   // 128 bits
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>Math.random()</code> anywhere near a token, id, key, salt, OTP, or reset code. In the browser use <code>crypto.getRandomValues()</code>; in Node use <code>crypto.randomBytes()</code> / <code>randomUUID()</code>. <code>Math.random()</code> is for animations and jitter, never for secrets.</div>
+
+          <h3>Python — a password-reset code</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">reset.py</span><span class="lang">python</span></div>
+              <pre><code>import random
+
+def reset_code():
+    # the `random` module is a Mersenne Twister — predictable
+    return "".join(random.choice("0123456789") for _ in range(6))</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">reset.py</span><span class="lang">python</span></div>
+              <pre><code>import secrets
+
+def reset_code():
+    # `secrets` is backed by os.urandom — a CSPRNG
+    return "".join(secrets.choice("0123456789") for _ in range(6))
+    # better: secrets.token_urlsafe(32) for a link token</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>import random</code> plus <code>random.random/randint/choice/getrandbits</code> feeding a security value. The one-word fix is the <code>secrets</code> module (Python 3.6+). Same rule in other stacks: reach for the crypto library, not the math one.</div>
+
+          <h3>Java / C — the guessable seed</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">Nonce.java</span><span class="lang">java</span></div>
+              <pre><code>// seeded from the clock — the whole stream is guessable
+Random rng = new Random(System.currentTimeMillis());
+byte[] nonce = new byte[16];
+rng.nextBytes(nonce);
+// C equivalent: srand(time(NULL)); rand();</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">Nonce.java</span><span class="lang">java</span></div>
+              <pre><code>import java.security.SecureRandom;
+
+SecureRandom rng = new SecureRandom();   // OS-seeded, no manual seed
+byte[] nonce = new byte[16];
+rng.nextBytes(nonce);</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>new Random(...)</code> / <code>srand(seed)</code> with <em>any</em> manual seed, especially a time or PID. A CSPRNG (<code>SecureRandom</code>, <code>getrandom(2)</code>, <code>/dev/urandom</code>) seeds itself from the OS — <strong>if you are passing it a seed for security, that is already the bug.</strong></div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>This is a <strong>sink hunt with a twist</strong>: the sink (a random call) is only a bug when its output is a secret. So inventory every random call, then ask what each result becomes. See <a href="taint-mapping.html">Taint Mapping</a> for walking a value forward.</p>
+
+          <h4>1. Inventory the generators</h4>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># insecure/general-purpose RNG APIs across common stacks
+rg -n "Math\.random|new Random\(|\brandom\.(random|randint|choice|getrandbits)|mt_rand|\brand\(|srand\(|System\.currentTimeMillis" \
+  --type-add 'code:*.{js,ts,py,java,go,rb,php,c,cpp}' -tcode</code></pre>
+          </div>
+
+          <h4>2. Judge each hit by what the output becomes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Output is used as…</th><th>Generator required</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Token, key, salt, IV, nonce, OTP, reset code, session id</td><td>CSPRNG</td><td class="diff-advanced">Statistical PRNG = bug</td></tr>
+                <tr><td>Manual seed from time / PID / counter</td><td>OS-seeded, no manual seed</td><td class="diff-advanced">Always a bug</td></tr>
+                <tr><td>Jitter, sampling, shuffling a game, test data</td><td>Any PRNG is fine</td><td class="diff-intro">Safe</td></tr>
+                <tr><td>UUID used as an unguessable secret</td><td>v4 from a CSPRNG (not v1/time-based)</td><td class="diff-core">Check the version</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the pattern as a Semgrep rule</h4>
+          <p>Catch the most common offender — <code>Math.random()</code> — so it fails CI on every future PR:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">insecure-random.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: js-insecure-random
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: &gt;
+      Math.random() is a non-cryptographic PRNG. For tokens, ids,
+      keys, or nonces use crypto.getRandomValues / randomBytes.
+    patterns:
+      - pattern: Math.random()</code></pre>
+          </div>
+          <p>Semgrep ships similar rules for Python's <code>random</code> and Java's <code>java.util.Random</code>; CodeQL has <code>py/insecure-randomness</code> and <code>js/insecure-randomness</code>, which use taint tracking to flag only the random values that actually reach a sensitive sink. See <a href="semgrep.html">Writing Semgrep Rules</a> and <a href="codeql.html">CodeQL</a>.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Use the platform CSPRNG, by name.</strong> Node <code>crypto.randomBytes</code> / <code>randomUUID</code>; browser <code>crypto.getRandomValues</code>; Python <code>secrets</code>; Java <code>SecureRandom</code>; Go <code>crypto/rand</code> (never <code>math/rand</code>); PHP <code>random_bytes</code> / <code>random_int</code>; C <code>getrandom(2)</code> or <code>/dev/urandom</code>.</li>
+            <li><strong>Do not seed it.</strong> A CSPRNG seeds itself from the OS entropy pool. Passing your own seed for a security value only reintroduces predictability.</li>
+            <li><strong>Give it enough length.</strong> Unpredictable but short is still brute-forceable. Use at least 128 bits (16 bytes) for tokens; more for long-lived secrets. See <a href="key-management.html">Key Management</a>.</li>
+            <li><strong>Compare secrets in constant time.</strong> Once a token is unpredictable, don't leak it through a timing side channel on lookup. See <a href="constant-time.html">Constant-Time Code</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">Hashing a weak random does not add entropy</div>
+            A common broken "fix" is <code>sha256(Math.random())</code> or <code>md5(time())</code>. Hashing scrambles the bytes but adds <strong>zero</strong> unpredictability: the input still has only as much entropy as the weak generator produced, and the attacker can hash their guesses just as easily. Same trap with <code>uuid()</code> libraries that default to time-based v1 UUIDs. The fix is a real CSPRNG at the source, not a transform on top of a weak one.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Insecure randomness is <a href="https://cwe.mitre.org/data/definitions/338.html" target="_blank" rel="noopener">CWE-338: Use of Cryptographically Weak PRNG</a>, a child of <a href="https://cwe.mitre.org/data/definitions/330.html" target="_blank" rel="noopener">CWE-330: Use of Insufficiently Random Values</a>. It maps to OWASP <strong>A02:2021 – Cryptographic Failures</strong>, the category for secrets that are exposed or weakly protected.</p>
+          <ul>
+            <li><strong>Debian OpenSSL, 2008 (CVE-2008-0166).</strong> A packaging change removed a line that fed entropy into OpenSSL's PRNG, so key generation depended on little more than the process ID. Only tens of thousands of distinct keys were possible per type, and every SSH/TLS key made on affected systems for roughly two years had to be regenerated. A textbook case of a broken seed.</li>
+            <li><strong>Predictable session tokens.</strong> Web apps that build session ids or password-reset codes from <code>Math.random()</code>, <code>mt_rand()</code>, or time-seeded generators are a recurring finding: collect a few tokens, recover the generator state, predict the next victim's token, and take over the account without a password.</li>
+            <li><strong>Nonce reuse from weak RNG.</strong> Signature and encryption schemes (ECDSA, AES-GCM) require a unique, unpredictable nonce per operation. A weak or repeating generator that produces the same nonce twice can leak the private key or break confidentiality outright — the algorithm is fine, the randomness is not. See <a href="weak-crypto.html">Weak Cryptography</a>.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why is <code>Math.random()</code> unsafe for a session token even though its output "looks random"?</summary>
+            <div class="answer">"Looks random" means good statistical distribution, not unpredictability. <code>Math.random()</code> is a deterministic statistical PRNG (typically an <code>xorshift</code>/Mersenne-style algorithm). An attacker who observes enough outputs can recover the generator's internal state and then compute every future value exactly — so they can predict the next user's token. Security needs a CSPRNG, whose output is computationally infeasible to predict even after observing a long run.</div>
+          </details>
+          <details class="quiz">
+            <summary>A reviewer suggests fixing weak randomness by hashing the value: <code>sha256(random())</code>. Does that help?</summary>
+            <div class="answer">No. A hash is deterministic, so the output has exactly as much entropy as the input. If <code>random()</code> only had, say, 32 predictable bits, the hash still only has 32 bits of real uncertainty, and the attacker can hash their guesses the same way. Entropy has to come from a real CSPRNG at the source; no downstream transform manufactures it.</div>
+          </details>
+          <details class="quiz">
+            <summary>You see <code>new SecureRandom(seed)</code> where <code>seed</code> is derived from the current time. Is that acceptable?</summary>
+            <div class="answer">No — and it's a subtle trap. <code>SecureRandom</code> is a CSPRNG, but supplying your own low-entropy seed can make its output predictable, defeating the point. A CSPRNG should seed itself from the OS entropy pool. Use the no-argument constructor (<code>new SecureRandom()</code>); if you're passing a seed for a security value, that manual seed is the bug.</div>
+          </details>
+          <details class="quiz">
+            <summary>When is <code>Math.random()</code> or <code>random.randint</code> perfectly fine to use?</summary>
+            <div class="answer">Whenever the output is not a secret: UI jitter, retry/backoff timing, shuffling a deck in a non-wagering game, sampling for load tests, generating throwaway test fixtures. Statistical PRNGs are fast and well-distributed, which is exactly what those uses want. The rule is about the <em>consequence</em> of prediction, not the API being evil.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every random-generation call has been inventoried (<code>Math.random</code>, <code>java.util.Random</code>, <code>random.*</code>, <code>rand</code>/<code>mt_rand</code>, <code>math/rand</code>).</span></li>
+            <li><span>Any random value that becomes a token, key, salt, IV, nonce, OTP, reset code, or session id comes from a CSPRNG.</span></li>
+            <li><span>No security generator is given a manual seed (no <code>time()</code>, PID, or counter seeding).</span></li>
+            <li><span>Security tokens carry at least 128 bits of entropy (≥16 CSPRNG bytes).</span></li>
+            <li><span>No "fix" relies on hashing or encoding a weak random to fake unpredictability.</span></li>
+            <li><span>UUIDs used as secrets are v4 from a CSPRNG, not time-based v1.</span></li>
+            <li><span>Cryptographic nonces are unique per operation and never reused across signatures/encryptions.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Randomness for security means <strong>unpredictable</strong>, not merely well-distributed — statistical PRNGs fail the first test.</li>
+            <li>The universal tell is a <strong>general-purpose random API producing a secret</strong>, or <strong>any manual seed</strong> on a security generator.</li>
+            <li>The universal fix is the <strong>platform CSPRNG by name</strong> (<code>secrets</code>, <code>randomBytes</code>, <code>getRandomValues</code>, <code>SecureRandom</code>, <code>crypto/rand</code>) with ≥128 bits and no manual seed.</li>
+            <li>Hashing or encoding a weak random adds <strong>no entropy</strong>; fix the source.</li>
+            <li>Encode <code>Math.random()</code>-style patterns as a <strong>Semgrep/CodeQL rule</strong> so weak randomness can't creep back in.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/338.html" target="_blank" rel="noopener">CWE-338</a> · <a href="https://cwe.mitre.org/data/definitions/330.html" target="_blank" rel="noopener">CWE-330</a> · <a href="https://owasp.org/Top10/A02_2021-Cryptographic_Failures/" target="_blank" rel="noopener">OWASP A02:2021</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Cryptographic_Storage_Cheat_Sheet.html#secure-random-number-generation" target="_blank" rel="noopener">OWASP Secure Random Generation</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

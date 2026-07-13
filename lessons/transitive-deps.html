@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Transitive Dependencies, Lockfiles &amp; Pinning — Sentinel</title>
+  <meta name="description" content="Most of your code is transitive; lockfiles, integrity hashes, and pinning are how you control what actually ships." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f59e0b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="transitive-deps">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Transitive Dependencies, Lockfiles &amp; Pinning</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>You wrote almost none of the code you ship.</strong> A handful of direct dependencies pull in hundreds of <em>transitive</em> ones, and by default your package manager is free to resolve any of them to a newer version on the next install. Lockfiles, integrity hashes, and pinning are the controls that turn "whatever the registry served today" into "exactly these bytes, verified" — which is the difference between a reproducible build and a supply-chain incident waiting to happen.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>When you add one package, you rarely add one package. You declare a <strong>direct dependency</strong> in your manifest (<code>package.json</code>, <code>requirements.in</code>, <code>go.mod</code>). That package declares its own dependencies. Those declare theirs. The result is a <strong>dependency tree</strong> — often thousands of nodes deep and wide — and every node runs with the same privileges as your application code.</p>
+          <p>The subtle part is <em>version ranges</em>. Manifests usually specify a range, not an exact version. In npm, <code>"lodash": "^4.17.0"</code> means "any 4.x at or above 4.17.0." So the manifest does not describe what you build — it describes a <em>set</em> of things you might build. Which one you actually get is decided at install time by the resolver, and it can differ between your laptop, CI, and production.</p>
+          <div class="code" data-lang="text">
+            <div class="code-bar"><span class="lang">text</span></div>
+            <pre><code>your-app
+├─ express  ^4.18.0      (direct — you chose it)
+│  ├─ body-parser  ~1.20  (transitive)
+│  │  └─ qs  6.11.x        (transitive of a transitive)
+│  └─ cookie  0.5.x        (transitive)
+└─ lodash  ^4.17.0       (direct)</code></pre>
+          </div>
+          <p>Two things follow. First, a <strong>trust boundary</strong> problem: <code>qs</code> was never a decision you made, yet its author (or anyone who compromises their registry account) can run code in your build and at your runtime. See <a href="trust-boundaries.html">Trust Boundaries</a>. Second, a <strong>reproducibility</strong> problem: if the range floats, a malicious or broken version published upstream can enter your build with no change to <em>your</em> code at all.</p>
+          <p>A <strong>lockfile</strong> closes both gaps. It records the <em>exact</em> version of every node in the resolved tree — direct and transitive — plus, ideally, a cryptographic <strong>integrity hash</strong> of each artifact. Install from the lockfile and you get the same tree every time, and the hash proves the bytes were not swapped underneath you.</p>
+          <div class="callout note">
+            <div class="callout-title">Manifest vs. lockfile</div>
+            The manifest is your <em>intent</em> ("something in the 4.x line"). The lockfile is the <em>fact</em> ("4.17.21, sha512-…"). Builds must be driven by the fact, not re-resolved from intent on every machine.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>These bugs live in config, not application logic. The tell is always the same: <strong>an install that is allowed to re-resolve versions or skip hash verification.</strong> Train your eye on the install command and the presence — or absence — of a committed lockfile.</p>
+
+          <h3>npm — the install that ignores the lockfile</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">Dockerfile</span><span class="lang">docker</span></div>
+              <pre><code>COPY package.json ./
+# no lockfile copied; npm install re-resolves every range
+# to the newest matching version at build time
+RUN npm install --omit=dev</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">Dockerfile</span><span class="lang">docker</span></div>
+              <pre><code>COPY package.json package-lock.json ./
+# npm ci installs the EXACT locked tree and verifies
+# every integrity hash; fails if lockfile is out of sync
+RUN npm ci --omit=dev</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>npm install</code> in CI or a Dockerfile, especially without <code>package-lock.json</code> copied alongside <code>package.json</code>. <code>npm install</code> may <em>rewrite</em> the lockfile and pull newer transitive versions; <code>npm ci</code> installs the lockfile verbatim and aborts on any drift. In review, grep the build for <code>install</code> vs <code>ci</code>.</div>
+
+          <h3>Python — floating requirements with no hashes</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">requirements.txt</span><span class="lang">text</span></div>
+              <pre><code>flask&gt;=2.0
+requests
+# transitive deps (urllib3, certifi, …) are unlisted
+# and unpinned; every build resolves them fresh, no hashes</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">requirements.txt (compiled)</span><span class="lang">text</span></div>
+              <pre><code># pip-compile --generate-hashes requirements.in
+flask==2.3.3 \
+    --hash=sha256:09c347a92aa7ff4a8e7f3206795f30d826654baf38b873d0744cd571ca609efc
+urllib3==2.0.7 \
+    --hash=sha256:c97dfde1f7bd43a71c8d2a58e369e9b2bf692d1334ea9f9cae55add7d0dd8f84
+# … every transitive dep pinned + hashed</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a <code>requirements.txt</code> with bare package names, <code>&gt;=</code>, or <code>*</code> and <strong>no</strong> <code>--hash</code> lines. That file cannot produce a reproducible build. The fixed form is generated by <code>pip-compile --generate-hashes</code> from a small <code>requirements.in</code>, then installed with <code>pip install --require-hashes -r requirements.txt</code>.</div>
+
+          <h3>Overriding one bad transitive version</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">package.json</span><span class="lang">json</span></div>
+              <pre><code>{
+  "dependencies": { "express": "^4.18.0" }
+  // express pulls in a vulnerable transitive
+  // (say qs &lt; 6.11.1); you cannot edit express's
+  // manifest, so the bad version keeps resolving
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">package.json</span><span class="lang">json</span></div>
+              <pre><code>{
+  "dependencies": { "express": "^4.18.0" },
+  "overrides": {
+    "qs": "6.11.1"   // force the safe transitive
+  }
+}
+// then: npm install &amp;&amp; npm ci to relock</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a known-vulnerable package deep in the tree that you don't depend on directly. You can't wait for the intermediate maintainer to bump it — use <code>overrides</code> (npm), <code>resolutions</code> (Yarn/pnpm), or a constraints file (pip) to force the fixed version, then relock. In review, check that such overrides are documented and revisited, not left forever.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>This review is a <strong>configuration audit</strong>, not a code hunt. You are answering three questions: is the full tree pinned, is it verified, and does the build actually use the lock?</p>
+
+          <h4>1. Inventory the manifests, lockfiles, and install commands</h4>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># manifests present but lockfiles missing? floating installs in CI?
+rg -n --hidden -g '!node_modules' \
+  'npm install|pip install(?!.*--require-hashes)|yarn add|go get' \
+  Dockerfile* .github/ *.sh
+# which lockfiles exist at the repo root
+ls package-lock.json yarn.lock pnpm-lock.yaml poetry.lock go.sum 2&gt;/dev/null</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Manifest committed, lockfile not</td><td>no <code>package-lock.json</code> in git</td><td class="diff-advanced">Non-reproducible; fix now</td></tr>
+                <tr><td>Re-resolving install in CI</td><td><code>npm install</code>, bare <code>pip install</code></td><td class="diff-advanced">Floats transitive versions</td></tr>
+                <tr><td>No integrity hashes</td><td><code>requirements.txt</code> without <code>--hash</code></td><td class="diff-core">Bytes unverified</td></tr>
+                <tr><td>Lockfile + verified install</td><td><code>npm ci</code>, <code>--require-hashes</code></td><td class="diff-intro">Good</td></tr>
+                <tr><td>Wildcard range</td><td><code>"x": "*"</code>, <code>x&gt;=1</code></td><td class="diff-core">Review; prefer a bounded range</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Let the tree tell you what actually resolved</h4>
+          <p>The manifest lies about the tree; the resolver knows the truth. Print it and diff it against a scanner:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># full resolved tree, including transitive nodes
+npm ls --all
+# who pulled in a specific transitive package?
+npm why qs
+# audit the LOCKED tree against advisories (fails CI on findings)
+npm audit --audit-level=high
+# Python equivalent with pip-audit over the compiled file
+pip-audit -r requirements.txt</code></pre>
+          </div>
+          <p>Wire the audit into CI so a newly-disclosed vulnerability in a transitive dependency breaks the build. This is exactly the job of <a href="sca.html">Software Composition Analysis</a>; a bot like <a href="dependabot.html">Dependabot</a> then opens the version-bump PRs, and an <a href="sbom.html">SBOM</a> gives you the machine-readable inventory to query when the next advisory lands.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Commit a lockfile and install from it.</strong> Generate the lock (<code>npm install</code> / <code>pip-compile</code> / <code>go mod tidy</code>), commit it, and make CI install with the verifying command: <code>npm ci</code>, <code>pip install --require-hashes</code>, <code>go build</code> against a checked <code>go.sum</code>. The lockfile pins <em>every</em> node in the tree, not just your direct picks.</li>
+            <li><strong>Turn on integrity hashes.</strong> A pinned version still trusts the registry to serve the same bytes for that version. A hash removes that trust: <code>--generate-hashes</code> in pip-tools, the <code>integrity</code> field npm writes automatically. Verify on install, not just on resolve.</li>
+            <li><strong>Bound your ranges.</strong> Prefer caret/tilde ranges over <code>*</code> or unbounded <code>&gt;=</code>. The range is your intent; keep it narrow enough that a major-version jump can't sneak in transitively.</li>
+            <li><strong>Override or vendor when you must.</strong> Use <code>overrides</code>/<code>resolutions</code>/constraints to force-fix a bad transitive without waiting on an upstream release. For a small, high-stakes, or abandoned dependency, <strong>vendoring</strong> (checking the source into your repo) trades update convenience for full control and auditability.</li>
+            <li><strong>Automate the treadmill.</strong> Pinning without updates rots into a pile of known-vulnerable versions. Pair the lockfile with <a href="dependabot.html">Dependabot</a> and an <a href="sca.html">SCA</a> gate so bumps arrive as reviewable PRs.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We pinned our direct deps" is not enough</div>
+            Pinning only the handful of packages in your manifest leaves the hundreds of transitive nodes free to float. Most of your attack surface is transitive — that is the entire point of this lesson. Reproducibility comes from a <strong>lockfile that pins the whole resolved tree</strong>, not from tight version strings on your direct dependencies. Likewise, a lockfile you never install from (still running <code>npm install</code> in CI) buys you nothing.
+          </div>
+          <div class="callout tip">
+            <div class="callout-title">Make drift loud</div>
+            <code>npm ci</code> and <code>--require-hashes</code> <em>fail the build</em> when the resolved tree doesn't match the lock. That failure is a feature: it catches an unexpected transitive change — malicious or accidental — before it ships.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Uncontrolled dependency resolution is catalogued as <a href="https://cwe.mitre.org/data/definitions/1104.html" target="_blank" rel="noopener">CWE-1104: Use of Unmaintained Third Party Components</a>, and the risk sits squarely under OWASP's <a href="https://owasp.org/Top10/A06_2021-Vulnerable_and_Outdated_Components/" target="_blank" rel="noopener">A06:2021 – Vulnerable and Outdated Components</a>. The reason this category is so persistent is structural: the vulnerable code usually isn't yours, and you can't see it without deliberately enumerating the tree.</p>
+          <ul>
+            <li>The <strong>event-stream</strong> incident (2018) is the canonical transitive attack: a popular npm package's new maintainer added a malicious dependency (<code>flatmap-stream</code>) that targeted a specific downstream wallet app. Almost nobody depended on the malicious package directly — it rode in transitively, which is exactly why it spread quietly.</li>
+            <li><strong>ua-parser-js</strong> (2021) was compromised via a hijacked maintainer account; malicious versions were published and installed by any build with a floating range, showing how a lockfile-less install turns an upstream compromise into <em>your</em> incident.</li>
+            <li>Studies of the npm ecosystem repeatedly find that installing an average package pulls in <em>dozens</em> of transitive dependencies and exposes the project to code from many independent maintainers — each an account-takeover or malicious-update risk. Related classes to know: <a href="typosquatting.html">typosquatting</a> and <a href="dependency-confusion.html">dependency confusion</a>.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>You pinned every dependency in <code>package.json</code> to an exact version. Are your builds now reproducible?</summary>
+            <div class="answer">No. Exact versions on your <em>direct</em> dependencies say nothing about the transitive tree those packages resolve. Without a committed lockfile installed via <code>npm ci</code>, each transitive node can still resolve to a newer version. Reproducibility requires pinning the whole resolved tree — that's what the lockfile does.</div>
+          </details>
+          <details class="quiz">
+            <summary>What does <code>npm ci</code> give you that <code>npm install</code> does not?</summary>
+            <div class="answer"><code>npm ci</code> installs the exact tree recorded in <code>package-lock.json</code>, verifies each package's integrity hash, and fails if the lockfile and manifest disagree. <code>npm install</code> may re-resolve ranges to newer versions and rewrite the lockfile. In CI you want the verifying, non-mutating command so an unexpected transitive change breaks the build instead of shipping silently.</div>
+          </details>
+          <details class="quiz">
+            <summary>A transitive dependency three levels deep has a known CVE, but the package that pulls it in hasn't released a fix. What can you do today?</summary>
+            <div class="answer">Force the fixed version yourself: <code>overrides</code> in npm, <code>resolutions</code> in Yarn/pnpm, or a constraints file with pip. This overrides the resolved version of that transitive node regardless of what the intermediate package requests. Relock and audit, and track the override so you can remove it once upstream catches up.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why add integrity hashes when the version is already pinned?</summary>
+            <div class="answer">A pinned version still trusts the registry to keep serving the same bytes for that version. A hash pins the <em>content</em>, not just the label: if the artifact is republished, tampered with, or served from a poisoned mirror, verification fails on install. Version pinning controls <em>which</em> release; the hash proves it's the release you reviewed.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>A lockfile (<code>package-lock.json</code>, <code>yarn.lock</code>, <code>pnpm-lock.yaml</code>, <code>poetry.lock</code>, <code>go.sum</code>) is committed for every manifest.</span></li>
+            <li><span>CI and Dockerfiles install with a verifying command (<code>npm ci</code>, <code>pip install --require-hashes</code>) — never a re-resolving <code>npm install</code> or bare <code>pip install</code>.</span></li>
+            <li><span>Integrity hashes are present and verified (npm <code>integrity</code> fields, <code>pip-compile --generate-hashes</code>).</span></li>
+            <li><span>Version ranges are bounded — no <code>*</code> or unbounded <code>&gt;=</code> on direct dependencies.</span></li>
+            <li><span>The full resolved tree has been inventoried (<code>npm ls --all</code>), not just the direct manifest.</span></li>
+            <li><span>An SCA/audit step (<code>npm audit</code>, <code>pip-audit</code>) runs in CI and fails the build on high-severity transitive findings.</span></li>
+            <li><span>Any <code>overrides</code>/<code>resolutions</code>/constraints forcing a transitive version are documented and periodically revisited.</span></li>
+            <li><span>An automated update path (Dependabot/Renovate) keeps the pinned tree from rotting into known-vulnerable versions.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Most of your shipped code is <strong>transitive</strong> — pulled in by your direct dependencies and running with full privilege.</li>
+            <li>A manifest describes <em>intent</em> (a version range); a <strong>lockfile</strong> pins the <em>fact</em> — the exact, whole resolved tree.</li>
+            <li>Pin <strong>and verify</strong>: version pins choose the release, <strong>integrity hashes</strong> prove the bytes. Install from the lock with a verifying command so drift fails the build.</li>
+            <li>Pinning is only half the job — pair it with automated updates (<a href="dependabot.html">Dependabot</a>) and <a href="sca.html">SCA</a> so the tree stays both stable and patched.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/1104.html" target="_blank" rel="noopener">CWE-1104</a> · <a href="https://owasp.org/Top10/A06_2021-Vulnerable_and_Outdated_Components/" target="_blank" rel="noopener">OWASP A06:2021</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Vulnerable_Dependency_Management_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Vulnerable Dependency Management Cheat Sheet</a> · <a href="https://docs.npmjs.com/cli/v10/commands/npm-ci" target="_blank" rel="noopener">npm ci docs</a> · <a href="https://pip-tools.readthedocs.io/" target="_blank" rel="noopener">pip-tools</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Reviewing Authentication, Authorization &amp; Input Validation — Sentinel</title>
+  <meta name="description" content="A focused method for the three areas that produce the most severe findings: authN, authZ, and input handling." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%2334d399' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="reviewing-authz">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Reviewing Authentication, Authorization &amp; Input Validation</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Three questions decide most of a review's severe findings:</strong> <em>who are you</em> (authentication), <em>are you allowed to do this</em> (authorization), and <em>is this input safe to act on</em> (validation). Injection bugs are loud and tool-friendly; broken access control is quiet, per-endpoint, and the single most common serious flaw in real code. This lesson gives you a repeatable way to walk each entry point and prove the check exists — or find where it doesn't.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Every request that reaches your code has already crossed a trust boundary. The transport told you nothing trustworthy about the caller; your application is responsible for establishing three facts before it acts. Get them in order — they build on each other:</p>
+          <ul>
+            <li><strong>Authentication (authN)</strong> — <em>proof of identity.</em> The request carries a credential (session cookie, bearer token, API key). AuthN turns that credential into a verified principal, or rejects it. A missing authN check means anyone is treated as a valid user.</li>
+            <li><strong>Authorization (authZ)</strong> — <em>proof of permission.</em> Given a known principal, is this specific principal allowed to perform this specific action on this specific object? AuthZ is per-request and per-object. A missing authZ check means a valid user can act as any other user.</li>
+            <li><strong>Input validation</strong> — <em>proof the data is well-formed.</em> Even an authenticated, authorized caller sends data. Validation constrains that data to what the code expects — shape, type, range, membership — at the trust boundary, before it flows to a sink.</li>
+          </ul>
+          <p>The classic failure is <strong>Insecure Direct Object Reference (IDOR)</strong>: authN passes, but the code trusts an ID from the request without checking ownership.</p>
+          <div class="code" data-lang="python">
+            <div class="code-bar"><span class="lang">python</span></div>
+            <pre><code>@app.get("/api/invoices/&lt;invoice_id&gt;")
+@login_required                       # authN: you are *a* user
+def get_invoice(invoice_id):
+    inv = db.invoices.find(invoice_id)  # authZ: MISSING
+    return inv.json()                   # any logged-in user reads any invoice</code></pre>
+          </div>
+          <p>The user is authenticated, so this <em>feels</em> guarded. But nothing checks that <code>invoice_id</code> belongs to the caller. Change the number in the URL and you read someone else's invoice. The check that is missing is the one the eye skips over precisely because a login decorator is sitting right above it.</p>
+          <div class="callout note">
+            <div class="callout-title">AuthN is not authZ</div>
+            "Logged in" answers <em>who</em>, never <em>allowed to do this</em>. The most expensive review misses come from seeing an authentication gate at the top of a handler and assuming authorization is handled too. They are separate decisions and need separate checks. See <a href="access-control.html">Access Control</a> and <a href="broken-auth.html">Broken Authentication</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>Access-control bugs are about the check that <em>isn't there</em>, so the review skill is reading for absence, not presence. Train your eye on the three shapes below.</p>
+
+          <h3>1. Object-level authZ — check ownership, not just login</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">documents.py</span><span class="lang">python</span></div>
+              <pre><code>@app.get("/api/docs/&lt;doc_id&gt;")
+@login_required
+def get_doc(doc_id):
+    # trusts doc_id straight from the URL
+    doc = Document.get(doc_id)
+    return doc.to_json()</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">documents.py</span><span class="lang">python</span></div>
+              <pre><code>@app.get("/api/docs/&lt;doc_id&gt;")
+@login_required
+def get_doc(doc_id):
+    doc = Document.get(doc_id)
+    if doc is None or doc.owner_id != current_user.id:
+        abort(404)          # scope the query to the caller
+    return doc.to_json()</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> an object fetched by an ID that came from the request, then returned or mutated with no comparison against <code>current_user</code>. Grep every handler for the object lookup and ask "where is <code>owner_id ==</code>?" Prefer scoping the query itself (<code>Document.get(doc_id, owner_id=current_user.id)</code>) so the check can't be forgotten. Return <code>404</code> not <code>403</code> to avoid leaking that the object exists.</div>
+
+          <h3>2. Function-level authZ — enforce role on the server, per action</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">admin.js</span><span class="lang">javascript</span></div>
+              <pre><code>// the UI only shows this button to admins,
+// so the endpoint "doesn't need" a check
+app.post("/api/users/:id/promote", requireLogin,
+  async (req, res) =&gt; {
+    await User.setRole(req.params.id, "admin");
+    res.json({ ok: true });
+  });</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">admin.js</span><span class="lang">javascript</span></div>
+              <pre><code>app.post("/api/users/:id/promote", requireLogin,
+  requireRole("admin"),            // server-side, every time
+  async (req, res) =&gt; {
+    await User.setRole(req.params.id, "admin");
+    res.json({ ok: true });
+  });</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a privileged action (delete, promote, refund, export) guarded only by <code>requireLogin</code>, with the role assumption living in the front end. The client is attacker-controlled; a hidden button is not a control. Look for state-changing routes whose only middleware is authentication.</div>
+
+          <h3>3. Input validation — allow-list at the boundary</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">signup.py</span><span class="lang">python</span></div>
+              <pre><code>def create_user(payload):
+    # whatever the client sent becomes the row
+    user = User(**payload)     # mass assignment
+    user.save()                # attacker sets role="admin"
+    return user</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">signup.py</span><span class="lang">python</span></div>
+              <pre><code>ALLOWED = {"email", "name", "password"}
+
+def create_user(payload):
+    data = {k: payload[k] for k in ALLOWED if k in payload}
+    validate_email(data.get("email"))     # shape + type
+    user = User(**data, role="user")      # server sets role
+    user.save()
+    return user</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a request body spread directly into a model, ORM update, or object constructor (<code>User(**payload)</code>, <code>Object.assign(entity, req.body)</code>, <code>@ModelAttribute</code> with no field list). Validation should be a positive allow-list of accepted fields and their types — reject the unexpected, never blocklist the known-bad. See <a href="trust-boundaries.html">Trust Boundaries</a>.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Access-control review is an <strong>entry-point census</strong>, not a sink hunt. You cannot grep for a bug that is defined by an <em>absent</em> line, so the method is: list every route, then prove each one carries the check it needs. Absence is the finding.</p>
+
+          <h4>1. Inventory the entry points</h4>
+          <p>Enumerate every route and handler in the app, then read each for its guard:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># every HTTP entry point across common stacks
+rg -n "@(app|router)\.(get|post|put|patch|delete)|@(Get|Post|Put|Delete)Mapping|route\(|app\.(get|post|put|patch|delete)\(" \
+  --type-add 'code:*.{py,js,ts,java,go,rb}' -tcode</code></pre>
+          </div>
+          <p>Build a small table: route, method, does it change state, required role, and the exact line that enforces authN and authZ. Any row with a blank enforcement column is a finding to run down.</p>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Object fetched by request ID, no owner check</td><td><code>Doc.get(req.params.id)</code></td><td class="diff-advanced">IDOR — almost always a bug</td></tr>
+                <tr><td>State-changing route, authN only</td><td><code>post(..., requireLogin, ...)</code></td><td class="diff-core">Check for missing role gate</td></tr>
+                <tr><td>Role decided in the client</td><td><code>if (user.isAdmin) showButton()</code></td><td class="diff-advanced">Not a control</td></tr>
+                <tr><td>Request body spread into a model</td><td><code>User(**body)</code>, <code>Object.assign(e, body)</code></td><td class="diff-core">Mass assignment</td></tr>
+                <tr><td>Scoped query with owner in WHERE</td><td><code>Doc.get(id, owner_id=me)</code></td><td class="diff-intro">Safe pattern</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the pattern as a Semgrep rule</h4>
+          <p>You can't assert "a check exists" easily, but you <em>can</em> flag the highest-signal shape — a route object lookup that never references the current user — and force a human to justify each hit:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">missing-object-authz.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: fetch-by-id-without-owner-check
+    languages: [python]
+    severity: WARNING
+    message: &gt;
+      Object fetched by a request-supplied id. Confirm the query is
+      scoped to current_user or ownership is checked before use.
+    patterns:
+      - pattern: $MODEL.get($ID)
+      - pattern-inside: |
+          def $FN(..., $ID, ...):
+            ...
+      - pattern-not-inside: |
+          def $FN(...):
+            ...
+            if ... current_user ...:
+              ...</code></pre>
+          </div>
+          <p>Treat this as a review aid, not a gate: it surfaces every fetch-by-id for a human to confirm. See <a href="semgrep.html">Writing Semgrep Rules</a> to lift it into taint mode and reduce noise.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Authorize on the server, at every entry point, per object.</strong> The check belongs next to the data access, not in the UI and not once at login. Prefer <em>scoping the query</em> to the caller (<code>WHERE owner_id = :me</code>) so a forgotten <code>if</code> can't leak data — the database returns nothing instead.</li>
+            <li><strong>Centralize the decision, apply it everywhere.</strong> A single <code>can(user, action, resource)</code> policy function (or middleware / decorator) beats scattered inline <code>if</code>s that drift out of sync. Consistency is the property you are protecting: the same rule on every route.</li>
+            <li><strong>Deny by default.</strong> New routes should be unreachable until a policy explicitly grants access. A base controller that requires authorization unless a handler opts out turns "forgot to add the check" into a safe failure instead of an open door.</li>
+            <li><strong>Validate as a positive allow-list at the boundary.</strong> Accept a known set of fields with known types and ranges; reject everything else. Bind sensitive fields (<code>role</code>, <code>owner_id</code>, <code>price</code>) on the server only. See <a href="security-principles.html">Security Principles</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">Hiding the button is not authorization</div>
+            The most common broken "fix" is removing a link or disabling a control in the front end and calling the endpoint protected. The client is fully attacker-controlled: anyone can replay the request with <code>curl</code>. The same goes for "security through obscure IDs" — using UUIDs instead of sequential integers slows enumeration but is not access control; the object still returns to any caller who learns the ID. The check must run on the server, on every request, against the authenticated principal.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Missing authorization is <a href="https://cwe.mitre.org/data/definitions/862.html" target="_blank" rel="noopener">CWE-862 (Missing Authorization)</a>; a request path with no authentication at all is <a href="https://cwe.mitre.org/data/definitions/306.html" target="_blank" rel="noopener">CWE-306 (Missing Authentication for Critical Function)</a>. Both sit under OWASP's <strong>A01:2021 – Broken Access Control</strong>, which rose to the <em>number one</em> category in the 2021 Top 10 — the most commonly found serious weakness class across tested applications.</p>
+          <ul>
+            <li><strong>IDOR is endemic.</strong> Object-level authorization bugs — reading or editing another user's records by changing an ID — are among the most reported flaws in API bug-bounty programs, because they are invisible to a scanner and trivial to test by hand. OWASP's API Security Top 10 lists Broken Object Level Authorization (BOLA) as its #1 API risk.</li>
+            <li><strong>Mass assignment</strong> (CWE-915) has repeatedly let users escalate privilege by adding an unexpected field — the canonical public example being the 2012 GitHub incident where a crafted parameter updated a field the form never intended to expose.</li>
+            <li><strong>The pattern, not the CVE, is the lesson.</strong> These bugs rarely get famous CVE numbers because they live in application code, not shipped libraries. That is exactly why source review — not a dependency scanner — is where they get caught.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>A handler has <code>@login_required</code> at the top and fetches a record by an ID from the URL. Is it safe?</summary>
+            <div class="answer">No. <code>@login_required</code> is authentication — it proves the caller is <em>some</em> valid user. It says nothing about whether this user may access <em>this</em> record. Without an ownership or role check (ideally by scoping the query to <code>current_user</code>), any logged-in user can read or modify any record by changing the ID. That is IDOR / CWE-862.</div>
+          </details>
+          <details class="quiz">
+            <summary>The admin panel button only renders for admins. Does the promote endpoint still need a server-side role check?</summary>
+            <div class="answer">Yes, always. The front end is attacker-controlled; hiding a button changes nothing about what requests the server accepts. Anyone can send the POST directly with <code>curl</code> or a proxy. Authorization must be enforced on the server, on every state-changing action, regardless of what the UI shows.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why prefer a positive allow-list over a blocklist for input validation?</summary>
+            <div class="answer">A blocklist tries to enumerate every bad input and inevitably misses encodings, new fields, and edge cases; it fails open. An allow-list states exactly what is acceptable — these fields, this type, this range, this set — and rejects everything else, so unknown or malicious input fails closed. For mass assignment specifically, an allow-list of bindable fields stops a client from setting <code>role</code> or <code>owner_id</code> it was never meant to touch.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every route/handler has been inventoried, with its required authN and authZ recorded per entry point.</span></li>
+            <li><span>Authentication and authorization are treated as separate checks — a login gate is never assumed to cover permission.</span></li>
+            <li><span>Every object fetched by a request-supplied ID is scoped to, or checked against, the current user (no IDOR).</span></li>
+            <li><span>Every state-changing action (delete, promote, refund, export) enforces its required role on the server, not in the UI.</span></li>
+            <li><span>The authorization decision is centralized and applied consistently across all routes, with deny-by-default for new ones.</span></li>
+            <li><span>Input is validated as a positive allow-list of fields, types, and ranges at the trust boundary.</span></li>
+            <li><span>Sensitive fields (role, owner_id, price, flags) are set server-side and cannot be mass-assigned from the request body.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li><strong>AuthN, authZ, and validation are three separate questions</strong> — who, allowed, and well-formed — and each needs its own check at every entry point.</li>
+            <li><strong>Broken access control is the #1 serious flaw</strong> and is invisible to scanners; you find it by census, reading each route for the check that should be there.</li>
+            <li><strong>Scope the query to the caller</strong> instead of adding an <code>if</code> after the fetch — a forgotten scope returns nothing; a forgotten <code>if</code> leaks everything.</li>
+            <li><strong>Enforce on the server, allow-list the input,</strong> and set sensitive fields server-side. UI-only controls and obscure IDs are not authorization.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/862.html" target="_blank" rel="noopener">CWE-862</a> · <a href="https://cwe.mitre.org/data/definitions/306.html" target="_blank" rel="noopener">CWE-306</a> · <a href="https://owasp.org/Top10/A01_2021-Broken_Access_Control/" target="_blank" rel="noopener">OWASP A01:2021</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Authorization Cheat Sheet</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Input_Validation_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Input Validation Cheat Sheet</a> · related: <a href="access-control.html">Access Control</a>, <a href="broken-auth.html">Broken Authentication</a>, <a href="pr-review.html">Reviewing a Pull Request</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

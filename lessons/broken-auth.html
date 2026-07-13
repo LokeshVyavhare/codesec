@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Broken Authentication &amp; Session Management — Sentinel</title>
+  <meta name="description" content="How apps prove who a user is — credential storage, session tokens, fixation, and recovery — where it breaks, and how to review it." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f2545b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="broken-auth">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Broken Authentication &amp; Session Management</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Authentication answers one question: are you who you claim to be?</strong> Everything that proves it — the password you store, the token you hand back, the reset link you email — is a place where an attacker can slip in as someone else. Get any single step wrong and access control downstream is protecting the wrong identity. This lesson teaches you to see the weak link across the whole login lifecycle and to close it.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Authentication is a one-time event: the user presents a secret, the server checks it, and — because HTTP is stateless — the server hands back a <strong>session token</strong> that stands in for "I already proved who I am." Every later request carries that token instead of the password. So authentication is really two systems, and either can break:</p>
+          <ul>
+            <li><strong>The credential check</strong> — verifying the password, second factor, or reset code.</li>
+            <li><strong>The session</strong> — minting, transporting, and eventually destroying the token that represents the logged-in user.</li>
+          </ul>
+          <p>Attackers do not "hack the password." They exploit the seams: a token that was predictable, a token that survived logout, a token the attacker planted <em>before</em> you logged in, a reset flow that never really proved identity, or a login form with no rate limit so a botnet can try ten million leaked passwords. Each is a different bug, but they share one root: <strong>a step that was supposed to prove identity did not actually prove it.</strong></p>
+          <p>The clearest example is <strong>session fixation</strong>. Suppose the server accepts whatever session id the browser sends and never changes it at login:</p>
+          <div class="code" data-lang="text">
+            <div class="code-bar"><span class="lang">text</span></div>
+            <pre><code>1. Attacker visits site, is given (or sets) session id = ABC123
+2. Attacker tricks victim into using that same id (a crafted link / injected cookie)
+3. Victim logs in — server keeps id ABC123, now authenticated
+4. Attacker replays ABC123 and is inside the victim's account</code></pre>
+          </div>
+          <p>Nobody stole a password. The attacker just made sure they already knew the session id that would become authenticated. The fix is a single idea you will see repeated below: <strong>rotate the session identifier the moment a privilege level changes.</strong></p>
+          <div class="callout note">
+            <div class="callout-title">Authentication vs. authorization</div>
+            Authentication is <em>who you are</em>; authorization is <em>what you may do</em>. They are separate lessons because they fail separately. A perfect login still needs per-request permission checks — see <a href="access-control.html">Broken Access Control</a>. This lesson is only about proving identity and keeping that proof safe.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The bugs live in ordinary-looking web handlers. Train your eye on three shapes: a session that is not rotated, a credential comparison that leaks or never happens, and a reset flow that trusts the client.</p>
+
+          <h3>1. Session fixation — rotate the id at login</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">auth.py</span><span class="lang">python</span></div>
+              <pre><code>@app.post("/login")
+def login():
+    user = check_password(request.form["u"],
+                          request.form["p"])
+    if user:
+        # reuses the pre-login session id
+        session["uid"] = user.id
+        return redirect("/dashboard")</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">auth.py</span><span class="lang">python</span></div>
+              <pre><code>@app.post("/login")
+def login():
+    user = check_password(request.form["u"],
+                          request.form["p"])
+    if user:
+        session.clear()          # drop the old id
+        session.regenerate()     # mint a brand-new one
+        session["uid"] = user.id
+        return redirect("/dashboard")</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a login handler that sets <code>session["uid"]</code> (or equivalent) without a <code>regenerate</code> / <code>cycle</code> / <code>new session id</code> call first. Any privilege change — login, MFA step-up, "become admin" — must produce a new session identifier. No rotation = fixation.</div>
+
+          <h3>2. Credential check — constant-time compare, no user enumeration</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">login.js</span><span class="lang">javascript</span></div>
+              <pre><code>const user = await db.user(req.body.email);
+if (!user)
+  return res.status(404).json({ error: "no such user" });
+if (user.tokenHash === sha256(req.body.token))  // == leaks timing
+  return issueSession(res, user);
+return res.status(401).json({ error: "bad token" });</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">login.js</span><span class="lang">javascript</span></div>
+              <pre><code>const user = await db.user(req.body.email);
+const hash = user ? user.tokenHash : DUMMY_HASH;   // always hash
+const ok = crypto.timingSafeEqual(
+  Buffer.from(hash), Buffer.from(sha256(req.body.token)));
+if (!user || !ok)
+  return res.status(401).json({ error: "invalid credentials" });
+return issueSession(res, user);</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> two things. A <em>different response</em> for "user not found" vs. "wrong secret" (404 vs 401, or a faster path) hands attackers a user-enumeration oracle. And <code>===</code>/<code>==</code>/<code>.equals()</code> on a secret leaks a timing side channel — use <code>timingSafeEqual</code> / <code>hmac.compare_digest</code>. See <a href="password-storage.html">Password Storage</a> for hashing the secret itself.</div>
+
+          <h3>3. Password reset — bind the token to a user, expire it, single-use</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">reset.py</span><span class="lang">python</span></div>
+              <pre><code>@app.post("/reset")
+def reset():
+    email = request.form["email"]     # trusts the client
+    token = request.form["token"]
+    if token == cache.get("reset:" + email):
+        set_password(email, request.form["new"])
+    # token never deleted; no expiry; email is attacker-chosen</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">reset.py</span><span class="lang">python</span></div>
+              <pre><code>@app.post("/reset")
+def reset():
+    token = request.form["token"]
+    row = db.reset_token(sha256(token))      # look up BY token
+    if not row or row.expires &lt; now() or row.used:
+        abort(400)
+    db.consume(row.id)                        # single-use
+    set_password(row.user_id, request.form["new"])
+    sessions.revoke_all(row.user_id)          # kill live sessions</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a reset flow where the <em>account is chosen by the request</em> (email/uid in the form) instead of being derived from the token itself. Also grep for reset tokens with no <code>expires</code>, no <code>used</code>/consume step, or generated with <code>random</code>/<code>uuid1</code> instead of a CSPRNG. A good reset token <em>is</em> a temporary credential — treat it like one.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Authentication review is a <strong>lifecycle walk</strong>: find where sessions are created, where secrets are compared, and where accounts are recovered, then check each against a short list of invariants.</p>
+
+          <h4>1. Inventory the sinks</h4>
+          <p>Grep for the session and credential entry points, then read each hit:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># login / session / reset surfaces across common stacks
+rg -n "login|logout|session\.(regenerate|cycle|clear|save)|set_password|reset.?token|verify.?otp|mfa|remember.?me" \
+   --type-add 'code:*.{py,js,ts,java,go,rb,php}' -tcode</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Login without session rotation</td><td><code>session["uid"] = ...</code> and no regenerate</td><td class="diff-advanced">Fixation risk</td></tr>
+                <tr><td>Secret compared with <code>==</code></td><td><code>token == expected</code></td><td class="diff-core">Timing leak</td></tr>
+                <tr><td>Enumeration oracle</td><td>404 "no user" vs 401 "bad pass"</td><td class="diff-core">Leaks valid accounts</td></tr>
+                <tr><td>Reset account from request</td><td><code>reset(email_from_form)</code></td><td class="diff-advanced">Account takeover</td></tr>
+                <tr><td>No login rate limit</td><td>unthrottled <code>/login</code></td><td class="diff-core">Credential stuffing</td></tr>
+                <tr><td>Predictable token source</td><td><code>uuid1()</code>, <code>Math.random()</code></td><td class="diff-advanced">Guessable session/reset</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode a pattern as a Semgrep rule</h4>
+          <p>Turn the fixation tell into a rule so it fires on every future PR — flag a login that assigns an identity into the session without regenerating it:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">session-no-regen.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: login-without-session-rotation
+    languages: [python]
+    severity: WARNING
+    message: &gt;
+      User identity assigned to the session without regenerating the
+      session id first. Rotate the session at login to prevent fixation.
+    patterns:
+      - pattern: session[$K] = $UID
+      - pattern-not-inside: |
+          session.regenerate(...)
+          ...
+      - metavariable-regex:
+          metavariable: $K
+          regex: (?i)("uid"|"user_id"|"user")</code></pre>
+          </div>
+          <p>See <a href="jwt.html">JWT Pitfalls</a> if your sessions are stateless tokens — the sink inventory shifts to signature verification and claim checks instead of a server-side store.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Rotate on privilege change.</strong> Regenerate the session id at login, at MFA completion, and at any role elevation. Destroy the old id server-side; do not just overwrite the cookie.</li>
+            <li><strong>Store credentials correctly.</strong> Passwords go through a slow, salted, memory-hard hash (argon2/bcrypt/scrypt); reset and MFA tokens are high-entropy from a CSPRNG, hashed at rest, single-use, and short-lived. See <a href="password-storage.html">Password Storage</a>.</li>
+            <li><strong>Fail identically.</strong> Return the same message and roughly the same timing whether the account exists or not. Always run the hash comparison, even against a dummy hash, so absence of a user is not observable.</li>
+            <li><strong>Protect the session cookie.</strong> <code>HttpOnly</code> (no JS access), <code>Secure</code> (HTTPS only), <code>SameSite=Lax/Strict</code>, a sane idle + absolute timeout, and real logout that deletes the server-side session — not just the cookie.</li>
+            <li><strong>Throttle and add a second factor.</strong> Rate-limit and lock out on failed logins to blunt credential stuffing, and offer MFA. Check new passwords against a breached-password list.</li>
+            <li><strong>Revoke on sensitive change.</strong> Invalidate all live sessions on password reset, email change, or MFA reset, so a stolen session cannot outlive the account recovery.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We set a new cookie at login" is not rotation</div>
+            Overwriting the cookie value in the browser while the server still honors the <em>old</em> session id fixes nothing — the attacker holds the old id, and it is still valid. Rotation must happen <strong>server-side</strong>: the previous session record is destroyed and a fresh id is minted. Likewise, hiding the session id in a URL or "encrypting" a predictable id does not make it unguessable; only a CSPRNG does.
+          </div>
+          <div class="callout tip">
+            <div class="callout-title">Prefer the framework's session, configured</div>
+            Django, Rails, Spring Security, ASP.NET, and Express-session all ship correct session rotation, signed cookies, and CSRF hooks. Most real bugs are misconfiguration — a missing <code>Secure</code> flag, rotation disabled, an infinite timeout — not missing code. Review the config, not just the handlers.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>This class maps to <a href="https://cwe.mitre.org/data/definitions/287.html" target="_blank" rel="noopener">CWE-287 (Improper Authentication)</a>, <a href="https://cwe.mitre.org/data/definitions/384.html" target="_blank" rel="noopener">CWE-384 (Session Fixation)</a>, and <a href="https://cwe.mitre.org/data/definitions/613.html" target="_blank" rel="noopener">CWE-613 (Insufficient Session Expiration)</a>. In the OWASP Top 10 it is <strong>A07:2021 – Identification and Authentication Failures</strong> (formerly "Broken Authentication," long a top-three risk).</p>
+          <ul>
+            <li><strong>Credential stuffing is the dominant attack.</strong> Because billions of username/password pairs have leaked in prior breaches, attackers replay them against unrelated sites at scale. Any login endpoint without rate limiting, lockout, or MFA is a standing target — no software flaw required, just weak lifecycle controls.</li>
+            <li><strong>Session tokens are stolen and replayed.</strong> The 2022 attacks on several SaaS providers showed that once an attacker captures a valid session token (via phishing or infostealer malware), MFA at login is bypassed entirely — the token already represents an authenticated user. This is why short lifetimes, rotation, and revocation matter as much as the login check.</li>
+            <li><strong>Reset flows are a favorite path to account takeover.</strong> Host-header poisoning of reset emails, tokens that never expire, and "choose the account in the request body" bugs turn password recovery into an account-takeover feature. Treat the reset token as a live credential.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why must the session id change at login even if the user authenticated correctly?</summary>
+            <div class="answer">Because the id the browser carried <em>before</em> login may have been known to an attacker — planted via a crafted link or injected cookie. If the server keeps that same id after authenticating, the attacker now holds a valid, authenticated session (session fixation). Regenerating the id server-side at login guarantees the authenticated session uses an identifier the attacker never saw.</div>
+          </details>
+          <details class="quiz">
+            <summary>A login returns "no such user" (404) for unknown emails and "wrong password" (401) otherwise. What's the flaw?</summary>
+            <div class="answer">User enumeration. The different responses let an attacker probe which emails have accounts, sharpening credential-stuffing and phishing lists. Return one generic "invalid credentials" message with uniform status and timing, and always perform the (dummy) hash comparison so the "no user" path is indistinguishable from the "wrong secret" path.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your app uses secure random session tokens and HTTPS. Is that enough to call session management "done"?</summary>
+            <div class="answer">No. Strong, transported-safely tokens still need a full lifecycle: rotation on privilege change, <code>HttpOnly</code>/<code>Secure</code>/<code>SameSite</code> cookie flags, idle and absolute timeouts, real server-side logout, and revocation of all sessions on password reset or MFA change. Insufficient expiration (CWE-613) means a leaked token stays valid far too long.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>The session id is regenerated server-side at login and at every privilege change (no fixation).</span></li>
+            <li><span>Passwords use a slow salted hash; reset/MFA tokens are CSPRNG-generated, hashed at rest, single-use, and expiring.</span></li>
+            <li><span>Credential comparisons use a constant-time function (<code>timingSafeEqual</code>, <code>hmac.compare_digest</code>), never <code>==</code>.</span></li>
+            <li><span>Login and reset return generic, uniform-timing errors — no user-enumeration oracle.</span></li>
+            <li><span>Password-reset targets the account derived from the token, not an email/uid supplied in the request.</span></li>
+            <li><span>Session cookies set <code>HttpOnly</code>, <code>Secure</code>, and <code>SameSite</code>, with idle and absolute timeouts and real server-side logout.</span></li>
+            <li><span>Login endpoints have rate limiting/lockout and MFA; sensitive changes revoke all live sessions.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Authentication is two systems — the credential check and the session — and either failing lets an attacker become someone else.</li>
+            <li>The universal session fix is <strong>rotate the id server-side on any privilege change</strong>; overwriting the cookie is not rotation.</li>
+            <li>Fail <strong>identically</strong> and in <strong>constant time</strong> so login and reset leak neither valid accounts nor secret bytes.</li>
+            <li>Treat reset and MFA tokens as live credentials: high-entropy, hashed, single-use, expiring, and bound to their user.</li>
+            <li>A valid session survives a correct login, so lifecycle — timeouts, logout, revocation — matters as much as the password check.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/287.html" target="_blank" rel="noopener">CWE-287</a> · <a href="https://cwe.mitre.org/data/definitions/384.html" target="_blank" rel="noopener">CWE-384</a> · <a href="https://cwe.mitre.org/data/definitions/613.html" target="_blank" rel="noopener">CWE-613</a> · <a href="https://owasp.org/Top10/A07_2021-Identification_and_Authentication_Failures/" target="_blank" rel="noopener">OWASP A07:2021</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Session Management Cheat Sheet</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Authentication Cheat Sheet</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

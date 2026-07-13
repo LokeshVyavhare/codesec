@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tooling Matrix &amp; Cheat-Sheets — Sentinel</title>
+  <meta name="description" content="The tools referenced throughout the course, organized by what they find, what they cost, and how to run them." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%2394a3b8' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="tool-matrix">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Tooling Matrix &amp; Cheat-Sheets</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>No single tool finds every bug.</strong> Each scanner is built to answer one question well — "is untrusted data reaching a dangerous sink?", "does this dependency have a known CVE?", "is there a secret in this commit?" — and is nearly blind to the others. This lesson is the reference card: which tool answers which question, what it costs to run, and the one command that gets you a first result. Pick by <em>what you need to find</em>, not by popularity.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Security tools sort into a few families by the <em>evidence</em> they read. Knowing the family tells you the tool's blind spots before you run it.</p>
+          <ul>
+            <li><strong>SAST (static analysis)</strong> reads your source code without running it. It reasons about the <em>source → sink</em> flow — the same trust-boundary picture from the vulnerability lessons. Good at injection, XSS, path traversal. Blind to runtime config and to bugs that only appear when real data flows. <a href="testing-landscape.html">Testing Landscape</a> covers the wider taxonomy.</li>
+            <li><strong>SCA (software composition analysis)</strong> ignores your code and reads your <em>dependency manifest</em> (<code>package-lock.json</code>, <code>go.sum</code>, container layers). It matches installed versions against a vulnerability database. It finds <em>known</em> CVEs in code you did not write — nothing about your own logic.</li>
+            <li><strong>Secret scanners</strong> read <em>raw text and git history</em> for high-entropy strings and known key formats (<code>AKIA…</code>, <code>ghp_…</code>). They find credentials, not vulnerabilities.</li>
+          </ul>
+          <p>The four tools this course leans on, one per family plus a container-aware SCA:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Tool</th><th>Family</th><th>Finds</th><th>Cost / friction</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Semgrep</strong></td><td>SAST</td><td>Injection, XSS, unsafe APIs, custom anti-patterns</td><td class="diff-intro">Low — one binary, rules in YAML, seconds to run</td></tr>
+                <tr><td><strong>CodeQL</strong></td><td>SAST (deep taint)</td><td>Cross-function data-flow bugs, whole-program taint</td><td class="diff-core">Higher — builds a DB, minutes; free only for open-source / GitHub</td></tr>
+                <tr><td><strong>Trivy</strong></td><td>SCA + config</td><td>Known CVEs in deps &amp; container images, IaC misconfig</td><td class="diff-intro">Low — one binary, no code build needed</td></tr>
+                <tr><td><strong>gitleaks</strong></td><td>Secret scanner</td><td>Committed credentials, keys, tokens (incl. history)</td><td class="diff-intro">Low — one binary, scans the whole repo &amp; git log</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="callout note">
+            <div class="callout-title">Coverage is a union, not a winner</div>
+            The families barely overlap. Semgrep will never tell you a dependency is vulnerable; Trivy will never notice your own SQL concatenation; neither sees the AWS key in commit <code>3f2a1</code>. A real pipeline runs one of each. Think in <em>layers</em>, the way <a href="security-principles.html">Security Principles</a> frames defense in depth.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>For tooling, the "vulnerability" lives in the <em>invocation</em>. A scanner that runs but never blocks a build, or scans the wrong scope, is theatre — it produces green checks while bugs sail through. Train your eye on the config that silently passes.</p>
+
+          <h3>Semgrep that never fails the build</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">ci.yml</span><span class="lang">yaml</span></div>
+              <pre><code>- name: Semgrep
+  run: semgrep --config auto || true
+  # findings print to the log, exit code swallowed</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">ci.yml</span><span class="lang">yaml</span></div>
+              <pre><code>- name: Semgrep
+  run: semgrep --config auto --error --sarif
+              --output semgrep.sarif
+  # non-zero exit on findings; SARIF uploaded for review</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>|| true</code>, <code>continue-on-error: true</code>, or a missing <code>--error</code> flag. The scan runs, the log fills with findings, and the job is still green. A scanner whose exit code is ignored blocks nothing.</div>
+
+          <h3>Trivy scanning the wrong thing</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">scan.sh</span><span class="lang">bash</span></div>
+              <pre><code># scans the base image only, ignores app deps,
+# and never sets a failure threshold
+trivy image python:3.12-slim</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">scan.sh</span><span class="lang">bash</span></div>
+              <pre><code># scan the built app image; fail the build on
+# fixable HIGH/CRITICAL vulns
+trivy image --exit-code 1 --severity HIGH,CRITICAL \
+  --ignore-unfixed myorg/app:${GIT_SHA}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> Trivy pointed at a stock base image (or run with no <code>--exit-code</code>) reports on layers you do not ship and never gates the pipeline. Scan the <em>artifact you deploy</em> and set a threshold. See <a href="sca.html">Software Composition Analysis</a>.</div>
+
+          <h3>gitleaks pointed at the checkout, not the history</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">ci.yml</span><span class="lang">yaml</span></div>
+              <pre><code>- uses: actions/checkout@v4    # shallow: depth 1
+- run: gitleaks detect --no-git # only the tree
+  # a key deleted last week is invisible</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">ci.yml</span><span class="lang">yaml</span></div>
+              <pre><code>- uses: actions/checkout@v4
+  with: { fetch-depth: 0 }      # full history
+- run: gitleaks detect --redact --exit-code 1
+  # scans every commit; redacts the secret in output</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>--no-git</code> or a shallow checkout (<code>fetch-depth: 1</code>). Secrets are usually <em>removed from the current tree</em> but left in history — the exact case a git-aware scan exists to catch. See <a href="secrets-exposure.html">Secrets Exposure</a>.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>When you inherit a repo, first find out <em>which</em> scanners already run — a missing family is a coverage hole. Grep the CI and config for the invocations:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># inventory security tooling across CI configs and scripts
+rg -n "semgrep|codeql|trivy|gitleaks|grype|snyk|bandit|dependabot" \
+  .github/ ci/ scripts/ Makefile 2&gt;/dev/null</code></pre>
+          </div>
+          <p>Then read each hit for the <em>silently-passing</em> shapes:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Exit code swallowed</td><td><code>|| true</code>, <code>continue-on-error</code></td><td class="diff-advanced">Blocks nothing</td></tr>
+                <tr><td>No severity gate</td><td><code>trivy image</code> without <code>--exit-code</code></td><td class="diff-core">Reports, never fails</td></tr>
+                <tr><td>Wrong scope</td><td><code>--no-git</code>, shallow checkout, base image</td><td class="diff-core">Misses the real target</td></tr>
+                <tr><td>Whole family absent</td><td>SAST present, no SCA or secret scan</td><td class="diff-advanced">Coverage hole</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>To go from zero to a first finding, here is the minimal quick-start for each tool. Each is a single command with sensible defaults:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">quickstart.sh</span><span class="lang">bash</span></div>
+            <pre><code># SAST — Semgrep's curated ruleset, fail on findings
+semgrep --config auto --error .
+
+# SCA + container CVEs — scan a filesystem or lockfiles
+trivy fs --severity HIGH,CRITICAL .
+
+# Secrets — scan the working tree and full git history
+gitleaks detect --redact --verbose
+
+# Deep taint — CodeQL, from GitHub's CLI (needs a build DB)
+codeql database create db --language=javascript
+codeql database analyze db --format=sarif-latest \
+  --output=results.sarif codeql/javascript-queries</code></pre>
+          </div>
+          <p>Semgrep and Trivy give a useful answer in seconds with no setup — start there. CodeQL is worth the extra minutes when you need cross-function taint that pattern matchers miss; see <a href="code-scanning-codeql.html">Code Scanning with CodeQL</a> and <a href="semgrep.html">Writing Semgrep Rules</a> to tune both.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Run one tool per family.</strong> A baseline pipeline is SAST + SCA + secret scan, at minimum. Semgrep + Trivy + gitleaks covers all three with three single-binary installs and no language build. <a href="sca-secret-tools.html">SCA &amp; Secret Tooling</a> goes deeper on the dependency and credential layers.</li>
+            <li><strong>Make findings block by default.</strong> Set a non-zero exit and a severity threshold so a new HIGH stops the merge. A scanner that only logs is a scanner nobody reads.</li>
+            <li><strong>Scan the artifact you ship and the history you keep.</strong> Trivy against the built image, gitleaks against full history — not a base image and a shallow checkout.</li>
+            <li><strong>Baseline, then ratchet.</strong> On a legacy repo, snapshot existing findings as an accepted baseline and fail only on <em>new</em> ones. This is how you turn a wall of red into a gate the team will keep. See <a href="shift-left.html">Shift Left</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We run Semgrep, so we're covered" is not coverage</div>
+            A single SAST tool is the most common false sense of security. It cannot see a known-vulnerable dependency, a leaked API key, or a container CVE — entire classes it was never designed to detect. Coverage is the <em>union</em> of families. One green Semgrep check next to zero SCA and zero secret scanning is a repo with two open doors and a lock on the third.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>This lesson has no single CWE — it is a map to the tools that find them. Two class-level references anchor it: <a href="https://cwe.mitre.org/data/definitions/1395.html" target="_blank" rel="noopener">CWE-1395</a> (dependency on a vulnerable third-party component), the class SCA tools like Trivy exist for, and <a href="https://cwe.mitre.org/data/definitions/798.html" target="_blank" rel="noopener">CWE-798</a> (use of hard-coded credentials), the class secret scanners like gitleaks target. Both map to OWASP <strong>A06:2021 – Vulnerable and Outdated Components</strong> and the secrets guidance across the Top 10.</p>
+          <ul>
+            <li>Semgrep, Trivy, and gitleaks are all open-source and emit <strong>SARIF</strong>, the standard static-analysis result format GitHub's code-scanning UI ingests — so their findings render inline on pull requests without custom glue.</li>
+            <li>CodeQL is the engine behind GitHub's default code scanning; it is free for public repositories and builds a queryable database of your code, which is why it catches multi-hop taint that line-by-line matchers cannot.</li>
+            <li>The families are complementary by design: studies of scanner overlap repeatedly show that different SAST tools — let alone different <em>families</em> — surface largely different findings, which is the empirical case for layering rather than picking a favorite.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Your CI runs Semgrep on every PR and it is green. Are you protected against a known-vulnerable version of <code>lodash</code>?</summary>
+            <div class="answer">No. Semgrep is a SAST tool — it reads <em>your</em> source for anti-patterns. A vulnerable dependency version is a job for SCA (Trivy, or Dependabot / <code>npm audit</code>), which reads the lockfile and matches it against a CVE database. Different family, different evidence. You need both.</div>
+          </details>
+          <details class="quiz">
+            <summary>A developer deleted an AWS key from the code last week and pushed the fix. Why might <code>gitleaks detect --no-git</code> still report the repo clean?</summary>
+            <div class="answer">Because <code>--no-git</code> scans only the current working tree, and the key is gone from the tree — but it still lives in the commit history. A git-aware scan (default mode, with a full-depth checkout) walks every commit and would flag it. Deleting a secret from HEAD does not remove it from git; the credential must be rotated.</div>
+          </details>
+          <details class="quiz">
+            <summary>When is CodeQL worth its extra cost over Semgrep?</summary>
+            <div class="answer">When the bug spans functions or files — untrusted data enters in one place, passes through several helpers, and reaches a sink elsewhere. CodeQL builds a whole-program database and follows that taint across the call graph, catching flows a single-file pattern matcher misses. For fast, targeted checks on known shapes, Semgrep is cheaper and usually enough.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>The pipeline runs at least one tool from each family: SAST, SCA, and secret scanning.</span></li>
+            <li><span>Every scanner uses a non-zero exit code / severity threshold so findings actually block a merge.</span></li>
+            <li><span>No invocation swallows the result with <code>|| true</code> or <code>continue-on-error: true</code>.</span></li>
+            <li><span>Trivy scans the built, deployed artifact — not just a stock base image — with a fail threshold.</span></li>
+            <li><span>Secret scanning runs against full git history (<code>fetch-depth: 0</code>), not a shallow checkout or <code>--no-git</code>.</span></li>
+            <li><span>Legacy repos use an accepted baseline so the gate fails only on new findings.</span></li>
+            <li><span>Tools emit SARIF (or equivalent) so results surface on the PR instead of buried in logs.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Pick a tool by the <strong>question it answers</strong>: SAST for your code, SCA for your dependencies, secret scanners for your credentials.</li>
+            <li>The families barely overlap — <strong>coverage is their union</strong>. One SAST tool alone leaves two doors open.</li>
+            <li>Semgrep, Trivy, and gitleaks each give a first result from a <strong>single command</strong> with no build; CodeQL costs more but follows cross-function taint.</li>
+            <li>A scanner that runs but never <strong>blocks</strong> — swallowed exit code, no threshold, wrong scope — is theatre. Make findings gate the merge.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/1395.html" target="_blank" rel="noopener">CWE-1395</a> · <a href="https://owasp.org/Top10/A06_2021-Vulnerable_and_Outdated_Components/" target="_blank" rel="noopener">OWASP A06:2021</a> · <a href="https://semgrep.dev/docs/" target="_blank" rel="noopener">Semgrep docs</a> · <a href="https://trivy.dev/latest/docs/" target="_blank" rel="noopener">Trivy docs</a> · <a href="https://codeql.github.com/docs/" target="_blank" rel="noopener">CodeQL docs</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

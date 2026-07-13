@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Insecure Deserialization — Sentinel</title>
+  <meta name="description" content="Reconstructing objects from untrusted bytes can execute attacker-chosen code; here is the mechanism and the safe alternatives." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f2545b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="deserialization">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Insecure Deserialization</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Deserialization turns bytes back into objects — and in the wrong formats, into <em>behavior</em>.</strong> When a library reconstructs an object graph from attacker-controlled data, it can be tricked into constructing dangerous objects and running their methods during load. The payload never calls your code directly; it rides existing classes already on your classpath into remote code execution. The fix is to stop deserializing untrusted input with code-capable formats and move to schema-bound data formats instead.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p><strong>Serialization</strong> flattens an in-memory object into bytes you can store or send; <strong>deserialization</strong> rebuilds the object from those bytes. The danger is that some formats serialize more than data — they serialize <em>type information and construction logic</em>. To rebuild the object, the library must instantiate the named classes and run hook methods on them. If the attacker controls the bytes, the attacker controls which classes get built and which hooks run.</p>
+          <p>This is the same source → sink shape as every injection bug (see <a href="trust-boundaries.html">Trust Boundaries</a>). The <strong>source</strong> is untrusted bytes — a cookie, a request body, a message off a queue, a file upload. The <strong>sink</strong> is the deserialize call. What makes it worse than string injection is that the interpreter here is your entire object model.</p>
+          <p>Python's <code>pickle</code> is the clearest example. Pickle is a tiny stack-based virtual machine, and one of its opcodes literally calls a function. An object can define <code>__reduce__</code> to say "to rebuild me, call this callable with these arguments":</p>
+          <div class="code" data-lang="python">
+            <div class="code-bar"><span class="lang">python</span></div>
+            <pre><code>import pickle, os
+
+class Exploit:
+    def __reduce__(self):
+        # tells pickle: "to reconstruct me, run this"
+        return (os.system, ("id > /tmp/pwned",))
+
+payload = pickle.dumps(Exploit())   # attacker builds bytes
+# ...anywhere that trusts those bytes:
+pickle.loads(payload)               # os.system fires during load</code></pre>
+          </div>
+          <p>No exploit of a memory bug, no clever parser trick — <code>pickle.loads</code> is <em>designed</em> to run the callable. The attacker just supplies the callable.</p>
+          <div class="callout warn">
+            <div class="callout-title">Gadget chains: RCE without a helpful <code>__reduce__</code></div>
+            In Java or .NET the attacker cannot inject a new class — but they do not need to. They chain together methods on classes <em>already present</em> in your dependencies. A <strong>gadget</strong> is a method that runs automatically during deserialization (a <code>readObject</code>, a getter, a <code>finalize</code>). A <strong>gadget chain</strong> strings several together so one triggers the next until the last does something dangerous like reflectively invoking <code>Runtime.exec</code>. Tools like <a href="https://github.com/frohoff/ysoserial" target="_blank" rel="noopener">ysoserial</a> ship dozens of ready-made chains for common libraries (Commons-Collections, Spring, Groovy). If untrusted bytes reach <code>ObjectInputStream.readObject</code>, assume RCE is possible.</div>
+          </div>
+          <p>The through-line: <strong>the vulnerability is the format, not the data.</strong> A format that can name types and run construction logic is a code-execution primitive the moment its input is untrusted. This is closely related to <a href="xxe.html">XXE</a> (an XML parser doing more than parse) and <a href="ssti.html">SSTI</a> (a template engine executing data as code).</p>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The tell is always the same: <strong>bytes from outside your trust boundary handed to a code-capable deserializer.</strong> Learn to recognize the sink per language.</p>
+
+          <h3>Python — pickle on a request body</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">session.py</span><span class="lang">python</span></div>
+              <pre><code>import pickle, base64
+
+def load_session(cookie: str):
+    raw = base64.b64decode(cookie)
+    # cookie is attacker-controlled → arbitrary code on load
+    return pickle.loads(raw)</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">session.py</span><span class="lang">python</span></div>
+              <pre><code>import json
+
+def load_session(cookie: str):
+    # json rebuilds only dicts/lists/str/num/bool/None
+    data = json.loads(cookie)
+    return {"uid": int(data["uid"]),
+            "role": str(data["role"])}   # validate fields</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>pickle.loads</code> / <code>pickle.load</code> (also <code>cPickle</code>, <code>dill</code>, <code>joblib.load</code>, <code>shelve</code>, <code>pandas.read_pickle</code>, <code>torch.load</code>) reachable from any request, cookie, cache, or uploaded file. JSON has no class or callable opcode, so it cannot execute — but you still validate the fields you read out.</p></div>
+
+          <h3>Java — ObjectInputStream over the network</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">Endpoint.java</span><span class="lang">java</span></div>
+              <pre><code>InputStream in = request.getInputStream();
+ObjectInputStream ois = new ObjectInputStream(in);
+// any gadget class on the classpath can be triggered here
+Order order = (Order) ois.readObject();</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">Endpoint.java</span><span class="lang">java</span></div>
+              <pre><code>// Prefer a schema format entirely (JSON via Jackson):
+ObjectMapper m = new ObjectMapper();
+m.activateDefaultTyping(  // NEVER enable polymorphic typing
+    null);                // ...on untrusted input — omit it
+Order order = m.readValue(request.getInputStream(),
+                          Order.class);   // fixed target type</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>new ObjectInputStream(...)</code>, <code>readObject()</code>, <code>readUnshared()</code>, or the <code>Serializable</code>/<code>Externalizable</code> marker on types read from I/O. The cast on the result is a lie — <code>readObject</code> builds whatever the bytes say <em>before</em> the cast checks the type. Move to a bound target type (<code>readValue(.., Order.class)</code>) and never enable Jackson default/polymorphic typing on external data.</p></div>
+
+          <h3>YAML — the "config" that runs code</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">config.py</span><span class="lang">python</span></div>
+              <pre><code>import yaml
+
+def load(doc: str):
+    # full-loader honors !!python/object tags → RCE
+    return yaml.load(doc)          # or Loader=yaml.Loader</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">config.py</span><span class="lang">python</span></div>
+              <pre><code>import yaml
+
+def load(doc: str):
+    # safe_load rejects arbitrary tags; plain data only
+    return yaml.safe_load(doc)</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>yaml.load(...)</code> without <code>Loader=SafeLoader</code>, or <code>FullLoader</code>/<code>UnsafeLoader</code> on untrusted text. Tags like <code>!!python/object/apply:os.system</code> in a YAML document are the exploit. The single-word fix is <code>safe_load</code>. The same trap exists in other ecosystems: Ruby's <code>YAML.load</code>/<code>Marshal.load</code>, and JS <code>node-serialize</code>/`js-yaml` legacy loaders.</p></div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Review is a <strong>sink hunt</strong> (see <a href="taint-mapping.html">Taint Mapping</a>): enumerate every deserialize call, then decide for each whether the bytes can be attacker-influenced. With deserialization the sink list is short and high-value — one true positive is often full RCE.</p>
+
+          <h4>1. Inventory the sinks</h4>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># code-capable deserializers across common stacks
+rg -n "pickle\.loads?|cPickle|joblib\.load|torch\.load|yaml\.(load|unsafe_load)\b|ObjectInputStream|readObject|readUnshared|XMLDecoder|Marshal\.load|node-serialize|unserialize\(|BinaryFormatter|activateDefaultTyping|enableDefaultTyping" \
+  --type-add 'code:*.{py,java,rb,js,ts,php,cs}' -tcode</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Code-capable format on untrusted bytes</td><td><code>pickle.loads(req)</code>, <code>ois.readObject()</code></td><td class="diff-advanced">Assume RCE</td></tr>
+                <tr><td>YAML/XML full loader</td><td><code>yaml.load</code>, <code>XMLDecoder</code></td><td class="diff-advanced">RCE via tags/gadgets</td></tr>
+                <tr><td>Polymorphic typing enabled</td><td><code>activateDefaultTyping()</code>, <code>@JsonTypeInfo</code></td><td class="diff-core">Gadget surface — audit</td></tr>
+                <tr><td>Schema-bound to a fixed type</td><td><code>readValue(x, Order.class)</code></td><td class="diff-intro">Generally safe</td></tr>
+                <tr><td>Pure-data format</td><td><code>json.loads</code>, <code>safe_load</code>, protobuf</td><td class="diff-intro">Safe (still validate)</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the pattern as a Semgrep rule</h4>
+          <p>Make the tell fire on every future PR. This flags any non-safe pickle/yaml load in Python:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">py-unsafe-deser.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: python-unsafe-deserialization
+    languages: [python]
+    severity: ERROR
+    message: &gt;
+      Code-capable deserializer on possibly untrusted input.
+      Use json / yaml.safe_load and validate fields.
+    patterns:
+      - pattern-either:
+          - pattern: pickle.loads(...)
+          - pattern: pickle.load(...)
+          - pattern: yaml.load($X)
+          - pattern: yaml.load($X, Loader=yaml.Loader)
+      - pattern-not: yaml.load($X, Loader=yaml.SafeLoader)</code></pre>
+          </div>
+          <p>To prove exploitability of a Java sink, generate a payload with <code>ysoserial</code> against a library you actually ship (e.g. <code>java -jar ysoserial.jar CommonsCollections6 'id'</code>) in a test environment — never against production. See <a href="semgrep.html">Writing Semgrep Rules</a> to lift these into taint mode that follows a request to the sink.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Do not deserialize untrusted input with a code-capable format.</strong> This is the real fix. Replace pickle / Java native serialization / <code>yaml.load</code> / <code>XMLDecoder</code> with a <strong>schema-bound data format</strong>: JSON, Protocol Buffers, or <code>yaml.safe_load</code>. These rebuild plain data, not arbitrary classes.</li>
+            <li><strong>Bind to a fixed target type.</strong> Parse into a known struct/DTO (<code>readValue(x, Order.class)</code>), then validate every field. Never enable polymorphic/default typing (<code>activateDefaultTyping</code>, unconstrained <code>@JsonTypeInfo</code>) on external data — that is how JSON libraries reintroduce gadget chains.</li>
+            <li><strong>If you are truly stuck with Java native serialization,</strong> apply a strict allow-list <code>ObjectInputFilter</code> (JEP 290) naming only the exact classes you expect, and reject everything else. Treat this as damage control, not a green light.</li>
+            <li><strong>Add integrity + defense in depth.</strong> Sign or MAC serialized blobs you must round-trip through a client so tampered bytes are rejected before parsing (see <a href="weak-crypto.html">Weak Crypto</a>). Run the service with least privilege so a missed sink is contained (see <a href="security-principles.html">Least Privilege</a>).</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We block bad class names / we validate after loading" is not a fix</div>
+            A <em>blocklist</em> of gadget classnames is bypassed the moment a new gadget chain is published — and new chains appear constantly. Validating the object <em>after</em> <code>readObject</code> returns is far too late: the gadget chain already executed <em>during</em> reconstruction, before your <code>if</code> statement ever runs. Likewise, encrypting the blob without authenticating it does not help if the attacker can supply their own well-formed ciphertext. The only durable fix is to never hand untrusted bytes to a code-capable deserializer.</div>
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>This weakness is <a href="https://cwe.mitre.org/data/definitions/502.html" target="_blank" rel="noopener">CWE-502: Deserialization of Untrusted Data</a>, tracked under OWASP's <strong>A08:2021 – Software and Data Integrity Failures</strong> (it was its own category, A08:2017 – Insecure Deserialization, in the 2017 list).</p>
+          <ul>
+            <li><strong>Java gadget chains went mainstream in 2015</strong> when researchers Chris Frohoff and Gabriel Lawrence released <code>ysoserial</code>, weaponizing Apache Commons-Collections gadgets. It exposed native-serialization RCE in a long list of enterprise products and remains a go-to demonstration today.</li>
+            <li><strong>The 2017 Equifax breach</strong> stemmed from an unpatched Apache Struts flaw (CVE-2017-5638). Struts has been repeatedly hit by deserialization/parsing RCE bugs, underscoring how object-construction sinks in widely deployed frameworks become mass-exploitation events.</li>
+            <li>Python's own docs carry a standing warning that the <strong><code>pickle</code> module is not secure</strong> and must never be used on data from an untrusted source — the risk is by design, not a bug to be patched.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>The attacker cannot upload new classes to our Java server, so how can deserialization give them code execution?</summary>
+            <div class="answer">They do not need to add classes — they reuse ones already on your classpath. A gadget chain wires together methods that run automatically during <code>readObject</code> (readObject hooks, getters, finalizers) on classes from your existing dependencies, ending in something like a reflective <code>Runtime.exec</code>. Tools like ysoserial package these chains for common libraries. The attacker controls the object graph the bytes describe; the JVM builds it before any type check runs.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why is switching <code>pickle.loads</code> to <code>json.loads</code> a real fix, while adding a classname blocklist to pickle is not?</summary>
+            <div class="answer">JSON has no opcode for naming a class or calling a function — it can only produce dicts, lists, strings, numbers, booleans, and null. There is nothing to execute, so the code-execution primitive is gone. A blocklist keeps the code-capable format and tries to enumerate every dangerous input, which fails against the next unlisted gadget or encoding. Remove the capability, don't police it.</div>
+          </details>
+          <details class="quiz">
+            <summary>A reviewer says validating the deserialized object's fields makes the endpoint safe. Are they right?</summary>
+            <div class="answer">No. With a code-capable format the malicious behavior executes <em>during</em> reconstruction — the gadget chain or <code>__reduce__</code> callable fires before <code>readObject</code>/<code>loads</code> even returns. Your validation runs after that, on an object whose construction already did the damage. Field validation is good hygiene for legitimate data, but it cannot stop an exploit that never depended on the returned value.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every deserialization sink is inventoried (<code>pickle</code>, <code>yaml.load</code>, <code>ObjectInputStream</code>/<code>readObject</code>, <code>XMLDecoder</code>, <code>Marshal.load</code>, <code>BinaryFormatter</code>, <code>unserialize</code>).</span></li>
+            <li><span>No code-capable format is applied to bytes from a request, cookie, cache, queue, file upload, or other untrusted source.</span></li>
+            <li><span>Untrusted data uses a schema-bound format (JSON, protobuf, <code>yaml.safe_load</code>) parsed into a fixed target type.</span></li>
+            <li><span>Polymorphic/default typing is disabled on external input (no <code>activateDefaultTyping</code>, no unconstrained <code>@JsonTypeInfo</code>).</span></li>
+            <li><span>Any unavoidable Java native deserialization has a strict allow-list <code>ObjectInputFilter</code> (JEP 290), not a blocklist.</span></li>
+            <li><span>Serialized blobs round-tripped through a client are integrity-protected (signed/MAC'd) and verified before parsing.</span></li>
+            <li><span>The service runs with least privilege so any missed sink has a limited blast radius.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Insecure deserialization is a <strong>format problem</strong>: code-capable formats run construction logic, so untrusted bytes become attacker-chosen behavior.</li>
+            <li>In Python it is a direct <code>__reduce__</code>/pickle callable; in Java/.NET it is a <strong>gadget chain</strong> over classes already on the classpath — no injected code required.</li>
+            <li>The universal tell is <strong>untrusted bytes reaching a deserializer</strong> (<code>pickle.loads</code>, <code>readObject</code>, <code>yaml.load</code>); the universal fix is a <strong>schema-bound data format</strong> parsed into a fixed type.</li>
+            <li>Blocklists and post-load validation do not work — the payload runs <em>during</em> reconstruction. Remove the capability, don't police it.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/502.html" target="_blank" rel="noopener">CWE-502</a> · <a href="https://owasp.org/Top10/A08_2021-Software_and_Data_Integrity_Failures/" target="_blank" rel="noopener">OWASP A08:2021</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Deserialization_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Deserialization Cheat Sheet</a> · <a href="https://github.com/frohoff/ysoserial" target="_blank" rel="noopener">ysoserial</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

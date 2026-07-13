@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Dependabot: Alerts, Security &amp; Version Updates — Sentinel</title>
+  <meta name="description" content="How Dependabot triages vulnerable dependencies, opens patch PRs, and how to configure it so the signal stays useful instead of drowning in noise." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23a78bfa' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="dependabot">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Dependabot: Alerts, Security &amp; Version Updates</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Most of your code is code you did not write.</strong> Dependabot is GitHub's built-in system for watching your declared dependencies, matching them against a database of known-vulnerable versions, and opening pull requests that bump you to a fixed release. It has three distinct pieces — <em>alerts</em>, <em>security updates</em>, and <em>version updates</em> — and the difference between a repo that stays patched and one buried in ignored notifications is almost entirely how you configure them.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Your project declares its dependencies in a manifest and pins their exact resolved versions in a lockfile — <code>package.json</code> + <code>package-lock.json</code>, <code>requirements.txt</code> or <code>poetry.lock</code>, <code>go.mod</code> + <code>go.sum</code>, <code>pom.xml</code>, and so on. Those files are a machine-readable inventory of every library you ship, direct and <a href="transitive-deps.html">transitive</a>. Dependabot reads that inventory and compares it against the <strong>GitHub Advisory Database (GHSA)</strong>, a curated feed of known vulnerabilities keyed by package ecosystem and affected version range.</p>
+          <p>When a version you depend on falls inside a vulnerable range, three things can happen depending on what you have enabled:</p>
+          <ul>
+            <li><strong>Dependabot alerts</strong> — a notification appears in the repo's <em>Security</em> tab. This is detection only. It tells you <em>package X at version Y is vulnerable, and here is the advisory</em>.</li>
+            <li><strong>Dependabot security updates</strong> — when an alert has a known fixed version, Dependabot automatically opens a pull request bumping the manifest and lockfile to the minimum safe version. This is remediation.</li>
+            <li><strong>Dependabot version updates</strong> — driven by a <code>.github/dependabot.yml</code> file you commit, this opens PRs to keep dependencies current on a schedule, <em>regardless</em> of whether there is a vulnerability. This is hygiene.</li>
+          </ul>
+          <p>Keep those three separate in your head. Alerts and security updates react to advisories and are toggled in repo settings. Version updates are proactive and are configured entirely by the YAML file you write. A common failure is enabling only alerts, then wondering why nothing ever gets fixed — detection without remediation is just a growing pile of red badges.</p>
+          <div class="callout note">
+            <div class="callout-title">The trust boundary you inherited</div>
+            Every dependency is code that runs with your application's privileges. When you add one line to a manifest, you are extending your <a href="trust-boundaries.html">trust boundary</a> to the maintainers of that package <em>and everyone they depend on</em>. Dependabot does not shrink that boundary — it tells you when something inside it became a known liability. Mapping the full tree is covered in <a href="transitive-deps.html">Transitive Dependencies</a>; the matching machinery in <a href="sca.html">Software Composition Analysis</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>Dependabot's "code" is configuration and manifests, not application logic. The bug is a stale or misconfigured setup that either lets vulnerable versions sit unpatched or generates so much noise that real alerts get ignored. Train your eye on the shape of a healthy config.</p>
+
+          <h3>1. A manifest with no automation vs. security updates enabled</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">.github/dependabot.yml</span><span class="lang">yaml</span></div>
+              <pre><code># file absent, and in repo Settings → Security:
+#   Dependabot alerts:            ON
+#   Dependabot security updates:  OFF
+#
+# Result: the Security tab fills with alerts,
+# but no PR is ever opened. Nobody upgrades.
+# Detection without remediation.</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">.github/dependabot.yml</span><span class="lang">yaml</span></div>
+              <pre><code>version: 2
+updates:
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+# + Settings → Security:
+#   Dependabot alerts:            ON
+#   Dependabot security updates:  ON
+# Now alerts get auto-fix PRs, and the weekly
+# job keeps deps current before they go stale.</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> alerts enabled but security updates off, or no <code>dependabot.yml</code> at all. In review, open the repo's <em>Security → Dependabot</em> settings and check that <strong>security updates</strong> is on. A long list of open alerts with zero associated PRs is the fingerprint of detection-only.</div>
+
+          <h3>2. Noisy, ungrouped config vs. tuned and grouped</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">.github/dependabot.yml</span><span class="lang">yaml</span></div>
+              <pre><code>version: 2
+updates:
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 50
+# 30 separate PRs every morning. Reviewers
+# tune it out. A real security PR drowns in
+# the flood of routine patch bumps.</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">.github/dependabot.yml</span><span class="lang">yaml</span></div>
+              <pre><code>version: 2
+updates:
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 10
+    groups:
+      dev-dependencies:
+        dependency-type: "development"
+        update-types: ["minor", "patch"]
+      production-minor:
+        dependency-type: "production"
+        update-types: ["minor", "patch"]</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a <code>daily</code> schedule with no <code>groups:</code> block and a high PR limit. Grouping bundles routine minor/patch bumps into one reviewable PR so the occasional major or security update stands out. If reviewers say "we just close the Dependabot PRs," the config is the problem, not the tool.</div>
+
+          <h3>3. Silently ignoring a major version forever vs. a scoped, documented ignore</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">.github/dependabot.yml</span><span class="lang">yaml</span></div>
+              <pre><code>version: 2
+updates:
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
+# Ignoring everything = disabling the tool
+# while pretending it is on.</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">.github/dependabot.yml</span><span class="lang">yaml</span></div>
+              <pre><code>version: 2
+updates:
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    ignore:
+      # only defer the ONE major we can't take yet
+      - dependency-name: "django"
+        update-types: ["version-update:semver-major"]
+# Note: an `ignore` on version updates does NOT
+# suppress a SECURITY update for the same package.</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a wildcard <code>dependency-name: "*"</code> ignore, or ignore rules with no comment explaining why. Broad ignores are how teams quietly neuter Dependabot. Scope every ignore to a specific package and update-type, and leave a reason.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Reviewing Dependabot is reviewing configuration and repo state, not a runtime sink. You are checking two things: is remediation actually turned on, and is the config tuned so humans still read the PRs?</p>
+
+          <h4>1. Inventory the config and manifests</h4>
+          <p>From a checkout, confirm a config exists and see which ecosystems and directories it actually covers — a monorepo with three lockfiles and one <code>directory: "/"</code> block is only watching a third of the tree:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># does a config exist, and what does it declare?
+cat .github/dependabot.yml 2&gt;/dev/null || echo "NO DEPENDABOT CONFIG"
+
+# every manifest/lockfile in the repo — each should map to an update block
+rg -n --files | rg -i "package-lock\.json|yarn\.lock|pnpm-lock|requirements.*\.txt|poetry\.lock|go\.(mod|sum)|pom\.xml|build\.gradle|Gemfile\.lock|Cargo\.lock"</code></pre>
+          </div>
+          <p>Any manifest directory with no matching <code>directory:</code> entry is an unwatched corner of the codebase. Nested manifests need their own block (or a directory glob).</p>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Where</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Alerts on, security updates off</td><td>Settings / API</td><td class="diff-advanced">Detection with no fix — treat as unpatched</td></tr>
+                <tr><td>No <code>dependabot.yml</code></td><td>repo root</td><td class="diff-core">No proactive updates; deps rot until a CVE lands</td></tr>
+                <tr><td><code>ignore: dependency-name: "*"</code></td><td>config</td><td class="diff-advanced">Tool effectively disabled</td></tr>
+                <tr><td>Manifest with no matching <code>directory:</code></td><td>config vs. tree</td><td class="diff-core">Unwatched sub-project</td></tr>
+                <tr><td><code>daily</code>, no <code>groups:</code></td><td>config</td><td class="diff-core">PR flood → alert fatigue</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Query the alert state programmatically</h4>
+          <p>Do not trust the badge count — pull the real alert state so you can see how many high/critical alerts are open, and for how long. The GitHub CLI hits the Dependabot alerts API:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">audit-alerts.sh</span><span class="lang">bash</span></div>
+            <pre><code># open alerts, worst first — needs security_events scope
+gh api -H "Accept: application/vnd.github+json" \
+  "/repos/{owner}/{repo}/dependabot/alerts?state=open&amp;per_page=100" \
+  --jq '.[] | {sev: .security_advisory.severity,
+               pkg: .dependency.package.name,
+               ghsa: .security_advisory.ghsa_id,
+               fixed: .security_vulnerability.first_patched_version.identifier,
+               opened: .created_at}' \
+  | rg -i "critical|high"</code></pre>
+          </div>
+          <p>An alert whose <code>fixed</code> field is non-null but that has stayed open for weeks means a security update PR exists and is being ignored — a process problem, not a config one. See <a href="triage.html">Triage &amp; Prioritization</a> for turning this list into an action queue.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Turn on all three layers.</strong> Enable Dependabot alerts <em>and</em> security updates at the org level so new repos inherit them, then commit a <code>dependabot.yml</code> for proactive version updates. Detection, remediation, and hygiene are three switches — flip all three.</li>
+            <li><strong>Cover every manifest.</strong> One <code>updates:</code> block per ecosystem <em>and per directory</em> that contains a manifest. Monorepos need multiple blocks or a directory glob; miss one and that sub-project silently rots.</li>
+            <li><strong>Group to preserve signal.</strong> Use <code>groups:</code> to bundle routine minor/patch bumps and a weekly (not daily) schedule. The goal is that a reviewer can actually read every Dependabot PR — a security PR you skim is worthless.</li>
+            <li><strong>Merge on green, automatically where safe.</strong> Require CI to pass on Dependabot PRs, then consider auto-merge for grouped patch/minor updates so the queue drains itself. Keep majors and anything touching production code under human review.</li>
+            <li><strong>Defense in depth.</strong> Dependabot only knows <em>published</em> advisories in ecosystems it supports. Pair it with a broader <a href="sca.html">SCA</a> scanner in CI, pin and verify with lockfiles and integrity hashes, and stay alert to <a href="dependency-confusion.html">dependency confusion</a> — Dependabot will happily bump you to a malicious higher version if a public package shadows your internal one.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"Auto-merge everything on green" is not a safe fix</div>
+            Blanket auto-merge of <em>all</em> Dependabot PRs treats a passing test suite as proof of safety. It is not. A compromised or malicious package version can pass your tests while running install-time scripts or exfiltrating secrets from CI. Worse, auto-merging major bumps ships breaking changes unreviewed. Auto-merge is a fine tool <strong>scoped to patch/minor updates of trusted dependencies</strong> with a strong test gate — never as a repo-wide "merge anything Dependabot opens."
+          </div>
+          <div class="callout warn">
+            <div class="callout-title">A version-update ignore is not a security-update ignore</div>
+            An <code>ignore</code> rule in <code>dependabot.yml</code> only suppresses proactive <em>version</em>-update PRs. It does <strong>not</strong> stop a <em>security</em> update for the same package. That is by design — but people assume ignoring a package silences everything and are surprised when a security PR still appears. To dismiss a specific alert, do it in the Security tab with a documented reason, not with a config ignore.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Using components with known vulnerabilities is catalogued as <a href="https://cwe.mitre.org/data/definitions/1104.html" target="_blank" rel="noopener">CWE-1104: Use of Unmaintained Third Party Components</a> and is the entire subject of OWASP's <strong>A06:2021 – Vulnerable and Outdated Components</strong>. It is one of the few Top 10 categories with no clean way to test-detect it from the outside — it is a hygiene and inventory problem, which is exactly the gap Dependabot fills.</p>
+          <ul>
+            <li>The class is defined by prevalence, not by a single dramatic exploit: the 2017 <strong>Equifax</strong> breach — roughly 147 million records — traced back to a known, patch-available vulnerability in Apache Struts (CVE-2017-5638) that was left unpatched. The fix had been public for months. Automated alerting and patch PRs exist precisely to shrink that window.</li>
+            <li>GitHub reports that repositories with Dependabot enabled remediate vulnerable dependencies substantially faster than those relying on manual tracking — the value is speed-to-patch, not the alert itself.</li>
+            <li>Dependabot's coverage is bounded by the GitHub Advisory Database and the ecosystems it supports. Vulnerabilities in unsupported package managers, vendored code, or advisories not yet published are invisible to it — which is why it is a floor, not a ceiling. Reachability and false positives are covered in <a href="sca.html">SCA</a>.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>A repo has 40 open Dependabot alerts but no Dependabot PRs have ever been opened. What is most likely misconfigured?</summary>
+            <div class="answer">Dependabot <em>alerts</em> are on but Dependabot <em>security updates</em> are off. Alerts are detection only; security updates are the piece that opens the fix PR. Enabling security updates (repo or org Settings → Security) turns that backlog of alerts into actionable PRs. Alerts without security updates is detection with no remediation.</div>
+          </details>
+          <details class="quiz">
+            <summary>You add an <code>ignore</code> rule for <code>lodash</code> in <code>dependabot.yml</code> to stop the churn. A week later a security update PR for <code>lodash</code> appears anyway. Bug or expected?</summary>
+            <div class="answer">Expected. An <code>ignore</code> rule only suppresses proactive <em>version</em>-update PRs. It deliberately does not suppress <em>security</em> updates driven by an advisory — you still want to be patched for a real vulnerability. To dismiss a specific security alert you use the Security tab with a documented reason, not a config ignore.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why is blanket auto-merge of every Dependabot PR that passes CI a bad idea?</summary>
+            <div class="answer">A green test suite proves your tests still pass, not that the new version is safe. A malicious or compromised package version can pass tests while running install-time scripts or stealing CI secrets, and major-version bumps can ship breaking changes unreviewed. Scope auto-merge to patch/minor updates of trusted packages behind a strong CI gate; keep majors and security-sensitive changes under human review.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your monorepo has <code>package-lock.json</code> at the root and another under <code>services/api/</code>, but <code>dependabot.yml</code> only declares <code>directory: "/"</code>. What is the consequence?</summary>
+            <div class="answer">Only the root manifest is watched. The <code>services/api/</code> dependencies get no alerts-driven security update PRs and no version updates — a silently unmonitored corner of the codebase. Each manifest directory needs its own <code>updates:</code> block (or a directory glob that covers it).</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Dependabot <strong>alerts</strong> and <strong>security updates</strong> are both enabled (ideally at the org level so new repos inherit them).</span></li>
+            <li><span>A <code>.github/dependabot.yml</code> exists and declares an <code>updates:</code> block for every ecosystem in use.</span></li>
+            <li><span>Every manifest/lockfile directory in the repo maps to a <code>directory:</code> entry — no unwatched sub-projects, especially in monorepos.</span></li>
+            <li><span><code>groups:</code> and a weekly schedule are used to bundle routine bumps so a real security PR stands out.</span></li>
+            <li><span>No wildcard <code>ignore: dependency-name: "*"</code>; every ignore is scoped to a specific package and update-type with a reason.</span></li>
+            <li><span>Auto-merge, if used, is limited to patch/minor updates of trusted deps behind a required CI gate — not repo-wide.</span></li>
+            <li><span>Open high/critical alerts with a known fixed version are being merged, not left aging in the Security tab.</span></li>
+            <li><span>Dependabot is backed by a broader <a href="sca.html">SCA</a> scanner in CI, since its coverage is limited to supported ecosystems and published advisories.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Dependabot has <strong>three separate pieces</strong>: alerts (detect), security updates (auto-fix PRs), and version updates (scheduled hygiene). Enable all three.</li>
+            <li>Alerts without security updates is <strong>detection with no remediation</strong> — the most common misconfiguration and a growing backlog of unpatched code.</li>
+            <li>Tune for signal: <strong>group</strong> routine bumps, schedule weekly, and scope every <code>ignore</code>, or reviewers will stop reading the PRs.</li>
+            <li>It is a <strong>floor, not a ceiling</strong> — bounded by the advisory database and supported ecosystems, so pair it with <a href="sca.html">SCA</a>, lockfiles, and awareness of <a href="dependency-confusion.html">dependency confusion</a>.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/1104.html" target="_blank" rel="noopener">CWE-1104</a> · <a href="https://owasp.org/Top10/A06_2021-Vulnerable_and_Outdated_Components/" target="_blank" rel="noopener">OWASP A06:2021</a> · <a href="https://docs.github.com/en/code-security/dependabot" target="_blank" rel="noopener">GitHub Dependabot docs</a> · <a href="https://docs.github.com/en/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file" target="_blank" rel="noopener">dependabot.yml options</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

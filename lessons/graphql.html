@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>GraphQL Security — Sentinel</title>
+  <meta name="description" content="Why GraphQL pushes authorization into resolvers and opens new denial-of-service surfaces, and how to review a schema and its resolvers for both." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%2322d3ee' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="graphql">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>GraphQL Security</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>GraphQL is not insecure by design — it just moves the security work somewhere new.</strong> A single endpoint replaces dozens of REST routes, so per-route authorization checks vanish and reappear inside <em>resolvers</em>, where they are easy to forget. At the same time, letting clients shape their own queries hands an attacker a knob to build enormous, deeply nested, or massively batched requests that exhaust your server. Reviewing GraphQL means reading the schema for what it exposes, and reading every resolver for the authorization check that should be there but often is not.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>In a REST API, each URL is a natural checkpoint: <code>GET /admin/users</code> gets a middleware that says "must be an admin." GraphQL collapses everything to one URL — usually <code>POST /graphql</code> — and the client sends a <em>query</em> describing exactly which fields it wants. The server walks that query, and for each field it calls a small function called a <strong>resolver</strong> that returns the data.</p>
+          <p>That design choice moves the trust boundary. There is no per-URL middleware to hang an authorization rule on anymore, because there is only one URL. The rule has to live inside each resolver instead. Miss one resolver, and that field is readable by anyone who can name it.</p>
+          <p>Consider a schema that exposes a user's private email through a field:</p>
+          <div class="code" data-lang="graphql">
+            <div class="code-bar"><span class="lang">graphql</span></div>
+            <pre><code>type User {
+  id: ID!
+  displayName: String
+  email: String        # should only be visible to the user themselves
+}
+type Query { user(id: ID!): User }</code></pre>
+          </div>
+          <p>If the <code>user</code> resolver checks "am I logged in?" but the <code>email</code> field resolver checks nothing, then <em>any</em> logged-in user can read <em>everyone's</em> email simply by asking for it — the field never had a guard. The query the attacker sends looks completely ordinary:</p>
+          <div class="code" data-lang="graphql">
+            <div class="code-bar"><span class="lang">graphql</span></div>
+            <pre><code>query { user(id: "victim-42") { displayName email } }</code></pre>
+          </div>
+          <p>The second problem is resource abuse. Because the client controls the query shape, it can ask for relationships that loop back on themselves. If <code>User</code> has <code>friends: [User]</code>, a client can nest <code>friends { friends { friends { … } } }</code> many levels deep. Each level multiplies the work, and a small request can force millions of resolver calls.</p>
+          <div class="callout note">
+            <div class="callout-title">The trust boundary moved; the check didn't follow</div>
+            REST authorization lives at the route. GraphQL authorization lives in the resolver — a place that is easy to add fields to without adding checks. The whole review comes down to: for every field that returns sensitive data or performs an action, <em>where is the authorization decision, and does it use the current viewer's identity?</em> See <a href="access-control.html">Access Control</a> and <a href="trust-boundaries.html">Trust Boundaries</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>Most GraphQL bugs are not exotic. They are a missing check in a resolver, or a missing limit on the server. Train your eye on both shapes.</p>
+
+          <h3>1. Authorization that trusts the argument, not the viewer</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">resolvers.js</span><span class="lang">javascript</span></div>
+              <pre><code>const resolvers = {
+  Query: {
+    // "logged in" is checked, but not "is this YOUR order"
+    order: async (_p, { id }, ctx) =&gt; {
+      if (!ctx.user) throw new Error("auth required");
+      return db.orders.findById(id);   // any id works
+    },
+  },
+};</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">resolvers.js</span><span class="lang">javascript</span></div>
+              <pre><code>const resolvers = {
+  Query: {
+    order: async (_p, { id }, ctx) =&gt; {
+      if (!ctx.user) throw new Error("auth required");
+      const order = await db.orders.findById(id);
+      // authorize against the viewer, using data from the object
+      if (!order || order.ownerId !== ctx.user.id) {
+        throw new Error("not found");   // don't leak existence
+      }
+      return order;
+    },
+  },
+};</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a resolver that reads an <code>id</code> argument and fetches by it, with only a "logged in?" check and no comparison against <code>ctx.user</code>. This is <a href="access-control.html">IDOR / broken object-level authorization</a> wearing a GraphQL costume. Every resolver that takes an object id must authorize the <em>viewer</em> against the <em>object</em>, not just check that someone is authenticated.</p></div>
+
+          <h3>2. Sensitive field with no guard of its own</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">user.resolver.js</span><span class="lang">javascript</span></div>
+              <pre><code>const resolvers = {
+  User: {
+    // exposed on every User, no matter who asks
+    email: (parent) =&gt; parent.email,
+    ssn:   (parent) =&gt; parent.ssn,
+  },
+};</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">user.resolver.js</span><span class="lang">javascript</span></div>
+              <pre><code>const self = (parent, ctx) =&gt; ctx.user &amp;&amp; ctx.user.id === parent.id;
+const resolvers = {
+  User: {
+    email: (parent, _a, ctx) =&gt;
+      self(parent, ctx) ? parent.email : null,
+    ssn: (parent, _a, ctx) =&gt; {
+      if (!self(parent, ctx) &amp;&amp; !ctx.user?.isAdmin) return null;
+      return parent.ssn;
+    },
+  },
+};</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> field resolvers that return <code>parent.&lt;sensitiveField&gt;</code> directly. Authorization on the parent type (<code>Query.user</code>) does <em>not</em> cover which fields the viewer may read. Sensitive fields — email, SSN, tokens, internal flags — need their own per-field check, or the type should not expose them at all.</p></div>
+
+          <h3>3. No depth or complexity limit (self-inflicted DoS)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">server.js</span><span class="lang">javascript</span></div>
+              <pre><code>const server = new ApolloServer({
+  typeDefs,
+  resolvers,
+  // no limits: client controls query shape and size
+});</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">server.js</span><span class="lang">javascript</span></div>
+              <pre><code>import depthLimit from "graphql-depth-limit";
+import { createComplexityLimitRule } from "graphql-validation-complexity";
+
+const server = new ApolloServer({
+  typeDefs,
+  resolvers,
+  validationRules: [
+    depthLimit(8),                       // reject deeply nested queries
+    createComplexityLimitRule(1000),     // cap total cost
+  ],
+  introspection: process.env.NODE_ENV !== "production",
+});</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> an <code>ApolloServer</code> / <code>graphql-yoga</code> / <code>graphql-go</code> setup with no <code>validationRules</code>, no depth limit, and no complexity or pagination cap. A schema with any self-referential relationship (<code>friends</code>, <code>replies</code>, <code>parent</code>) plus no limit is a denial-of-service waiting to happen. See <a href="complexity-dos.html">Resource Exhaustion</a>.</p></div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>GraphQL review has two passes: an <strong>authorization pass</strong> over the resolvers, and a <strong>resource-limit pass</strong> over the server config. Start from the schema — it tells you what exists — then verify each sensitive field has a guard and the server has caps.</p>
+
+          <h4>1. Inventory resolvers and server config</h4>
+          <p>Find every resolver and every server construction, then read each one:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># resolver definitions + server construction across common stacks
+rg -n "resolvers?\s*[:=]|new ApolloServer|createYoga|graphql\.Schema|@Resolver|buildSchema" \
+  --type-add 'gql:*.{js,ts,py,go,rb,java}' -tgql
+
+# where are limits set? (if these return nothing, you likely have none)
+rg -n "depthLimit|complexity|validationRules|maxAliases|introspection|costAnalysis" -tgql</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Fetch-by-id, no owner check</td><td><code>findById(args.id)</code> with only an auth check</td><td class="diff-advanced">Broken object-level authz (IDOR)</td></tr>
+                <tr><td>Sensitive field, bare passthrough</td><td><code>email: (p) =&gt; p.email</code></td><td class="diff-core">Needs per-field guard</td></tr>
+                <tr><td>Authz using the argument's claim</td><td><code>if (args.role === "admin")</code></td><td class="diff-advanced">Trusts the attacker's input</td></tr>
+                <tr><td>Server built with no limits</td><td>no <code>depthLimit</code> / <code>complexity</code></td><td class="diff-advanced">DoS surface</td></tr>
+                <tr><td>Introspection on in prod</td><td><code>introspection: true</code></td><td class="diff-core">Leaks the full schema map</td></tr>
+                <tr><td>Raw error to client</td><td><code>formatError</code> passing stack/DB text</td><td class="diff-core">Info disclosure</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the resource-limit gap as a Semgrep rule</h4>
+          <p>The most mechanical bug to catch is a server built without validation rules. This fires when an Apollo server is constructed with no <code>validationRules</code> key:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">graphql-no-limits.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: apollo-server-without-validation-rules
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: &gt;
+      ApolloServer built without validationRules. Add a query depth
+      limit and a complexity/cost limit to prevent DoS via deeply
+      nested or expensive queries.
+    patterns:
+      - pattern: new ApolloServer({ ... })
+      - pattern-not: new ApolloServer({ ..., validationRules: ... })</code></pre>
+          </div>
+          <p>Authorization gaps are harder to catch statically because "the check is missing" is not a syntactic pattern — a resolver reviewer must confirm each sensitive field's guard by hand. See <a href="reviewing-authz.html">Reviewing Authorization</a> and <a href="semgrep.html">Writing Semgrep Rules</a>.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Authorize in a layer resolvers call, not ad hoc.</strong> Put the decision in the domain/service layer (or a shield/directive) so every resolver funnels through the same <code>can(viewer, action, object)</code> check. Ad-hoc <code>if</code>s scattered across resolvers are where one gets forgotten.</li>
+            <li><strong>Authorize the object, using the viewer.</strong> The decision must combine <code>ctx.user</code> (who is asking) with the fetched object (what they are asking for). An authentication check alone — "is someone logged in?" — is not authorization.</li>
+            <li><strong>Cap the query before it runs.</strong> Add a <strong>depth limit</strong>, a <strong>complexity/cost limit</strong>, mandatory <strong>pagination</strong> on list fields, and a cap on <strong>aliases and batched operations</strong>. These are validation rules — they reject the request before any resolver executes. See <a href="complexity-dos.html">Resource Exhaustion</a>.</li>
+            <li><strong>Disable introspection in production</strong> and turn off the GraphiQL/playground UI. Introspection hands an attacker your entire schema; it is a convenience for developers, not something users need.</li>
+            <li><strong>Sanitize errors.</strong> Use <code>formatError</code> to strip stack traces, database messages, and internal type names. Return generic messages to clients; log the detail server-side.</li>
+            <li><strong>Rate-limit and time out.</strong> Because one endpoint carries all traffic, apply request rate limits and per-request execution timeouts at the gateway. This bounds abuse the schema-level limits miss. See <a href="api-top-10.html">API Security Top 10</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"Disabling introspection makes us safe" is a myth</div>
+            Turning off introspection hides the schema map, but it does not add a single access check. Attackers routinely recover schemas through field-suggestion error messages ("Did you mean <code>email</code>?"), client bundles, and brute force with tools like clairvoyance. Introspection control is defense in depth, <em>not</em> a substitute for per-resolver authorization or query limits. A broken-authz field is just as exploitable with introspection off — the attacker only needs to guess the field name once.
+          </div>
+          <div class="callout warn">
+            <div class="callout-title">Depth limit alone is not enough</div>
+            A depth limit stops nesting, but an attacker can still flood a <em>shallow</em> query with hundreds of aliased fields or a batched array of operations. Pair depth limiting with a complexity/cost analysis and an alias/batch cap.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>The denial-of-service surface maps to <a href="https://cwe.mitre.org/data/definitions/770.html" target="_blank" rel="noopener">CWE-770: Allocation of Resources Without Limits or Throttling</a>, and the authorization gaps map to <a href="https://cwe.mitre.org/data/definitions/285.html" target="_blank" rel="noopener">CWE-285: Improper Authorization</a>. Broken authorization sits at the top of the risk charts as OWASP <strong>A01:2021 – Broken Access Control</strong>, and it is also the number-one entry in the dedicated <strong>OWASP API Security Top 10</strong> (Broken Object Level Authorization). GraphQL does not create these classes — it just makes them easy to introduce by moving the check into resolvers.</p>
+          <ul>
+            <li><strong>Introspection-driven recon is standard.</strong> Public tooling (InQL, GraphQL Voyager, clairvoyance) maps a target schema in seconds, so any field that lacks its own authorization is quickly found. Schema secrecy is not a control.</li>
+            <li><strong>Batching amplifies other bugs.</strong> Query batching and aliasing have repeatedly been used to bypass rate limits — for example, brute-forcing one-time codes or coupon redemptions by sending hundreds of aliased mutations in a single HTTP request. If your rate limiter counts HTTP requests, a batched GraphQL request slips right past it.</li>
+            <li><strong>Field-level over-exposure is the common finding.</strong> In practice, the most frequent real GraphQL bug in audits is a type that returns a sensitive field with no per-field guard, reachable by any authenticated user — exactly the pattern in Lab #2.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why can't you rely on route-level middleware for GraphQL authorization the way you would in REST?</summary>
+            <div class="answer">Because GraphQL exposes a single endpoint (usually <code>POST /graphql</code>), there are no per-resource URLs to attach middleware to. The client picks which fields to resolve inside one request, so the authorization decision has to live inside each resolver (or a layer every resolver calls). A middleware that only guards the endpoint can, at most, check authentication — not whether this viewer may read this specific object or field.</div>
+          </details>
+          <details class="quiz">
+            <summary>A resolver checks <code>if (!ctx.user) throw</code> and then returns <code>db.orders.findById(args.id)</code>. What's wrong?</summary>
+            <div class="answer">It confuses authentication with authorization. It verifies that <em>someone</em> is logged in but never checks that the order belongs to that someone. Any authenticated user can read any order by supplying its id — broken object-level authorization (IDOR). The fix compares the fetched object's owner against <code>ctx.user.id</code> and returns a not-found style error otherwise.</div>
+          </details>
+          <details class="quiz">
+            <summary>You added a query depth limit of 8. Are you protected from GraphQL denial of service?</summary>
+            <div class="answer">Only partially. Depth limiting stops deeply nested recursion, but a shallow query can still be expensive: hundreds of aliased copies of an expensive field, unbounded list fields with no pagination, or a batched array of many operations in one request. Add a complexity/cost limit, mandatory pagination, an alias/batch cap, and per-request timeouts alongside the depth limit.</div>
+          </details>
+          <details class="quiz">
+            <summary>Is disabling introspection in production a sufficient security control?</summary>
+            <div class="answer">No. It removes a convenience for attackers but adds no access check. Schemas can be reconstructed from field-suggestion error messages, client-side bundles, and automated guessing. Treat introspection control as defense in depth on top of real per-resolver authorization and query limits — never as a replacement.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every resolver that fetches by id authorizes the <b>viewer</b> (<code>ctx.user</code>) against the <b>object</b>, not just "is authenticated".</span></li>
+            <li><span>Every sensitive field (email, SSN, tokens, internal flags) has its own per-field guard or is not exposed in the schema.</span></li>
+            <li><span>Authorization decisions never trust a client-supplied claim (e.g. a <code>role</code> argument) — only server-side identity.</span></li>
+            <li><span>The server is built with a query <b>depth limit</b> and a <b>complexity/cost</b> limit in <code>validationRules</code>.</span></li>
+            <li><span>List fields require <b>pagination</b>, and aliases/batched operations are capped; per-request timeouts and rate limits exist at the gateway.</span></li>
+            <li><span>Introspection and the GraphiQL/playground UI are disabled in production.</span></li>
+            <li><span><code>formatError</code> strips stack traces and database messages before errors reach the client.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>GraphQL moves authorization from the route into the <strong>resolver</strong> — miss one resolver or field, and it is exposed. Authenticate <em>and</em> authorize the viewer against the object.</li>
+            <li>Client-controlled query shape is a <strong>DoS knob</strong>: cap depth, complexity, aliases, batching, and list size, and enforce timeouts and rate limits.</li>
+            <li>Introspection control and error sanitization are <strong>defense in depth</strong>, never a substitute for authorization and limits.</li>
+            <li>Review in two passes: authorization over resolvers/fields, resource limits over server config — starting from the schema of what exists.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/770.html" target="_blank" rel="noopener">CWE-770</a> · <a href="https://cwe.mitre.org/data/definitions/285.html" target="_blank" rel="noopener">CWE-285</a> · <a href="https://owasp.org/Top10/A01_2021-Broken_Access_Control/" target="_blank" rel="noopener">OWASP A01:2021</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/GraphQL_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP GraphQL Cheat Sheet</a> · <a href="https://owasp.org/API-Security/editions/2023/en/0x11-t10/" target="_blank" rel="noopener">OWASP API Security Top 10</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

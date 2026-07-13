@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Electron: nodeIntegration, contextIsolation, IPC &amp; CSP — Sentinel</title>
+  <meta name="description" content="Electron ships a browser with OS access; the security is all in how you isolate the renderer from Node — settings, preload bridges, IPC, and CSP." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23818cf8' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="electron-security">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Electron: nodeIntegration, contextIsolation, IPC &amp; CSP</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>An Electron app is a web page with the keys to the machine.</strong> The same renderer that displays your HTML can, if you let it, read files, spawn processes, and touch the OS through Node.js. So an XSS bug that would merely deface a website becomes remote code execution on the user's laptop. Electron security is one question asked over and over: <em>can untrusted content in the renderer reach Node?</em> Get the isolation settings and the preload bridge right and the answer stays "no."</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Electron runs two kinds of process. The <strong>main process</strong> is a full Node.js runtime — it creates windows, opens files, and has the OS at its fingertips. Each window runs a <strong>renderer process</strong>, which is a Chromium page rendering your HTML/CSS/JS. That split is the trust boundary of the entire app: main is trusted, the renderer displays content you may not fully control.</p>
+          <p>The danger is that Electron lets you erase that boundary with a single flag. Turn on <code>nodeIntegration</code> and the renderer's JavaScript gets <code>require()</code>, so any script running on the page can do this:</p>
+          <div class="code" data-lang="javascript">
+            <div class="code-bar"><span class="lang">javascript</span></div>
+            <pre><code>// runs in the renderer when nodeIntegration is on
+require('child_process').exec('calc.exe')   // or rm -rf ~, or exfiltrate files</code></pre>
+          </div>
+          <p>Now recall how content gets onto a page: an <code>&lt;img onerror&gt;</code>, a Markdown renderer, a chat message, a filename shown in the UI, a remote URL loaded in an iframe. Any one of those is a way for an attacker's string to execute as script — ordinary <a href="xss.html">XSS</a>. In a browser that steals a cookie. In Electron with <code>nodeIntegration</code>, that same XSS calls <code>child_process</code>. The web bug crossed the trust boundary into the OS.</p>
+          <p>Two settings police that boundary:</p>
+          <ul>
+            <li><strong><code>nodeIntegration</code></strong> — whether renderer scripts get Node APIs (<code>require</code>, <code>process</code>, <code>fs</code>). You want this <strong>off</strong>. It has defaulted to off since Electron 5.</li>
+            <li><strong><code>contextIsolation</code></strong> — whether your preload script and Electron internals run in a <em>separate JavaScript world</em> from the page's scripts. On (the default since Electron 12), the page cannot reach in and monkey-patch the objects your preload exposes, and cannot climb the prototype chain to smuggle out a reference to <code>require</code>.</li>
+          </ul>
+          <div class="callout note">
+            <div class="callout-title">The boundary is the whole lesson</div>
+            Every control here — the two flags, the preload bridge, IPC validation, the sandbox, CSP — exists to answer one source→sink question: can content rendered in the window (<strong>source</strong>) reach a Node/OS capability in main (<strong>sink</strong>)? See <a href="trust-boundaries.html">Trust Boundaries</a>.
+          </div>
+          <p>So how does legitimate UI code do privileged work — open a file dialog, save a document — if the renderer has no Node? Through a narrow, explicit doorway: a <strong>preload</strong> script exposes a small, named API over <strong>IPC</strong> (inter-process communication), and the main process implements each operation. The renderer can only ask for exactly the operations you chose to publish, and main validates every request. Wide-open Node becomes a short menu of vetted actions.</p>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>Three shapes cover almost every real Electron finding: the window that hands out Node, the preload that leaks a raw channel, and the main-process handler that trusts whatever the renderer sends. Train your eye on each.</p>
+
+          <h3>1. BrowserWindow: don't ship Node to the renderer</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">main.js</span><span class="lang">javascript</span></div>
+              <pre><code>const win = new BrowserWindow({
+  webPreferences: {
+    nodeIntegration: true,      // renderer gets require()
+    contextIsolation: false,    // page shares world with preload
+    sandbox: false
+  }
+});
+win.loadURL('https://third-party.example/widget');</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">main.js</span><span class="lang">javascript</span></div>
+              <pre><code>const win = new BrowserWindow({
+  webPreferences: {
+    nodeIntegration: false,     // no Node in the renderer
+    contextIsolation: true,     // separate JS worlds
+    sandbox: true,              // OS-level renderer sandbox
+    preload: path.join(__dirname, 'preload.js')
+  }
+});
+win.loadFile('index.html');     // ship local, trusted UI</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> in review, grep every <code>new BrowserWindow</code> / <code>webPreferences</code> block. <code>nodeIntegration: true</code> or <code>contextIsolation: false</code> is a critical finding on its own. Also flag <code>loadURL</code> pointing at a remote or attacker-influenced origin — remote content should never run with any Node reachability.</div>
+
+          <h3>2. Preload bridge: expose functions, not the raw IPC object</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">preload.js</span><span class="lang">javascript</span></div>
+              <pre><code>const { contextBridge, ipcRenderer } = require('electron');
+
+// hands the page a general-purpose channel
+contextBridge.exposeInMainWorld('ipc', {
+  send: (channel, data) =&gt; ipcRenderer.send(channel, data),
+  invoke: (channel, data) =&gt; ipcRenderer.invoke(channel, data)
+});
+// page can now invoke ANY channel main listens on</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">preload.js</span><span class="lang">javascript</span></div>
+              <pre><code>const { contextBridge, ipcRenderer } = require('electron');
+
+// expose only the specific operations the UI needs
+contextBridge.exposeInMainWorld('api', {
+  loadDoc: (id) =&gt; ipcRenderer.invoke('doc:load', id),
+  saveDoc: (id, text) =&gt; ipcRenderer.invoke('doc:save', { id, text })
+});
+// no channel string ever comes from the page</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a preload that exposes <code>ipcRenderer</code>, or a <code>send</code>/<code>invoke</code> wrapper that takes the <em>channel name as an argument</em>. That re-creates a wide-open bridge — the page picks any channel. A safe bridge exposes named, purpose-built functions with fixed channels. Also flag anything exposing <code>require</code>, <code>process</code>, or a whole Node module through <code>exposeInMainWorld</code>.</div>
+
+          <h3>3. IPC handler: validate the request in main</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">main.js</span><span class="lang">javascript</span></div>
+              <pre><code>ipcMain.handle('doc:load', (event, id) =&gt; {
+  // id is whatever the renderer sent — used as a path
+  const p = path.join(app.getPath('userData'), id);
+  return fs.readFileSync(p, 'utf8');   // id = '../../../etc/passwd'
+});</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">main.js</span><span class="lang">javascript</span></div>
+              <pre><code>ipcMain.handle('doc:load', (event, id) =&gt; {
+  if (typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id))
+    throw new Error('bad id');                 // strict allow-list
+  const base = app.getPath('userData');
+  const p = path.join(base, id);
+  if (!p.startsWith(base + path.sep)) throw new Error('escape');
+  return fs.readFileSync(p, 'utf8');
+});</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> every <code>ipcMain.handle</code> / <code>ipcMain.on</code> is a trust boundary — its arguments come from a process that may be running attacker HTML. Look for the argument flowing into <code>fs</code>, <code>child_process</code>, <code>path.join</code>, a SQL query, or a URL with no type check or allow-list. This is ordinary <a href="path-traversal.html">path traversal</a> and injection, just entered through IPC instead of HTTP.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Electron review has two halves: a quick <strong>configuration audit</strong> (are the isolation flags set right?) and a deeper <strong>IPC boundary review</strong> (does main trust the renderer?). Start with a sink inventory.</p>
+
+          <h4>1. Inventory the sinks and settings</h4>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># window settings + the whole IPC and Node surface
+rg -n "nodeIntegration|contextIsolation|sandbox|webSecurity|allowRunningInsecureContent|\
+new BrowserWindow|webPreferences|preload|exposeInMainWorld|ipcMain\.(handle|on)|\
+ipcRenderer\.(send|invoke)|require\(|child_process|shell\.openExternal|loadURL" \
+  --type js --type ts</code></pre>
+          </div>
+          <p>Then read each hit against this table:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Node in renderer</td><td><code>nodeIntegration: true</code></td><td class="diff-advanced">Critical</td></tr>
+                <tr><td>Isolation disabled</td><td><code>contextIsolation: false</code></td><td class="diff-advanced">Critical</td></tr>
+                <tr><td>Web security off</td><td><code>webSecurity: false</code></td><td class="diff-advanced">Critical</td></tr>
+                <tr><td>Raw channel bridge</td><td><code>exposeInMainWorld('ipc', ipcRenderer)</code></td><td class="diff-core">Broken by design</td></tr>
+                <tr><td>Unvalidated IPC arg</td><td>renderer value → <code>fs</code>/<code>exec</code>/path</td><td class="diff-core">Check carefully</td></tr>
+                <tr><td>Untrusted <code>openExternal</code></td><td><code>shell.openExternal(userUrl)</code></td><td class="diff-core">Needs scheme allow-list</td></tr>
+                <tr><td>Remote content</td><td><code>loadURL(http…)</code> in an app window</td><td class="diff-core">Check origin/isolation</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>2. Run Electronegativity</h4>
+          <p>Electronegativity (by Doyensec) is the standard static scanner built for exactly these misconfigurations. Point it at the app and it flags dangerous <code>webPreferences</code>, missing <code>contextIsolation</code>, insecure CSP, and risky IPC/protocol handlers:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">scan.sh</span><span class="lang">bash</span></div>
+            <pre><code>npx @doyensec/electronegativity -i ./my-electron-app -o report.csv
+# key checks: NODE_INTEGRATION_JS_CHECK, CONTEXT_ISOLATION_JS_CHECK,
+#             CSP_GLOBAL_CHECK, PRELOAD_JS_CHECK, OPEN_EXTERNAL_JS_CHECK</code></pre>
+          </div>
+          <p>Treat it as a first pass, not a proof of safety: it catches the config-level bugs cheaply and reliably, but the IPC-argument review — does main trust renderer input? — is still human work. See <a href="hunting-patterns.html">Hunting Patterns</a> for turning these tells into repeatable greps.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Keep the secure defaults.</strong> Modern Electron ships <code>nodeIntegration: false</code>, <code>contextIsolation: true</code>, and (with the sandbox opt-in) an OS sandbox. Do not turn these off. If a dependency "needs" Node in the renderer, that is a signal to refactor, not to flip the flag.</li>
+            <li><strong>Expose a minimal preload API.</strong> Publish named functions for the exact operations the UI performs, each bound to a fixed channel. Never expose <code>ipcRenderer</code>, <code>require</code>, or a whole module across the bridge.</li>
+            <li><strong>Validate every IPC argument in main.</strong> Treat <code>ipcMain</code> handlers like HTTP endpoints exposed to the internet: check types, enforce allow-lists, resolve and confine file paths, and reject unexpected input. Optionally verify <code>event.senderFrame</code> so only your own windows are served.</li>
+            <li><strong>Ship a Content-Security-Policy.</strong> A strict CSP (e.g. <code>default-src 'self'; script-src 'self'</code>) is your second line of defense: even if markup is injected, it blocks inline script and remote loads, so the XSS that would reach the bridge never runs. Deliver it via a response header or a <code>&lt;meta http-equiv&gt;</code> tag. See <a href="clickjacking-csp.html">CSP</a>.</li>
+            <li><strong>Contain navigation and new windows.</strong> Handle <code>will-navigate</code> and <code>setWindowOpenHandler</code> to block the app window from wandering to remote origins, and pass only vetted <code>https:</code> URLs to <code>shell.openExternal</code>.</li>
+            <li><strong>Update the runtime.</strong> Electron bundles Chromium and V8; an old Electron is an old browser full of known RCEs. Track releases and adopt the auto-updater — see <a href="desktop-update-privilege.html">Desktop Update &amp; Privilege</a> for doing that safely.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">Broken "fix": sanitizing the HTML instead of isolating Node</div>
+            "We escape the untrusted string, so XSS can't happen, so it's fine to keep <code>nodeIntegration: true</code>." This inverts the defense. Sanitizers leak — one missed sink, one <code>innerHTML</code>, one vulnerable Markdown or template library — and with Node in the renderer, a single leak is instant RCE, not a stolen session. Isolation is the control that must hold; sanitization and CSP are the layers on top. Never trade the boundary for a filter.
+          </div>
+          <div class="callout warn">
+            <div class="callout-title">Also broken: <code>contextIsolation: false</code> with a "careful" preload</div>
+            Without context isolation, page scripts share a JavaScript world with your preload and can walk the prototype chain to recover <code>require</code> or overwrite the functions you exposed. A well-written preload does not save you; the two flags work together.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>The core weakness is <a href="https://cwe.mitre.org/data/definitions/829.html" target="_blank" rel="noopener">CWE-829: Inclusion of Functionality from an Untrusted Control Sphere</a> — untrusted content ending up with trusted capabilities — with the entry vector almost always <a href="https://cwe.mitre.org/data/definitions/79.html" target="_blank" rel="noopener">CWE-79: Cross-Site Scripting</a>. Electron does not fit a single OWASP Top 10 slot; the chain typically runs XSS (A03: Injection) into a security-misconfiguration (A05) window that grants Node access.</p>
+          <ul>
+            <li>The pattern is well documented: because Electron powers many popular desktop apps (chat, editors, wallets, IDEs), a renderer-to-Node escape turns a routine web bug into desktop RCE. Security researchers have repeatedly demonstrated full RCE chains in shipped Electron apps that started from a single XSS in a message, a Markdown preview, or a rendered link.</li>
+            <li>Electron's own team treats these as first-class risks: the framework flipped <code>nodeIntegration</code> to off (v5) and <code>contextIsolation</code> to on (v12) by default precisely because insecure configurations were so common, and it publishes an official Security checklist.</li>
+            <li><code>shell.openExternal</code> with an attacker-controlled URL is a recurring, real bug class: on some platforms a crafted URI (e.g. an <code>smb:</code> or <code>file:</code> scheme, or a registered protocol handler) can launch a program or leak credentials — RCE without ever touching Node.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why is an XSS bug far more severe in an Electron app than on a website?</summary>
+            <div class="answer">In a browser, injected script is confined to the page's origin — it can steal cookies or deface the DOM, but the browser sandbox keeps it off the machine. In Electron, if the renderer can reach Node (via <code>nodeIntegration</code>, or a leaky preload without <code>contextIsolation</code>), the same injected script can call <code>child_process</code>, read the filesystem, and run OS commands. The web bug crosses the process trust boundary into remote code execution on the user's computer.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your preload exposes <code>send(channel, data)</code> that forwards to <code>ipcRenderer.send</code>. What's wrong with it?</summary>
+            <div class="answer">It lets the page choose the channel, so it re-creates a general-purpose bridge to <em>every</em> IPC handler main registers — the opposite of a minimal API. Any script on the page can drive any privileged operation. Expose specific named functions bound to fixed channels (<code>saveDoc(id, text)</code>), never a wrapper that takes the channel name as an argument.</div>
+          </details>
+          <details class="quiz">
+            <summary>You set <code>nodeIntegration: false</code>. Is the app now safe, and can you stop validating IPC arguments?</summary>
+            <div class="answer">No. Disabling Node in the renderer closes the most direct escape, but the preload API still reaches privileged operations in main via IPC. If a handler passes renderer-supplied values into <code>fs</code>, <code>child_process</code>, a path, or a query without validation, an attacker who controls the page can still trigger path traversal, injection, or file disclosure. Every <code>ipcMain</code> handler is an internet-facing endpoint and must validate its inputs. Also keep <code>contextIsolation: true</code> and a strict CSP.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every <code>new BrowserWindow</code> uses <code>nodeIntegration: false</code> and <code>contextIsolation: true</code> (and <code>sandbox: true</code> where feasible).</span></li>
+            <li><span>No window sets <code>webSecurity: false</code> or <code>allowRunningInsecureContent: true</code>, and app windows load local files, not remote/attacker-influenced URLs.</span></li>
+            <li><span>The preload exposes only named, purpose-built functions on fixed channels — never <code>ipcRenderer</code>, <code>require</code>, <code>process</code>, or a channel-name argument.</span></li>
+            <li><span>Every <code>ipcMain.handle</code>/<code>on</code> validates argument types and uses allow-lists; values reaching <code>fs</code>, <code>child_process</code>, paths, or queries are confined.</span></li>
+            <li><span>A strict Content-Security-Policy is delivered (header or meta) with no <code>unsafe-inline</code> or remote <code>script-src</code>.</span></li>
+            <li><span>Navigation is contained via <code>will-navigate</code> and <code>setWindowOpenHandler</code>; <code>shell.openExternal</code> only receives scheme-allow-listed URLs.</span></li>
+            <li><span>Electronegativity has been run and its config/CSP/IPC findings triaged.</span></li>
+            <li><span>The Electron runtime is on a current, patched release (bundled Chromium/V8 is up to date).</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Electron's trust boundary is the renderer↔main split; the whole discipline is keeping untrusted content in the renderer from reaching Node/OS capability in main.</li>
+            <li><strong>Keep the defaults:</strong> <code>nodeIntegration: false</code> and <code>contextIsolation: true</code> together. They work as a pair; neither alone is enough.</li>
+            <li>The preload is a doorway, not a passthrough — expose a small menu of named functions, never a raw IPC channel or Node module.</li>
+            <li>Treat every <code>ipcMain</code> handler as an internet-facing endpoint: validate, allow-list, and confine renderer input.</li>
+            <li>Layer CSP, contained navigation, and a current runtime on top — but isolation is the control that must never be traded for a sanitizer.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://www.electronjs.org/docs/latest/tutorial/security" target="_blank" rel="noopener">Electron Security tutorial</a> · <a href="https://cwe.mitre.org/data/definitions/829.html" target="_blank" rel="noopener">CWE-829</a> · <a href="https://cwe.mitre.org/data/definitions/79.html" target="_blank" rel="noopener">CWE-79</a> · <a href="https://github.com/doyensec/electronegativity" target="_blank" rel="noopener">Electronegativity</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Cross_Site_Scripting_Prevention_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP XSS Prevention Cheat Sheet</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Reading Unfamiliar Codebases Fast — Sentinel</title>
+  <meta name="description" content="Practical moves for orienting in a codebase you have never seen, so review time goes to the risky parts." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%2334d399' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="reading-codebases">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Reading Unfamiliar Codebases Fast</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>You cannot review what you cannot navigate.</strong> Dropped into a repository you have never seen, your first job is not to find bugs — it is to build a map: where requests enter, where trust boundaries sit, and which code touches attacker-controlled input. Spend the first hour orienting, and the rest of the review lands on the 10% of code that actually matters. Skip it, and you read line-by-line forever while the real sink hides three files away.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>A security review is a search problem. The vulnerabilities live at <strong>sinks</strong> — a query call, a shell exec, a file open — reached by <strong>sources</strong> of untrusted input, across a <strong>trust boundary</strong>. Reading a codebase fast means finding those three things without reading every line. You do that by working from the outside in, not top to bottom.</p>
+          <p>Think of any application as a set of doors and a set of dangerous rooms. The doors are <em>entry points</em>: HTTP routes, message consumers, CLI commands, cron jobs, webhook handlers. The dangerous rooms are the sinks. Most of a codebase is neither — it is plumbing between them. Your map only needs three layers:</p>
+          <ul>
+            <li><strong>Entry points</strong> — how does control get in? Route tables, framework annotations, an <code>if __name__ == "__main__"</code>, an event handler registration.</li>
+            <li><strong>Trust boundaries</strong> — where does auth happen, and where does data change from "the attacker typed this" to "we trust this now"? Middleware, decorators, gateway config.</li>
+            <li><strong>Sinks</strong> — the dangerous operations the input can eventually steer.</li>
+          </ul>
+          <p>Orientation is the act of drawing edges between those three layers. Once you can trace a request from a route, through (or around) the auth check, to a sink, you have a <em>call path</em> — and call paths are where findings live.</p>
+          <div class="callout note">
+            <div class="callout-title">Read structure before logic</div>
+            The instinct of a strong engineer is to understand the code deeply. Resist it at first. You do not need to know <em>how</em> a function works to know that it takes a request parameter and runs a shell command — and that alone tells you where to slow down. Breadth first, depth only where the map says it matters. This pairs directly with <a href="scoping.html">Scoping a Review</a> and <a href="taint-mapping.html">Taint Mapping</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>"Vulnerable → fixed" here is about your <em>reading method</em>, not a single bug. The left column is a slow, doomed way to approach an unfamiliar repo; the right is the fast move that surfaces the risky code. Train your eye on the shape of the orientation, not the syntax.</p>
+
+          <h3>Finding entry points (Python / Flask)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Slow</span><span class="file">approach</span><span class="lang">text</span></div>
+              <pre><code># Open main.py. Read it top to bottom.
+# Follow the first import. Read that file.
+# Follow its imports. Get lost 6 files deep.
+# Two hours later: still no idea where
+# requests enter or what they can reach.</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fast</span><span class="file">terminal</span><span class="lang">bash</span></div>
+              <pre><code># Enumerate every route in one shot:
+rg -n "@app\.(route|get|post|put|delete)|add_url_rule|Blueprint\(" --type py
+
+# Now you have the full attack surface as a
+# list. Each hit is a door. Start there,
+# not at main.py.</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> before reading any logic, get the route table. Grep the framework's routing primitive (<code>@app.route</code>, <code>@RestController</code>, <code>router.HandleFunc</code>, <code>app.get(</code>). Every entry point is a starting node for a call path; the list <em>is</em> your attack surface.</div>
+
+          <h3>Mapping the trust boundary (Express / Node)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Assumed safe</span><span class="file">routes.js</span><span class="lang">javascript</span></div>
+              <pre><code>// Reviewer sees requireAuth and moves on,
+// assuming everything below is protected.
+app.use(requireAuth);
+app.get("/profile", getProfile);
+app.get("/admin/users", listUsers);   // is this really behind auth?
+app.post("/webhook/stripe", stripeHook); // mounted BEFORE the guard?</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Verified</span><span class="file">terminal</span><span class="lang">bash</span></div>
+              <pre><code># Find every guard and every route, in order,
+# so you can see what is actually covered:
+rg -n "app\.(use|get|post)\(|requireAuth|isAdmin|authenticate" \
+   --type js server/
+
+# Read the ORDER. Middleware only protects
+# routes registered AFTER it. A route mounted
+# above app.use(requireAuth) is wide open.</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> auth is a <em>position</em>, not a keyword. Locate every guard (middleware, decorator, filter) and confirm which routes sit inside its scope. Registration order, wildcard mounts, and per-route overrides are where the boundary silently leaks. See <a href="access-control.html">Access Control</a> and <a href="trust-boundaries.html">Trust Boundaries</a>.</div>
+
+          <h3>Locating sinks without a debugger (Go)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Guessing</span><span class="file">approach</span><span class="lang">text</span></div>
+              <pre><code>// "This service probably runs commands
+//  somewhere... let me read every handler
+//  and hope I recognize the dangerous one."
+// Reads 40 files. Misses the one in a
+// util package nobody thought to open.</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Inventory</span><span class="file">terminal</span><span class="lang">bash</span></div>
+              <pre><code># List the dangerous rooms directly, repo-wide:
+rg -n "exec\.Command|os/exec|template\.HTML|\.Query\(|Sprintf.*(SELECT|INSERT)" .
+
+# Every hit is a sink. Now walk BACKWARD from
+# each one to an entry point. You just skipped
+# the 90% of code that reaches nothing risky.</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> you do not read forward from entry points hoping to stumble on danger. You inventory sinks first, then trace each one backward to see if untrusted input reaches it. Two anchored lists (entry points and sinks) beat one long linear read. This is <a href="hunting-patterns.html">Hunting for Patterns</a> in miniature.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Orientation is itself a grep-driven method. You build three inventories — entry points, boundaries, sinks — then connect them. The tools are the same ones the rest of this course uses: <code>ripgrep</code> for fast text search and <code>ctags</code> for jump-to-definition across an unfamiliar tree.</p>
+
+          <h4>1. Inventory the surface</h4>
+          <p>Start with a single broad sweep for entry points across whatever stack you are in. Do not memorize framework specifics — grep for the primitive:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># Entry points across common web stacks
+rg -n "@(app|router)\.(route|get|post|put|delete)|@(Get|Post|Request)Mapping|@RestController|router\.(Handle|HandleFunc)|http\.HandleFunc|def handle_|addEventListener\(.message" \
+   --type-add 'web:*.{py,js,ts,java,go,rb,php}' -tweb</code></pre>
+          </div>
+          <p>Then build a symbol index so you can jump from any call to its definition without knowing the layout. <code>ctags</code> turns an opaque tree into a navigable one:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">terminal</span><span class="lang">bash</span></div>
+            <pre><code># Build a cross-file symbol index (universal-ctags)
+ctags -R --fields=+n --exclude=node_modules --exclude=.git .
+
+# Now "jump to definition" works in your editor,
+# and `readtags -t tags handleLogin` prints where
+# any symbol is defined — call-graph navigation
+# without running the code.</code></pre>
+          </div>
+
+          <h4>2. Know the shapes you are mapping</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Layer</th><th>What to grep for</th><th>Why it matters</th></tr></thead>
+              <tbody>
+                <tr><td>Entry point</td><td>route decorators, <code>main()</code>, handlers, consumers</td><td class="diff-core">Every attack path starts here</td></tr>
+                <tr><td>Trust boundary</td><td>middleware, <code>requireAuth</code>, decorators, filters</td><td class="diff-core">Determines what input is still hostile</td></tr>
+                <tr><td>Config &amp; secrets</td><td><code>.env</code>, <code>settings</code>, <code>os.environ</code>, feature flags</td><td class="diff-intro">Reveals modes, debug paths, integrations</td></tr>
+                <tr><td>Sink</td><td>query/exec/deserialize/file/template calls</td><td class="diff-advanced">Where a finding actually lands</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Turn the map into a repeatable scan</h4>
+          <p>Once you know the sinks that matter for this repo, a Semgrep <code>pattern-sources</code>/<code>pattern-sinks</code> pair encodes the entry-point-to-sink path so re-reviews are cheap. This sketch flags a request value reaching a command execution in Python:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">orient-taint.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: request-to-shell
+    languages: [python]
+    severity: WARNING
+    mode: taint
+    message: request input reaches a shell sink; trace this call path
+    pattern-sources:
+      - pattern: request.args.get(...)
+      - pattern: request.form[...]
+    pattern-sinks:
+      - pattern: subprocess.$F(...)
+      - pattern: os.system(...)</code></pre>
+          </div>
+          <p>You are not writing the perfect rule on day one. You are converting the mental map you just built into something the machine re-checks on every PR. See <a href="taint-mapping.html">Taint Mapping</a> for turning routes into full source→sink paths.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <p>The "fix" for a review is a reading method that reliably lands on risk. The secure pattern is outside-in, inventory-driven orientation:</p>
+          <ul>
+            <li><strong>Read the README, then the routes, then the config.</strong> Five minutes on how to run the app tells you the entry points and the moving parts before you open a single handler.</li>
+            <li><strong>Build the three inventories with ripgrep</strong> — entry points, boundaries, sinks — and keep them in a scratch file as your working map.</li>
+            <li><strong>Connect, do not read linearly.</strong> Pick a sink, use <code>ctags</code> to jump backward toward an entry point, and note whether a trust boundary sits on the path.</li>
+            <li><strong>Defense in depth: diff the dependencies and the history.</strong> <code>git log</code> on a suspicious file and the lockfile tell you what changed recently and what third-party code runs — orientation is not only the app's own code. See <a href="sca.html">Software Composition Analysis</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"I'll just read it top to bottom" is not a method</div>
+            Linear reading feels thorough and productive, which is exactly why it is a trap on an unfamiliar codebase. You burn the whole budget on plumbing and run out of time before reaching the handlers that touch attacker input. Depth without a map means the one dangerous call in a shared util package — the file you never had a reason to open — is the one you miss. Map first; read deeply only along the paths the map flags.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Reading fast is a methodology, not a single weakness, but it exists because of how vulnerabilities cluster. The classes you are hunting toward are catalogued in MITRE's CWE: input reaching a query is <a href="https://cwe.mitre.org/data/definitions/89.html" target="_blank" rel="noopener">CWE-89</a> (SQL injection), input reaching a shell is <a href="https://cwe.mitre.org/data/definitions/78.html" target="_blank" rel="noopener">CWE-78</a> (OS command injection), and a route slipping past its guard is <a href="https://cwe.mitre.org/data/definitions/862.html" target="_blank" rel="noopener">CWE-862</a> (missing authorization). All three map to OWASP's <strong>A01:2021 – Broken Access Control</strong> and <strong>A03:2021 – Injection</strong>.</p>
+          <ul>
+            <li><strong>Sinks hide in shared code.</strong> Real reviews repeatedly find the dangerous call not in the obvious handler but in a helper, a base class, or a middleware — reachable from many routes at once. An outside-in map that inventories sinks catches these; a route-by-route read often does not.</li>
+            <li><strong>Order-dependent middleware is a recurring miss.</strong> Broken access control has topped the OWASP Top 10 since 2021, and a frequent root cause is a route registered outside the scope of its auth middleware — visible only when you read registration order, not individual handlers.</li>
+            <li><strong>Orientation scales the reviewer, not the clock.</strong> The same repo that takes days to read linearly takes an afternoon when you grep the surface first. The map is the multiplier.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>You have 90 minutes to review a 200-file service you have never seen. What do you do first?</summary>
+            <div class="answer">Not read <code>main.py</code>. Build inventories: grep the route/handler primitive to list every entry point, grep for auth middleware/decorators to find the trust boundaries, and grep for sinks (query, exec, deserialize, file, template). Then connect a few sinks backward to entry points. You want a map of the attack surface before you read any single function's logic, so your remaining time goes to the paths that actually reach danger.</div>
+          </details>
+          <details class="quiz">
+            <summary>A codebase uses <code>app.use(requireAuth)</code>. Is everything below it protected?</summary>
+            <div class="answer">Only routes registered <em>after</em> that line, within the same router scope. Middleware protects by position: a route mounted above the guard, on a different router, or with its own override is not covered. You must read the registration order and mount points, not just confirm the guard exists. This positional reasoning is the whole point of mapping trust boundaries before reading logic.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why inventory sinks and trace <em>backward</em>, instead of reading forward from every entry point?</summary>
+            <div class="answer">Because there are far fewer sinks than entry points, and most entry points reach nothing dangerous. Starting from the small set of dangerous operations and walking backward to see if untrusted input reaches them prunes the search dramatically — you never read the large fraction of code that touches no sink at all. Forward reading from every route re-explores that safe plumbing over and over.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>The full route/handler/entry-point list has been enumerated with a single grep before reading any logic.</span></li>
+            <li><span>Every auth guard (middleware, decorator, filter) is located, and the exact set of routes it covers is confirmed by registration order.</span></li>
+            <li><span>A repo-wide sink inventory (query, exec, deserialize, file, template) exists and each sink is traced backward toward an entry point.</span></li>
+            <li><span>Config and secrets sources (<code>.env</code>, settings, <code>os.environ</code>, feature flags) have been scanned for debug modes and hidden integrations.</span></li>
+            <li><span>A symbol index (<code>ctags</code>) or equivalent jump-to-definition is available so call paths can be followed without running the code.</span></li>
+            <li><span>Recent <code>git log</code> history and the dependency lockfile were checked to see what changed and what third-party code runs.</span></li>
+            <li><span>A written scratch map of entry point → boundary → sink paths exists, and deep reading is scoped to those paths.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Orientation is a search problem: find <strong>entry points, trust boundaries, and sinks</strong>, then connect them — do not read top to bottom.</li>
+            <li>Build inventories with <strong>ripgrep</strong> and navigate with <strong>ctags</strong>; two anchored lists beat one linear read.</li>
+            <li>Auth is a <strong>position</strong>, not a keyword — verify which routes actually sit inside each guard's scope.</li>
+            <li>Inventory sinks and trace <strong>backward</strong> to prune the 90% of code that reaches nothing dangerous.</li>
+            <li>Encode the map you built into a <strong>Semgrep taint rule</strong> so re-reviews are cheap and the surface stays covered.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/862.html" target="_blank" rel="noopener">CWE-862 Missing Authorization</a> · <a href="https://owasp.org/www-project-web-security-testing-guide/" target="_blank" rel="noopener">OWASP Web Security Testing Guide</a> · <a href="https://owasp.org/www-project-code-review-guide/" target="_blank" rel="noopener">OWASP Code Review Guide</a> · <a href="scoping.html">Scoping a Review</a> · <a href="taint-mapping.html">Taint Mapping</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

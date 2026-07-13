@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Audit Checklists — Sentinel</title>
+  <meta name="description" content="Copy-ready source-code review checklists, aggregated per domain from every lesson." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%2334d399' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="assets/theme.css" />
+</head>
+<body data-page="checklists">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <main id="main" class="page">
+    <div class="section-head"><h2>Audit Checklists</h2><span class="muted" id="cl-count"></span></div>
+    <p class="muted" style="max-width:72ch">Every lesson's review checklist, gathered here for real audits. Tick items as you go (saved in your browser), filter by domain, or copy a whole list into your notes. Each item links back to the lesson that explains it.</p>
+
+    <div class="filter-bar" id="cl-chips"></div>
+    <div id="cl-body"></div>
+    <div id="cl-empty" class="card center hidden" style="margin-top:20px">
+      <p class="dim">Checklists are generated from the lessons. Run <code class="mono">node tools/build-aggregates.mjs</code> after lessons are written to populate this page. In the meantime, open any lesson and scroll to its <strong>Review checklist</strong> section.</p>
+      <a class="btn" href="handbook.html">Browse lessons →</a>
+    </div>
+  </main>
+
+  <script src="assets/curriculum.js"></script>
+  <script src="assets/checklists.js" onerror="this.dataset.missing=1"></script>
+  <script src="assets/app.js"></script>
+  <script>
+  document.addEventListener("sentinel:ready", function () {
+    var S = window.Sentinel, C = S.C, el = S.el;
+    var CL = window.CHECKLISTS || [];
+    var active = "all";
+
+    if (!CL.length) {
+      document.getElementById("cl-empty").classList.remove("hidden");
+      document.getElementById("cl-count").textContent = "not yet built";
+      return;
+    }
+
+    var totalItems = CL.reduce(function (a, c) { return a + c.items.length; }, 0);
+    document.getElementById("cl-count").textContent = CL.length + " lists · " + totalItems + " checks";
+
+    var chips = document.getElementById("cl-chips");
+    function chip(id, label, color) {
+      return el("span", { "class": "chip" + (id === "all" ? " active" : ""), "data-id": id, style: color ? "--domain:" + color : "",
+        onclick: function () { active = id; [].slice.call(chips.children).forEach(function (c) { c.classList.toggle("active", c.getAttribute("data-id") === id); }); render(); } }, [label]);
+    }
+    chips.appendChild(chip("all", "All domains"));
+    C.domains.forEach(function (d) { if (CL.some(function (c) { return c.domainId === d.id; })) chips.appendChild(chip(d.id, "D" + d.n + " · " + d.title, d.color)); });
+
+    var body = document.getElementById("cl-body");
+    function render() {
+      body.innerHTML = "";
+      C.domains.forEach(function (d) {
+        if (active !== "all" && d.id !== active) return;
+        var lists = CL.filter(function (c) { return c.domainId === d.id; });
+        if (!lists.length) return;
+        var sec = el("section", { style: "margin:24px 0" });
+        sec.appendChild(el("div", { "class": "section-head", style: "margin:8px 0 10px" }, [
+          el("h2", { style: "font-size:1.2rem;color:" + d.color }, ["D" + d.n + " · " + d.title])
+        ]));
+        lists.forEach(function (c) {
+          var key = "csa_claudit_" + c.slug;
+          var saved = (function () { try { return JSON.parse(localStorage.getItem(key)) || {}; } catch (e) { return {}; } })();
+          var head = el("div", { "class": "flex items-center", style: "gap:10px;margin:14px 0 6px" }, [
+            el("a", { href: S.href(c.slug), style: "font-weight:650" }, [c.title]),
+            el("span", { "class": "pill-count" }, [c.items.length]),
+            el("button", { "class": "btn ghost", style: "margin-left:auto;padding:5px 10px;font-size:.8rem",
+              onclick: function () {
+                var text = "# " + c.title + "\n" + c.items.map(function (it) { return "- [ ] " + it; }).join("\n");
+                if (navigator.clipboard) navigator.clipboard.writeText(text);
+                this.textContent = "Copied"; var b = this; setTimeout(function () { b.textContent = "Copy list"; }, 1400);
+              } }, ["Copy list"])
+          ]);
+          var ul = el("ul", { "class": "checklist interactive" });
+          c.items.forEach(function (it, i) {
+            var li = el("li", { "class": saved[i] ? "checked" : "" }, [el("span", {}, [it])]);
+            li.addEventListener("click", function () {
+              li.classList.toggle("checked");
+              saved[i] = li.classList.contains("checked");
+              try { localStorage.setItem(key, JSON.stringify(saved)); } catch (e) {}
+            });
+            ul.appendChild(li);
+          });
+          sec.appendChild(head); sec.appendChild(ul);
+        });
+        body.appendChild(sec);
+      });
+    }
+    render();
+  });
+  </script>
+</body>
+</html>

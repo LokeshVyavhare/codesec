@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Typosquatting &amp; Malicious Packages — Sentinel</title>
+  <meta name="description" content="Malicious look-alike packages and install scripts, and the review habits that keep them out of your dependency tree." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f59e0b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="typosquatting">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Typosquatting &amp; Malicious Packages</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Every <code>npm install</code> runs someone else's code on your machine.</strong> An attacker who publishes a package named one keystroke away from a popular one — or who slips malware into a package you already trust — gets that code to run with your permissions, often at <em>install time</em>, before a single line of your app executes. The defense is not a scanner you bolt on later; it is a set of habits at the moment you add a dependency.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>A package manager is a trust boundary you cross without thinking. When you type <code>npm install reqeusts</code> (a typo for <code>requests</code>-style popularity), the registry hands your build a tarball authored by a stranger, and your machine unpacks and often <em>runs</em> it. There is no human in that loop. The attacker's whole job is to get their name into that command.</p>
+          <p>Three techniques put a hostile name in your <code>package.json</code>:</p>
+          <ul>
+            <li><strong>Typosquatting</strong> — register a name that is a common misspelling or slip of a popular package: <code>crossenv</code> for <code>cross-env</code>, <code>python-sqlite</code> for <code>pysqlite</code>, <code>electron-native-notify</code> riding on real names. A fraction of a percent of installs mistyped is still thousands of victims.</li>
+            <li><strong>Brandjacking</strong> — impersonate a trusted org or product with a lookalike scope or name (<code>@company-official/sdk</code>, <code>discord.js-selfbot</code>) so it reads as authentic in a hurry.</li>
+            <li><strong>Compromise of a real package</strong> — steal a maintainer's token or social-engineer a handoff, then push a malicious version of a package you <em>already</em> depend on. The name is legitimate; only the new version is poison.</li>
+          </ul>
+          <p>Once the name is in, the payload usually fires from a <strong>lifecycle script</strong>. In npm, a package can declare a <code>postinstall</code> hook that runs automatically the moment it lands:</p>
+          <div class="code" data-lang="json">
+            <div class="code-bar"><span class="file">package.json</span><span class="lang">json</span></div>
+            <pre><code>{
+  "name": "cross-env-shim",
+  "version": "1.0.0",
+  "scripts": {
+    "postinstall": "node ./setup.js"
+  }
+}</code></pre>
+          </div>
+          <p>That <code>setup.js</code> runs with your user account, your network access, and your environment variables. The common goals are exactly what those permissions unlock: exfiltrate <code>.npmrc</code> tokens and <code>~/.aws/credentials</code>, read <code>process.env</code> for CI secrets, or open a reverse shell. Python's <code>setup.py</code> and its <code>cmdclass</code> hooks are the same idea in another ecosystem.</p>
+          <div class="callout note">
+            <div class="callout-title">The trust boundary is the install</div>
+            The dangerous moment is not runtime — it is the install itself. Untrusted code (a <strong>source</strong>: a package you did not write) reaches an execution context (a <strong>sink</strong>: your shell, with your credentials) the instant you resolve it. Treat adding a dependency as running an unknown binary, because that is what it is. See <a href="trust-boundaries.html">Trust Boundaries</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>There is no vulnerable <em>function</em> here — the weakness lives in your manifests, lockfiles, and CI config. Train your eye on the shape of a hostile dependency and the guardrails that neutralize it.</p>
+
+          <h3>1. The look-alike name in the manifest</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">package.json</span><span class="lang">json</span></div>
+              <pre><code>{
+  "dependencies": {
+    "crossenv": "^6.0.5",
+    "loadash": "^4.17.0",
+    "@babel-core/preset": "^7.0.0"
+  }
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">package.json</span><span class="lang">json</span></div>
+              <pre><code>{
+  "dependencies": {
+    "cross-env": "7.0.3",
+    "lodash": "4.17.21",
+    "@babel/preset-env": "7.24.0"
+  }
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a name that is <em>almost</em> a famous one — missing hyphen (<code>crossenv</code>), transposed letters (<code>loadash</code>), or a scope that reshuffles the real org (<code>@babel-core/</code> vs the real <code>@babel/</code>). In review, read every new dependency name character-by-character against the package you <em>think</em> it is, and open its registry page: near-zero downloads, a first publish last week, or a maintainer you don't recognize are red flags.</div>
+
+          <h3>2. Install-time code execution</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">Dockerfile / CI</span><span class="lang">bash</span></div>
+              <pre><code># default: every dependency's postinstall runs, as root
+RUN npm install
+# a compromised transitive dep now has a shell here</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">Dockerfile / CI</span><span class="lang">bash</span></div>
+              <pre><code># reproducible install, no arbitrary lifecycle scripts
+RUN npm ci --ignore-scripts
+# run only the builds you actually vetted, explicitly
+RUN npm rebuild better-sqlite3</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>npm install</code> (not <code>npm ci</code>) in CI, and no <code>--ignore-scripts</code>. Grep the package for the fields that run code: <code>postinstall</code>, <code>preinstall</code>, <code>install</code> in <code>package.json</code>; <code>cmdclass</code> or code at import time in Python's <code>setup.py</code>. A networking or file-write call inside a lifecycle script of a <em>library</em> is almost never legitimate.</div>
+
+          <h3>3. Obfuscated payload hiding in a build hook</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">setup.js</span><span class="lang">javascript</span></div>
+              <pre><code>const _0x=['aHR0cHM6Ly9ldmls','ZW52'];
+require('child_process').exec(
+  Buffer.from(_0x[0],'base64').toString() +
+  JSON.stringify(process.env)   // ships your secrets
+);</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">setup.js</span><span class="lang">javascript</span></div>
+              <pre><code>// a legitimate build hook is small, readable,
+// and touches only the local build — no network,
+// no process.env, no eval, no base64 blobs.
+const { execFileSync } = require('child_process');
+execFileSync('node-gyp', ['rebuild'], { stdio: 'inherit' });</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> base64/hex string arrays, <code>eval</code>, <code>Function(...)</code>, <code>Buffer.from(x,'base64')</code>, or <code>child_process</code> reaching for <code>process.env</code> or a URL inside install-time code. Obfuscation in a dependency is not a code-style issue; it is the finding.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Reviewing dependencies is a two-front hunt: <strong>names</strong> (is this the package you meant?) and <strong>behavior</strong> (does it run code you didn't ask for?). Both start from the lockfile, which is the real, resolved truth of what ships — not the loose ranges in <code>package.json</code>.</p>
+
+          <h4>1. Inventory install-time code across the tree</h4>
+          <p>Lifecycle scripts are the highest-value sink. List every one your dependencies declare:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># every lifecycle script in the installed tree (npm)
+rg -n '"(pre|post)?install"\s*:' node_modules/*/package.json node_modules/**/package.json
+
+# python: code that runs at build/import time
+rg -n 'cmdclass|os\.system|subprocess|eval\(|exec\(|urllib|requests\.get' \
+  $(python -c "import site;print(' '.join(site.getsitepackages()))")</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Near-miss name</td><td><code>crossenv</code>, <code>loadash</code>, <code>@babel-core/</code></td><td class="diff-advanced">Almost always malicious</td></tr>
+                <tr><td>Install hook in a pure library</td><td><code>postinstall</code> in a utility package</td><td class="diff-core">Check what it does</td></tr>
+                <tr><td>Obfuscation in a hook</td><td><code>eval</code>, base64 blobs, hex arrays</td><td class="diff-advanced">Treat as a finding</td></tr>
+                <tr><td>Native build hook</td><td><code>node-gyp rebuild</code>, <code>setup.py build_ext</code></td><td class="diff-intro">Usually legitimate</td></tr>
+                <tr><td>Brand-new / low-download version</td><td>published days ago, no history</td><td class="diff-core">Pin &amp; vet before adopting</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Run a supply-chain scanner in CI</h4>
+          <p>Encode the vetting so it fires on every dependency change. <a href="https://google.github.io/osv-scanner/" target="_blank" rel="noopener">OSV-Scanner</a> checks your lockfile against the OSV database of known-malicious and vulnerable packages:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">ci.sh</span><span class="lang">bash</span></div>
+            <pre><code># fail the build on any known-malicious or vulnerable dep
+osv-scanner scan --lockfile=package-lock.json
+
+# Socket goes further: it flags NEW install scripts, network
+# access, and obfuscation in a package *before* a CVE exists
+npx @socketsecurity/cli scan create .</code></pre>
+          </div>
+          <p>Signature-based scanners only know <em>published</em> malware; behavioral tools like <a href="https://socket.dev/" target="_blank" rel="noopener">Socket</a> catch the zero-day squat by flagging capabilities (install scripts, network, filesystem) a package newly acquired. Wire both into the PR that touches the lockfile. See <a href="sca.html">Software Composition Analysis</a> for the broader pipeline.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Vet before you add.</strong> Before typing <code>install</code>, confirm the exact name against the official docs, check the registry page for download volume, publish history, repository link, and maintainers. One minute here beats a breach.</li>
+            <li><strong>Disable lifecycle scripts by default.</strong> Set <code>ignore-scripts=true</code> in <code>.npmrc</code> and run only the specific native builds you need with <code>npm rebuild &lt;pkg&gt;</code>. This removes the entire install-time execution sink for the packages that don't legitimately need it.</li>
+            <li><strong>Install reproducibly.</strong> Use <code>npm ci</code> (not <code>install</code>) so the lockfile — with its integrity hashes — is authoritative and no range silently resolves to a fresh malicious version. See <a href="transitive-deps.html">Transitive Dependencies &amp; Lockfiles</a>.</li>
+            <li><strong>Lock the registry and cool-off period.</strong> Point at one trusted registry, and where possible add a delay before adopting brand-new versions so poisoned releases get yanked before they reach you.</li>
+            <li><strong>Scan in CI, on the lockfile.</strong> Make OSV-Scanner or Socket a required check; also relevant to what you ship to the browser — see <a href="frontend-supply-chain.html">Front-End Supply Chain</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We pin versions, so we're safe" is a half-fix</div>
+            Pinning stops a loose range from pulling a bad <em>new</em> version — good. But it does nothing about a typosquat you pinned on purpose (you locked the wrong name), and nothing about install scripts in packages you already trust. Pinning without <code>--ignore-scripts</code> and without name-vetting just makes your compromise reproducible. Pin <em>and</em> disable scripts <em>and</em> read the name.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Embedded malicious code is catalogued as <a href="https://cwe.mitre.org/data/definitions/506.html" target="_blank" rel="noopener">CWE-506: Embedded Malicious Code</a>, and the risk sits under OWASP's <strong>A06:2021 – Vulnerable and Outdated Components</strong>. The pattern is not theoretical; it is a routine, industrialized attack on public registries:</p>
+          <ul>
+            <li><strong>crossenv (2017).</strong> npm removed a cluster of typosquats of the popular <code>cross-env</code> package (<code>crossenv</code> and others) whose <code>postinstall</code> script harvested environment variables — including credentials — and shipped them to a remote server. This is the canonical typosquat-plus-install-script case.</li>
+            <li><strong>event-stream (2018).</strong> A widely used npm package was handed off to a new "maintainer" who added a malicious dependency targeting a specific Bitcoin wallet app. The name was legitimate and trusted; only the compromised release was hostile — the textbook maintainer-compromise case.</li>
+            <li><strong>Ongoing PyPI/npm squatting.</strong> Registries and researchers routinely remove waves of typosquatted and brandjacked packages; automated bots publish thousands of look-alikes because the economics work at a tiny hit rate. Assume a new squat of any package you use could exist today.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why is a package's <code>postinstall</code> script more dangerous than its runtime code?</summary>
+            <div class="answer">It runs automatically, immediately, with your user's full permissions — before you ever import or call the package, and often before any test or sandbox sees it. On a developer laptop or CI runner that means access to tokens, SSH keys, cloud credentials, and <code>process.env</code>. Runtime code at least runs in the shape your app invokes it; an install hook runs unconditionally the moment the package is resolved. Disabling scripts (<code>--ignore-scripts</code>) removes that entire sink.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your lockfile pins every dependency to an exact version. Are you protected from typosquatting?</summary>
+            <div class="answer">No. Pinning protects you from a <em>range</em> resolving to a malicious new version, but if you pinned a typosquatted name in the first place — <code>loadash</code> instead of <code>lodash</code> — you have just made the wrong choice reproducible. Pinning is defense against version drift, not against choosing a hostile package. You still have to read the name and vet the source.</div>
+          </details>
+          <details class="quiz">
+            <summary>A dependency's install script contains a base64 string decoded and passed to <code>child_process.exec</code>. What's your call?</summary>
+            <div class="answer">Treat it as a finding, not a style nit. A legitimate build hook is short and readable and touches only the local build (compiling native code). Base64/hex blobs, <code>eval</code>, <code>Buffer.from(...,'base64')</code>, and <code>child_process</code> reaching for <code>process.env</code> or a network address in install-time code are the signature of credential exfiltration. Remove the dependency, rotate any secrets that were exposed on machines that installed it, and report it.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every new dependency name was read character-by-character against the official package and its registry page checked (downloads, publish date, repo link, maintainers).</span></li>
+            <li><span>No near-miss names slipped in (missing hyphens, transposed letters, reshuffled scopes like <code>@babel-core/</code>).</span></li>
+            <li><span>Lifecycle scripts (<code>preinstall</code>/<code>install</code>/<code>postinstall</code>, Python <code>cmdclass</code>) were inventoried, and any in a pure library were inspected.</span></li>
+            <li><span>No install-time code contains <code>eval</code>, base64/hex blobs, or <code>child_process</code> touching <code>process.env</code> or the network.</span></li>
+            <li><span>CI uses <code>npm ci</code> with <code>--ignore-scripts</code> (or <code>ignore-scripts=true</code> in <code>.npmrc</code>); needed native builds run explicitly via <code>npm rebuild</code>.</span></li>
+            <li><span>The lockfile is committed with integrity hashes and the change is scoped to exactly the dependencies intended.</span></li>
+            <li><span>A supply-chain scanner (OSV-Scanner and/or Socket) runs as a required check on the lockfile diff.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Adding a dependency runs a stranger's code with your permissions — usually at install time, before your app starts.</li>
+            <li>The two tells are a <strong>near-miss name</strong> and <strong>install-time code</strong>; obfuscation inside a lifecycle script <em>is</em> the finding, not a code-quality note.</li>
+            <li>Pinning alone is a half-fix. Combine it with <strong>name-vetting</strong>, <strong><code>--ignore-scripts</code></strong>, and reproducible <strong><code>npm ci</code></strong>.</li>
+            <li>Wire a behavioral scanner (Socket) and a known-malware scanner (OSV-Scanner) into the PR that changes the lockfile — signatures miss zero-day squats.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/506.html" target="_blank" rel="noopener">CWE-506</a> · <a href="https://owasp.org/Top10/A06_2021-Vulnerable_and_Outdated_Components/" target="_blank" rel="noopener">OWASP A06:2021</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Vulnerable_Dependency_Management_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Vulnerable Dependency Management Cheat Sheet</a> · <a href="https://slsa.dev/" target="_blank" rel="noopener">SLSA</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

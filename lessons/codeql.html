@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Writing CodeQL Queries — Sentinel</title>
+  <meta name="description" content="Querying code like a database: how CodeQL models programs and how to write a data-flow query." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%2334d399' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="codeql">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Writing CodeQL Queries</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>CodeQL turns a codebase into a database and lets you query it.</strong> Instead of grepping text, you ask precise questions about the program's structure and its flows: "does any HTTP parameter reach a SQL query without sanitization?" Grep sees characters; CodeQL sees the abstract syntax tree, the call graph, and the flow of tainted data across functions. That is what lets one query find a whole <em>class</em> of bugs across a million lines of code.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>A regex matches characters. It cannot tell that <code>u</code> on line 40 is the same value that came from <code>request.getParameter</code> on line 12, or that a helper three files away calls <code>Statement.executeQuery</code>. Those questions need a <em>model</em> of the program, not its text. CodeQL builds one.</p>
+          <p>The pipeline has two halves. First, <strong>extraction</strong>: CodeQL watches your build (or scans source directly for interpreted languages) and records every declaration, expression, type, and control-flow edge into a relational <strong>database</strong>. Then you write <strong>queries</strong> in QL — a declarative, logic-based language — and run them against it.</p>
+          <div class="callout note">
+            <div class="callout-title">Code as data</div>
+            Every construct is a row in a table. A method call is a <code>MethodCall</code>; a string literal is a <code>StringLiteral</code>; a parameter is a <code>Parameter</code>. Queries are predicates over those relations — "find every <code>MethodCall</code> whose target is named <code>executeQuery</code>." Once code is data, <em>searching</em> becomes <em>querying</em>.
+          </div>
+          <p>A first query is just a filter over the AST. This finds every call to <code>eval</code> in a JavaScript database:</p>
+          <div class="code" data-lang="ql">
+            <div class="code-bar"><span class="file">FindEval.ql</span><span class="lang">ql</span></div>
+            <pre><code>import javascript
+
+from CallExpr call
+where call.getCalleeName() = "eval"
+select call, "Call to eval()."</code></pre>
+          </div>
+          <p>The real power is not matching one AST node — it is <strong>data flow</strong>. The security question is almost never "is <code>eval</code> called?" but "does <em>attacker-controlled</em> data reach <code>eval</code>?" That is a <strong>source → sink</strong> question, and CodeQL ships a taint-tracking engine for exactly it. You define a <code>source</code> (say, an HTTP request parameter) and a <code>sink</code> (the query interpreter), and CodeQL computes whether any path connects them across assignments, calls, and returns. This is the source/sink lens from <a href="taint-mapping.html">Taint Mapping</a>, made executable.</p>
+          <div class="code" data-lang="text">
+            <div class="code-bar"><span class="lang">the model</span></div>
+            <pre><code>source  ──▶  through assignments, calls, returns  ──▶  sink
+(req.param)      (taint propagates automatically)     (db.query)
+        a "path" exists  ⟹  report a finding</code></pre>
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>CodeQL is the reviewer's tool, so these "vulnerable → fixed" pairs are the <em>queries</em>: the bad one is a naive AST match that drowns you in false positives, the good one is the taint-tracking query that finds the real bug.</p>
+
+          <h3>1. Naive AST match → taint-tracking config (JavaScript SQLi)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">Sqli.ql</span><span class="lang">ql</span></div>
+              <pre><code>import javascript
+
+// Flags EVERY db.query call — even
+// constant, hard-coded, already-safe ones.
+from MethodCallExpr q
+where q.getMethodName() = "query"
+select q, "A query call."</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">Sqli.ql</span><span class="lang">ql</span></div>
+              <pre><code>import javascript
+import semmle.javascript.security.dataflow.SqlInjectionQuery
+import DataFlow::PathGraph
+
+from Configuration cfg, DataFlow::PathNode src, DataFlow::PathNode sink
+where cfg.hasFlowPath(src, sink)
+select sink.getNode(), src, sink,
+  "Untrusted value from $@ reaches a SQL query.",
+  src.getNode(), "here"</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> the bad query selects a <em>syntactic shape</em> and reports it unconditionally — it has no notion of where the data came from. The good query imports a <code>Configuration</code> that defines sources (request inputs) and sinks (query APIs) and only reports when <code>hasFlowPath</code> proves a connection. In review of QL itself, distrust any security query that never mentions a source or a sink.</div>
+
+          <h3>2. Missing a taint step → adding one (custom flow)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">Flow.ql</span><span class="lang">ql</span></div>
+              <pre><code>// Data passes through a custom decoder the
+// engine doesn't know about, so flow BREAKS
+// and the real bug is silently missed.
+class Cfg extends TaintTracking::Configuration {
+  Cfg() { this = "Cfg" }
+  override predicate isSource(DataFlow::Node n) {
+    n instanceof RemoteFlowSource
+  }
+  override predicate isSink(DataFlow::Node n) {
+    n = any(SystemCommandExecution e).getACommandArgument()
+  }
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">Flow.ql</span><span class="lang">ql</span></div>
+              <pre><code>class Cfg extends TaintTracking::Configuration {
+  Cfg() { this = "Cfg" }
+  override predicate isSource(DataFlow::Node n) {
+    n instanceof RemoteFlowSource
+  }
+  override predicate isSink(DataFlow::Node n) {
+    n = any(SystemCommandExecution e).getACommandArgument()
+  }
+  // teach the engine: b64decode(x) is tainted if x is
+  override predicate isAdditionalTaintStep(
+      DataFlow::Node a, DataFlow::Node b) {
+    exists(CallExpr c |
+      c.getCalleeName() = "b64decode" and
+      a = c.getArgument(0).flow() and b = c.flow())
+  }
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> false <em>negatives</em> hide where taint flows through a helper the engine doesn't model — custom decoders, string builders, framework glue. When a query "finds nothing" on code you know is vulnerable, the fix is usually an <code>isAdditionalTaintStep</code> that bridges the gap, not a looser sink.</div>
+
+          <h3>3. Over-broad source → a sanitizer barrier (fewer false positives)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">Xss.ql</span><span class="lang">ql</span></div>
+              <pre><code>// Reports flow even when the value passed
+// through a real HTML-escaper — noisy, and
+// reviewers learn to ignore the alerts.
+override predicate isSource(DataFlow::Node n) {
+  n instanceof RemoteFlowSource
+}
+override predicate isSink(DataFlow::Node n) {
+  n = any(DomBasedXssSink s)
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">Xss.ql</span><span class="lang">ql</span></div>
+              <pre><code>override predicate isSource(DataFlow::Node n) {
+  n instanceof RemoteFlowSource
+}
+override predicate isSink(DataFlow::Node n) {
+  n = any(DomBasedXssSink s)
+}
+// flow that reaches an escaper is no longer a finding
+override predicate isSanitizer(DataFlow::Node n) {
+  n = any(HtmlSanitizerCall c)
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a query with no <code>isSanitizer</code>/<code>isBarrier</code> will flag values that were properly neutralized. Precision comes from modeling the <em>defenses</em> too. A barrier tells the engine "taint stops here," which is what separates a signal-rich query from an ignored one.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>CodeQL <em>is</em> a finding tool, so "finding it" means scoping what to model before you write QL, then running the query.</p>
+
+          <h4>1. Inventory sources and sinks first</h4>
+          <p>A taint query is only as good as its source/sink lists. Before writing QL, grep the codebase to learn the concrete APIs you'll model:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># enumerate candidate sinks to model in the query
+rg -n "executeQuery|createStatement|Runtime\.exec|ProcessBuilder|\.query\(|eval\(|innerHTML" \
+  --type-add 'code:*.{java,js,ts,py,go,rb}' -tcode</code></pre>
+          </div>
+
+          <h4>2. Build a database, then run the query</h4>
+          <p>The CLI creates the database and executes queries against it. For a compiled language you wrap the build; for an interpreted one CodeQL scans the tree directly:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">run.sh</span><span class="lang">bash</span></div>
+            <pre><code># 1. extract: turn the repo into a queryable database
+codeql database create db --language=javascript --source-root=.
+
+# 2. query: run one .ql file (or a whole query pack) against it
+codeql database analyze db ./Sqli.ql \
+  --format=sarif-latest --output=results.sarif
+
+# quick interactive run, results to the terminal
+codeql query run --database=db ./FindEval.ql</code></pre>
+          </div>
+          <p>The output is <strong>SARIF</strong>, the standard static-analysis result format, which GitHub code scanning ingests to annotate pull requests. Most teams never run the CLI by hand — they enable <a href="code-scanning-codeql.html">CodeQL code scanning</a> in CI, which runs the standard suites automatically. You write custom QL only when the built-in queries miss a framework-specific source or sink.</p>
+          <div class="callout tip">
+            <div class="callout-title">Start from the standard library</div>
+            Don't model sources and sinks from scratch. <code>import semmle.javascript.security.dataflow.SqlInjectionQuery</code> (and its siblings for XSS, command injection, path traversal, SSRF) already encode hundreds of framework APIs. Extend them with your app's custom sources rather than reinventing them.
+          </div>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <p>"Fixing" a CodeQL query means making it both <em>sound</em> (few false negatives) and <em>precise</em> (few false positives) so its alerts get trusted and acted on.</p>
+          <ul>
+            <li><strong>Model real sources and sinks.</strong> Reuse the library's <code>RemoteFlowSource</code> and typed sink classes; add your framework's request objects and query wrappers as new subclasses.</li>
+            <li><strong>Add missing taint steps.</strong> When flow breaks at a custom helper, an <code>isAdditionalTaintStep</code> reconnects it — the single highest-value fix for false negatives.</li>
+            <li><strong>Model the defenses.</strong> An <code>isSanitizer</code>/<code>isBarrier</code> for your escaping and validation functions removes noise that makes reviewers ignore real alerts.</li>
+            <li><strong>Test the query.</strong> CodeQL <code>.expected</code> files encode known-vulnerable and known-safe snippets and assert the query flags exactly the right lines. A query without tests rots as code evolves.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">A broadened sink is not a fix for a missed bug</div>
+            When a query misses a real vulnerability, the tempting "fix" is to loosen the sink — e.g. treat <em>every</em> string concatenation as a SQL sink. That trades a false negative for a flood of false positives, reviewers mute the query, and now it finds nothing useful. The correct fix is almost always a precise <code>isAdditionalTaintStep</code> that models the actual flow, or a new typed sink class — not a coarser net.
+          </div>
+          <p>The same discipline applies to <a href="semgrep.html">Semgrep</a>: match on flow, not raw syntax. CodeQL's edge is deep, cross-function, cross-file data flow; Semgrep's edge is speed and simple pattern rules. Reach for CodeQL when the bug spans function boundaries.</p>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>CodeQL is not tied to one weakness class — it hunts whole categories: injection (<a href="https://cwe.mitre.org/data/definitions/89.html" target="_blank" rel="noopener">CWE-89</a>), OS command injection (<a href="https://cwe.mitre.org/data/definitions/78.html" target="_blank" rel="noopener">CWE-78</a>), cross-site scripting (<a href="https://cwe.mitre.org/data/definitions/79.html" target="_blank" rel="noopener">CWE-79</a>), path traversal (<a href="https://cwe.mitre.org/data/definitions/22.html" target="_blank" rel="noopener">CWE-22</a>), and more. These map across the <strong>OWASP Top 10</strong>, most directly to <strong>A03:2021 – Injection</strong>, and share the root pattern of improper input neutralization (<a href="https://cwe.mitre.org/data/definitions/20.html" target="_blank" rel="noopener">CWE-20</a>).</p>
+          <ul>
+            <li>CodeQL grew out of Semmle's research engine and is now maintained by GitHub. Its variant-analysis workflow generalizes one found bug into a query that finds every similar instance across many repositories.</li>
+            <li>GitHub's Security Lab has publicly documented finding memory-safety and injection bugs in large open-source C/C++ and Java projects, then upstreaming both the fixes and the queries so the class stays closed.</li>
+            <li>The built-in query suites are open source in <code>github/codeql</code> — reading them is the fastest way to learn idiomatic taint-tracking QL for your language.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why can CodeQL find bugs that a well-crafted grep or regex cannot?</summary>
+            <div class="answer">Because it queries a semantic model of the program, not its text. It knows the AST, types, the call graph, and how data flows through assignments, function calls, and returns. That lets it answer "does attacker-controlled input reach this sink across three files?" — a question about <em>flow</em> that text matching fundamentally cannot express, since a regex has no concept that two variables hold the same value or that a helper eventually calls a query API.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your taint query returns zero results on code you're sure is vulnerable. What's the most likely cause and fix?</summary>
+            <div class="answer">Flow is breaking at a step the engine doesn't model — often a custom helper, decoder, or string builder the data passes through. Taint propagation stops there, so the source never "reaches" the sink. The fix is an <code>isAdditionalTaintStep</code> that marks the output tainted when the input is. Loosening the sink is wrong; it creates false positives instead of modeling the real flow.</div>
+          </details>
+          <details class="quiz">
+            <summary>What does defining an <code>isSanitizer</code> / barrier accomplish, and why does it matter for adoption?</summary>
+            <div class="answer">It tells the engine that taint stops at that node — for example, a value that passed through a proper HTML-escaper or a validated allow-list is no longer dangerous. Without barriers the query flags already-safe code, producing false positives. Reviewers quickly learn to ignore a noisy query, so precision is what keeps its alerts trusted and acted upon.</div>
+          </details>
+          <details class="quiz">
+            <summary>What is a CodeQL "database," and how is it produced for a compiled vs. interpreted language?</summary>
+            <div class="answer">It's a relational snapshot of the program — tables of declarations, expressions, types, and control-flow edges — that queries run against. For a compiled language, CodeQL observes the actual build to extract what the compiler sees. For an interpreted language like JavaScript or Python, it scans the source tree directly, no build required.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>The database was built over the real build/source root, so all target code is actually extracted and queryable.</span></li>
+            <li><span>Security queries model an explicit <code>source</code> and <code>sink</code> and report only on a proven flow path — never on a bare syntactic shape.</span></li>
+            <li><span>Sources reuse the standard library (<code>RemoteFlowSource</code>) plus any framework-specific request inputs the app actually uses.</span></li>
+            <li><span>Custom helpers that pass data through (decoders, builders, wrappers) have an <code>isAdditionalTaintStep</code> so flow isn't silently broken.</span></li>
+            <li><span>Sanitizers and validators are modeled as <code>isSanitizer</code>/<code>isBarrier</code> to suppress already-safe paths.</span></li>
+            <li><span>The query has <code>.expected</code> tests pinning known-vulnerable and known-safe cases so it can't silently regress.</span></li>
+            <li><span>Results are emitted as SARIF and wired into code scanning so findings land on pull requests, not a one-off local run.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>CodeQL treats <strong>code as data</strong>: it extracts a queryable database of the program's structure, then you query it in QL.</li>
+            <li>Its superpower is <strong>data-flow / taint tracking</strong> — proving that a <strong>source</strong> reaches a <strong>sink</strong> across functions and files, which grep cannot do.</li>
+            <li>Good queries model <strong>sources, sinks, taint steps, and sanitizers</strong> — precision (barriers) matters as much as soundness (steps).</li>
+            <li>Fix false negatives with an <strong>additional taint step</strong>, not a broader sink; test queries with <code>.expected</code> files so they don't rot.</li>
+            <li>Run standard suites via <a href="code-scanning-codeql.html">code scanning</a> in CI; write custom QL only for framework-specific gaps.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://codeql.github.com/docs/" target="_blank" rel="noopener">CodeQL documentation</a> · <a href="https://codeql.github.com/docs/writing-codeql-queries/about-data-flow-analysis/" target="_blank" rel="noopener">Data-flow analysis with CodeQL</a> · <a href="https://github.com/github/codeql" target="_blank" rel="noopener">github/codeql query library</a> · <a href="https://cwe.mitre.org/data/definitions/89.html" target="_blank" rel="noopener">CWE-89</a> · <a href="https://owasp.org/Top10/A03_2021-Injection/" target="_blank" rel="noopener">OWASP A03:2021</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

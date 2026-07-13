@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Writing Semgrep Rules — Sentinel</title>
+  <meta name="description" content="The most accessible custom SAST: writing Semgrep patterns and taint rules that encode your own dangerous patterns, with metavariables and false-positive tuning." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%2334d399' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="semgrep">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Writing Semgrep Rules</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>A grep that understands code.</strong> Semgrep matches patterns against a program's syntax tree instead of raw text, so a rule you can read in five seconds catches a whole class of bug on every future pull request. When you find a dangerous shape by hand — an unparameterized query, a sink fed by request data — you should encode it as a rule so it never sneaks back in. This lesson teaches you to read patterns, bind values with metavariables, follow data with taint mode, and tune out the noise.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Plain <code>grep</code> matches characters. It cannot tell that <code>db.query(sql)</code> and <code>db . query ( sql )</code> are the same call, and it drowns you in matches inside comments and strings. Semgrep parses your code into an abstract syntax tree — the same structure the compiler sees — and matches <em>patterns</em> that are themselves written in the target language. That means a Semgrep pattern is code-shaped: it ignores whitespace, comments, and argument order, and it understands what a function call actually is.</p>
+          <p>The two building blocks are the <strong>ellipsis</strong> <code>...</code>, which means "zero or more of anything here," and the <strong>metavariable</strong> <code>$X</code>, an uppercase name that binds to whatever real code appears in that slot. A pattern like <code>os.system(...)</code> matches any call to <code>os.system</code> regardless of its arguments. A pattern like <code>exec($CMD)</code> binds the single argument to <code>$CMD</code> so you can reason about it or reuse it elsewhere in the rule.</p>
+          <p>A rule is a small YAML document. Here is the minimum:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">no-eval.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: python-dangerous-eval
+    languages: [python]
+    severity: WARNING
+    message: Avoid eval() on dynamic input; it executes arbitrary code.
+    pattern: eval(...)</code></pre>
+          </div>
+          <p>Run it with <code>semgrep --config no-eval.yml .</code> and every <code>eval(...)</code> in the tree is reported — no matter how the call is formatted. That is already more reliable than grep. But "any eval" is usually too blunt. The craft of rule-writing is narrowing the pattern until it fires on the <em>bug</em> and stays quiet on safe code. That is where metavariables, operators, and taint mode come in.</p>
+          <div class="callout note">
+            <div class="callout-title">Encode the tell, not the whole vuln</div>
+            You are not asking Semgrep to "understand SQL injection." You are handing it the concrete syntactic <strong>tell</strong> you would spot in review — user input inside a query string, a sink with a tainted argument — and letting it apply that tell to a million lines tirelessly. See <a href="hunting-patterns.html">Hunting Patterns</a> for finding those tells in the first place.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>For a rule-writing lesson the "bug" is a <em>weak rule</em>: one that misses real issues or buries you in false positives. Train your eye on tightening a pattern until it earns its place in CI.</p>
+
+          <h3>1. Bind and constrain with a metavariable</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Noisy rule</span><span class="file">subprocess.yml</span><span class="lang">yaml</span></div>
+              <pre><code>rules:
+  - id: shell-true
+    languages: [python]
+    severity: ERROR
+    message: subprocess with shell=True
+    # fires on EVERY call, even a hardcoded constant
+    pattern: subprocess.$FN(...)</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Constrained rule</span><span class="file">subprocess.yml</span><span class="lang">yaml</span></div>
+              <pre><code>rules:
+  - id: shell-true-dynamic
+    languages: [python]
+    severity: ERROR
+    message: shell=True with a non-literal command is command injection.
+    patterns:
+      - pattern: subprocess.$FN($CMD, ..., shell=True, ...)
+      - metavariable-pattern:
+          metavariable: $CMD
+          patterns:
+            - pattern-not: "\"...\""   # not a string literal</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a lone <code>pattern:</code> that matches a whole API surface is almost always too broad. Good rules pin the dangerous <em>argument</em> (<code>shell=True</code>) and use <code>metavariable-pattern</code> / <code>pattern-not</code> to exclude the safe case (a hardcoded literal). Read every rule asking "what safe code does this also flag?"</p></div>
+
+          <h3>2. Combine conditions with patterns / pattern-either</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Misses variants</span><span class="file">xss.yml</span><span class="lang">yaml</span></div>
+              <pre><code>rules:
+  - id: react-danger
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: dangerouslySetInnerHTML
+    # only catches one exact spelling
+    pattern: dangerouslySetInnerHTML={{ __html: $X }}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Covers the family</span><span class="file">xss.yml</span><span class="lang">yaml</span></div>
+              <pre><code>rules:
+  - id: dom-xss-sinks
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: HTML sink fed by a variable; ensure $X is sanitized.
+    patterns:
+      - pattern-either:
+          - pattern: $EL.innerHTML = $X
+          - pattern: $EL.outerHTML = $X
+          - pattern: dangerouslySetInnerHTML={{ __html: $X }}
+      - pattern-not: $EL.innerHTML = "..."   # constant markup is fine</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> one exact <code>pattern:</code> for a sink that has many spellings. Use <code>pattern-either</code> to enumerate the whole sink family and <code>patterns:</code> (logical AND) plus <code>pattern-not</code> to drop the constant case. If a reviewer can name a bypass spelling, the rule needs another <code>pattern-either</code> arm. See <a href="xss.html">Cross-Site Scripting</a> for the sinks worth listing.</p></div>
+
+          <h3>3. Follow the data with taint mode</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Syntactic only</span><span class="file">sqli.yml</span><span class="lang">yaml</span></div>
+              <pre><code>rules:
+  - id: sqli-naive
+    languages: [python]
+    severity: ERROR
+    message: possible SQL injection
+    # flags EVERY execute with an f-string, even sanitized ones
+    pattern: $CUR.execute(f"...", ...)</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Taint flow</span><span class="file">sqli.yml</span><span class="lang">yaml</span></div>
+              <pre><code>rules:
+  - id: sqli-taint
+    languages: [python]
+    severity: ERROR
+    message: request data reaches execute() as query text.
+    mode: taint
+    pattern-sources:
+      - pattern: request.$P
+    pattern-sanitizers:
+      - pattern: sqlalchemy.text(...)
+      - pattern: int(...)
+    pattern-sinks:
+      - pattern: $CUR.execute(...)</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a rule that flags a sink by <em>shape</em> alone reports every call site, sanitized or not. <code>mode: taint</code> asks a different question — "does data from a <em>source</em> reach a <em>sink</em> without passing a <em>sanitizer</em>?" — which is the real vulnerability. When a rule is drowning reviewers in noise, the fix is usually to convert it to taint mode. See <a href="taint-mapping.html">Taint Mapping</a> and <a href="sql-injection.html">SQL Injection</a>.</p></div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Writing a good rule starts the same way as any review: inventory the sinks, then decide which need a rule versus a one-off read. See <a href="reading-codebases.html">Reading Codebases</a> for orienting first.</p>
+
+          <h4>1. Inventory candidate sinks</h4>
+          <p>Grep gives you the raw list of call sites a rule will need to cover — and a sanity check on how many hits your rule <em>should</em> produce:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># every dangerous execution sink across common stacks
+rg -n "\.execute\(|os\.system|subprocess\.|eval\(|innerHTML|dangerouslySetInnerHTML|Runtime\.getRuntime" \
+  --type-add 'code:*.{py,js,ts,java,go,rb,php}' -tcode</code></pre>
+          </div>
+
+          <h4>2. Know the operators</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Operator</th><th>Meaning</th><th>Use it to…</th></tr></thead>
+              <tbody>
+                <tr><td><code>pattern</code></td><td>single match</td><td>state the base shape</td></tr>
+                <tr><td><code>patterns</code></td><td>logical AND</td><td>add constraints (must match all)</td></tr>
+                <tr><td><code>pattern-either</code></td><td>logical OR</td><td>cover sink/API variants</td></tr>
+                <tr><td><code>pattern-not</code></td><td>exclusion</td><td>drop the known-safe case (cut FPs)</td></tr>
+                <tr><td><code>metavariable-pattern</code></td><td>sub-match on <code>$X</code></td><td>constrain a bound value</td></tr>
+                <tr><td><code>mode: taint</code></td><td>data-flow</td><td>require source → sink without a sanitizer</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Test the rule against real code</h4>
+          <p>Semgrep has a first-class test harness: annotate a fixture with <code>// ruleid:</code> on lines that <em>must</em> match and <code>// ok:</code> on lines that must not, then run the rule against it. This is how you prove a rule before it ever gates a PR:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code>semgrep --validate --config sqli.yml        # rule syntax is well-formed
+semgrep --test --config sqli.yml tests/     # matches ruleid:, skips ok:
+semgrep --config sqli.yml --error .         # run in CI; non-zero on findings</code></pre>
+          </div>
+          <div class="callout tip">
+            <div class="callout-title">Start from the registry</div>
+            Before writing from scratch, check the public Semgrep Registry (<code>--config auto</code> or <code>p/owasp-top-ten</code>). Thousands of maintained rules already exist; write custom rules only for <em>your</em> codebase's dangerous helpers, which no public ruleset can know about.
+          </div>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <p>"Fixing" a rule means making it precise enough to trust and durable enough to keep. The secure pattern for rule authoring:</p>
+          <ul>
+            <li><strong>Pin the dangerous argument, not the whole API.</strong> Match <code>shell=True</code> or the tainted parameter, not every call to a module. Narrow patterns have fewer false positives and fewer false negatives.</li>
+            <li><strong>Prefer taint mode for injection classes.</strong> Anything where "input reaches a sink" is the bug — SQLi, command injection, SSRF, XSS — belongs in <code>mode: taint</code> with explicit sources, sinks, and sanitizers. It answers the question you actually care about.</li>
+            <li><strong>Exclude the safe case explicitly.</strong> Use <code>pattern-not</code> for string literals, allow-listed constants, and recognized sanitizers so the rule stays quiet on code that is already correct.</li>
+            <li><strong>Ship with tests.</strong> Commit the <code>ruleid:</code>/<code>ok:</code> fixture next to the rule. It documents intent and stops a future edit from silently breaking coverage. Wire the run into CI to <a href="shift-left.html">shift left</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">A regex rule is not a taint rule</div>
+            Reaching for <code>pattern-regex</code> to "just match the bad string" throws away everything Semgrep gives you: it stops understanding the syntax tree and goes back to matching text inside comments and strings. Worse, a purely syntactic sink rule (<code>execute(f"...")</code>) flags <em>sanitized</em> call sites too, so reviewers learn to ignore it — and then miss the real one. If the bug is about data flow, express it as data flow with <code>mode: taint</code>, not as a cleverer string match.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Semgrep is not a vulnerability class, so it carries no CWE of its own — it is a way to <em>find</em> them. As a static analysis technique it sits in the SAST family of the <a href="testing-landscape.html">testing landscape</a>, and it maps to the verification requirements in the <a href="https://owasp.org/www-project-application-security-verification-standard/" target="_blank" rel="noopener">OWASP ASVS</a> and the "secure development / static analysis" practices of the NIST SSDF. The rules you write target concrete weaknesses catalogued by MITRE — for example <a href="https://cwe.mitre.org/data/definitions/89.html" target="_blank" rel="noopener">CWE-89</a> (SQL injection), <a href="https://cwe.mitre.org/data/definitions/78.html" target="_blank" rel="noopener">CWE-78</a> (OS command injection), and <a href="https://cwe.mitre.org/data/definitions/79.html" target="_blank" rel="noopener">CWE-79</a> (cross-site scripting).</p>
+          <ul>
+            <li>Semgrep is <strong>open source</strong> (developed by Semgrep, Inc., formerly r2c) and runs offline with no cloud dependency — the pattern engine and thousands of community rules in the public Registry are free to use.</li>
+            <li>Its pattern language is deliberately <strong>the same shape as the target code</strong>, which is what makes it approachable: a security engineer who can read the language can write a first rule in minutes, unlike heavier query engines. Compare it with <a href="codeql.html">CodeQL</a>, which models code as a database you query with a dedicated language — more powerful for deep interprocedural analysis, steeper to learn.</li>
+            <li>Because a rule is a few lines of YAML, teams commonly <strong>ship rules alongside code</strong> and run them in CI (GitHub Actions, GitLab CI). The highest-value rules are almost always <em>project-specific</em>: they encode your internal "never call this unsafe helper" conventions that no generic ruleset could know.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why does <code>db.execute(...)</code> match code formatted as <code>db . execute( x , y )</code>, when a grep for <code>db.execute(</code> would not?</summary>
+            <div class="answer">Semgrep matches against the parsed syntax tree, not the source text. Whitespace, line breaks, comments, and argument formatting are not part of the tree, so the pattern matches the call itself however it is written. This is the core reason Semgrep is more reliable than text search — and why it can bind arguments with metavariables that grep has no concept of.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your rule <code>pattern: $CUR.execute(f"...", ...)</code> is generating dozens of false positives on already-safe code. What is the right fix?</summary>
+            <div class="answer">Convert it to <code>mode: taint</code>. The syntactic rule flags <em>every</em> f-string execute, including ones whose input is a hardcoded constant or already parameterized/sanitized. Taint mode fires only when data from a declared source (e.g. <code>request.$P</code>) reaches the <code>execute</code> sink without passing a sanitizer — which is the actual vulnerability. Adding more <code>pattern-not</code> clauses can help, but for injection classes taint mode is the structurally correct answer.</div>
+          </details>
+          <details class="quiz">
+            <summary>What do <code>metavariables</code> like <code>$X</code> give you that the ellipsis <code>...</code> does not?</summary>
+            <div class="answer">The ellipsis matches "anything here" and discards it. A metavariable <em>binds</em> the matched code to a name, so you can constrain it (<code>metavariable-pattern</code>, <code>metavariable-regex</code>), require the same value to appear in two places (write <code>$X</code> twice and it must be identical), or reference it in the message. Binding is what lets a rule reason about a specific argument rather than just its position.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Each rule pins the dangerous argument or flow, not an entire API surface (no bare <code>module.$FN(...)</code>).</span></li>
+            <li><span>Injection-class rules (SQLi, command, SSRF, XSS) use <code>mode: taint</code> with explicit sources, sinks, and sanitizers.</span></li>
+            <li><span>The known-safe case (string literals, allow-listed constants, recognized sanitizers) is excluded with <code>pattern-not</code>.</span></li>
+            <li><span>Sink families are covered with <code>pattern-either</code> so common variant spellings are not missed.</span></li>
+            <li><span>Every rule ships with a test fixture using <code>ruleid:</code> and <code>ok:</code> annotations, verified by <code>semgrep --test</code>.</span></li>
+            <li><span>Rules pass <code>semgrep --validate</code> and run in CI with a non-zero exit gating merges.</span></li>
+            <li><span>Custom rules encode <em>this codebase's</em> unsafe helpers; generic coverage is delegated to the public Registry.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Semgrep matches the <strong>syntax tree</strong>, so a short, code-shaped pattern reliably catches a bug class that grep cannot.</li>
+            <li><strong>Metavariables</strong> bind values and <strong>ellipsis</strong> skips the rest; combine them with <code>patterns</code>, <code>pattern-either</code>, and <code>pattern-not</code> to make a rule precise.</li>
+            <li>For "input reaches a sink" bugs, reach for <strong><code>mode: taint</code></strong> — it cuts false positives by asking about data flow, not shape.</li>
+            <li>A rule is only trustworthy once it has a <strong>test fixture</strong> and runs in CI; encode the dangerous <em>tell</em> you found by hand so it can never return silently.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://semgrep.dev/docs/writing-rules/pattern-syntax/" target="_blank" rel="noopener">Semgrep pattern syntax</a> · <a href="https://semgrep.dev/docs/writing-rules/data-flow/taint-mode/" target="_blank" rel="noopener">Semgrep taint mode</a> · <a href="https://owasp.org/www-project-application-security-verification-standard/" target="_blank" rel="noopener">OWASP ASVS</a> · <a href="https://cwe.mitre.org/data/definitions/89.html" target="_blank" rel="noopener">CWE-89</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

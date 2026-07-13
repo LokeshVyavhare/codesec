@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>The Master Audit-Checklist Library — Sentinel</title>
+  <meta name="description" content="Every lesson's review checklist, gathered into one place you can work through during a real audit." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%2394a3b8' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="checklist-library">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>The Master Audit-Checklist Library</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>A checklist is a memory aid, not a ritual.</strong> Every vulnerability lesson in this course ends with a short review checklist; this page is where they all live together, so during a real audit you can work top-to-bottom instead of trusting your recall at 4pm on day three. The value is not in ticking boxes — it is in turning "I looked at the auth code" into a set of specific, testable questions that catch the thing you would otherwise skim past.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Each lesson closes with a <code>&lt;ul class="checklist"&gt;</code> of concrete review items. A small build script harvests every one of them into a single aggregated view — the <a href="../checklists.html">Checklists</a> page — so the whole course's review knowledge is browsable in one place, grouped by domain. This lesson is the map and the method for using it.</p>
+          <p>Why aggregate at all? Because human review fails predictably. Under time pressure you inspect what is <em>salient</em> (the scary-looking function) and glide past what is <em>routine</em> (the config flag, the missing check). A checklist inverts that: it makes the routine mandatory. The aviation and surgery analogy is real — checklists exist to defeat the expert's own confidence, not to help the novice.</p>
+          <p>Think of an audit as a walk from <strong>source</strong> to <strong>sink</strong> across a codebase. You scope the work (<a href="scoping.html">Scoping the Review</a>), map trust boundaries, then hunt. The per-domain checklist is what you carry on each leg of that walk. When you reach the authorization layer, you open the <a href="reviewing-authz.html">Reviewing Authorization</a> checklist; when you reach a query, the SQL-injection one. The library is indexed by domain precisely so it lines up with how you traverse the code.</p>
+          <div class="callout note">
+            <div class="callout-title">A checklist is a floor, never a ceiling</div>
+            Every item here is necessary; none of them together is sufficient. Passing the whole list means you did not miss the <em>known</em> classes of bug. It says nothing about the novel logic flaw that no generic list could anticipate. Treat 100% as the start of thinking, not the end.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The "bug" in a reference lesson is a bug in <em>process</em>. A weak checklist item, or a weak way of working one, silently passes real defects. Train your eye on what a good item and a good audit record look like.</p>
+
+          <h3>A vague item vs. a testable one</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">checklist.md</span><span class="lang">markdown</span></div>
+              <pre><code>- [ ] Authentication is handled securely
+- [ ] Input is validated
+- [ ] No SQL injection</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">checklist.md</span><span class="lang">markdown</span></div>
+              <pre><code>- [ ] Every query sink uses bound parameters,
+      not string interpolation (grep: f", `${, + into SQL)
+- [ ] Session cookies set HttpOnly + Secure + SameSite
+- [ ] Every state-changing route re-checks the object
+      owner, not just that the user is logged in</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> an item you cannot <em>fail</em>. "Handled securely" has no test, so a reviewer ticks it on vibes. A good item names the exact code shape, ideally with a grep, so two reviewers reach the same verdict. If you can't say what a "no" looks like, rewrite the item.</div>
+
+          <h3>Ticking vs. recording evidence</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">audit-notes.yml</span><span class="lang">yaml</span></div>
+              <pre><code>authz: pass
+sqli: pass
+crypto: pass
+# looked fine</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">audit-notes.yml</span><span class="lang">yaml</span></div>
+              <pre><code>authz:
+  status: pass
+  evidence: "middleware/authorize.ts:41 enforces owner check;
+             verified on 6 of 6 mutating routes"
+sqli:
+  status: fail
+  evidence: "reports/export.py:88 builds query with f-string"
+  finding: FND-014</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a "pass" with no file, line, or reasoning is unfalsifiable — nobody can re-check it and it teaches you nothing next audit. Anchor every verdict to a location and a one-line rationale. A "fail" should point at a <a href="writing-findings.html">written finding</a>. See also <a href="triage.html">Triage</a>.</div>
+
+          <h3>Generic list vs. scoped to this codebase</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">run-audit.sh</span><span class="lang">bash</span></div>
+              <pre><code># apply the full 200-item master list to everything
+for item in "${ALL_ITEMS[@]}"; do
+  echo "check: $item"   # includes iOS + firmware items
+done                    # on a pure Node web API</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">run-audit.sh</span><span class="lang">bash</span></div>
+              <pre><code># select domains that actually exist in this repo,
+# then add repo-specific items the generic list can't know
+DOMAINS="web-security auth-identity supply-chain"
+extra=("Feature flags default to closed"
+       "Tenant id comes from the token, never the URL")</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a checklist applied without scoping wastes reviewer attention on irrelevant domains and — worse — never adds the items unique to <em>this</em> system's trust model. Prune what does not apply; append what the generic list cannot know. See <a href="scoping.html">Scoping the Review</a>.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Two questions come up mid-audit: <em>where are all the checklist items?</em> and <em>how do I turn them into a worksheet for this repo?</em> Both are one command away, because every item lives in a machine-readable list.</p>
+
+          <h4>1. Inventory every checklist item in the course</h4>
+          <p>The items are marked by the <code>data-checklist</code> attribute on each lesson's <code>&lt;ul&gt;</code>. Grep the lesson files to pull the full corpus:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># list every review item across all lessons, stripped of markup
+rg -oP '(?&lt;=&lt;li&gt;&lt;span&gt;).*?(?=&lt;/span&gt;)' lessons/*.html \
+  | sed 's/&lt;[^&gt;]*&gt;//g'</code></pre>
+          </div>
+          <p>To find which lessons even <em>have</em> a harvestable checklist (a review sanity check when authoring), inventory the attribute itself:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code>rg -l 'data-checklist' lessons/*.html</code></pre>
+          </div>
+
+          <h4>2. Generate a per-audit worksheet</h4>
+          <p>The repo already ships the harvester. Running it regenerates the aggregated data the <a href="../checklists.html">Checklists</a> page renders — the real tool pattern for this topic:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">terminal</span><span class="lang">bash</span></div>
+            <pre><code># harvest all data-checklist blocks into assets/checklists.js
+node tools/build-checklists.mjs
+
+# turn the selected domains into a tickable worksheet for one engagement
+node -e '
+  const {allLessons}=require("./assets/curriculum.js");
+  const want=new Set(process.argv.slice(1));
+  for (const l of allLessons())
+    if (want.has(l.domainId)) console.log(`## ${l.title}`);
+' web-security auth-identity &gt; audit-worksheet.md</code></pre>
+          </div>
+          <p>The point: your checklist is data, not a PDF. You can filter it, diff it between audits, and check it into the engagement record.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Make every item falsifiable.</strong> Rewrite any item you cannot fail into a concrete code shape, ideally with the grep that finds it. "Validate input" becomes "no request value reaches a query, command, or template sink without parameterization or an allow-list."</li>
+            <li><strong>Record evidence, not verdicts.</strong> Each checked box gets a file:line and a sentence. A "pass" you cannot reproduce is worth nothing to the next reviewer — or to you, next quarter.</li>
+            <li><strong>Scope before you start; extend as you learn.</strong> Drop domains the codebase does not contain, and append the trust-model items only this system needs. A checklist should end an audit longer than it began.</li>
+            <li><strong>Pair the list with tooling and a threat model.</strong> Defense in depth for the review itself: let <a href="semgrep.html">Semgrep</a> and scanners clear the mechanical items so human attention goes to logic; let <a href="stride-threat-modeling.html">threat modeling</a> generate the items the generic list can't. The <a href="tool-matrix.html">Tooling Matrix</a> maps each domain to its scanners.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"All boxes ticked, so it's secure" is checkbox theater</div>
+            A fully green checklist proves only that the <em>anticipated</em> weaknesses were absent from the code you looked at. It does not cover the business-logic flaw no list foresaw, the file you didn't open, or the item a reviewer ticked without evidence. Treating a complete checklist as a security guarantee is exactly how audited systems still get breached. The checklist bounds your <em>known unknowns</em>; the real findings usually live just outside it.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>This is a reference page, so it maps to no single CWE. Instead it sits on top of the whole catalog: MITRE's <a href="https://cwe.mitre.org/data/definitions/699.html" target="_blank" rel="noopener">CWE-699 Software Development view</a> is itself a giant, categorized checklist of weakness classes, and this course's per-lesson lists are a curated, review-oriented slice of it. For cross-taxonomy lookups, see <a href="cross-reference.html">the CWE ↔ OWASP ↔ CVSS Cross-Reference</a>.</p>
+          <ul>
+            <li>The industry's canonical security checklist is <strong>OWASP ASVS</strong> (Application Security Verification Standard): hundreds of numbered, testable requirements across levels 1–3. It exists because "is this app secure?" is unanswerable, but "does it meet requirement V3.4.1?" is checkable. Our per-domain lists are a lighter, review-first companion to it. See <a href="standards-map.html">the Standards Map</a>.</li>
+            <li><strong>NIST SSDF</strong> (SP 800-218) makes code review a named practice — PW.7, "Review and/or Analyze Human-Readable Code" — precisely because relying on ad-hoc inspection is known to miss defects. A checklist is how that practice becomes repeatable across reviewers.</li>
+            <li>The evidence that checklists reduce error is strongest outside software — Gawande's surgical safety checklist cut complications measurably in a WHO study — but the mechanism (defeating expert overconfidence on routine steps) transfers directly to code review.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why is "authentication is handled securely" a bad checklist item?</summary>
+            <div class="answer">Because it cannot be failed objectively. There is no defined test, so two reviewers — or the same reviewer on two days — will reach different verdicts, and the box gets ticked on impression rather than inspection. Good items name a concrete, greppable code shape ("session cookies set HttpOnly, Secure, and SameSite") so a "no" is unambiguous.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your audit ends with every box green. Is the system secure?</summary>
+            <div class="answer">No — you established only that the <em>known, anticipated</em> weakness classes were absent from the code you reviewed. Business-logic flaws, files you didn't open, and items ticked without evidence are all still live. A complete checklist is a floor (you didn't miss the obvious) not a ceiling (nothing is wrong). It bounds your known unknowns.</div>
+          </details>
+          <details class="quiz">
+            <summary>Should you apply the entire master list to every codebase?</summary>
+            <div class="answer">No. Scope it first: remove domains the system doesn't contain (iOS or firmware items on a Node API are noise that dilutes attention), and — more importantly — append items unique to this system's trust model that no generic list could know, such as "tenant id is read from the token, never the URL." A good checklist is pruned on the way in and grown on the way out.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>The audit is scoped: irrelevant domains removed, and the relevant per-domain checklists selected before review starts.</span></li>
+            <li><span>Repo-specific items reflecting this system's trust model have been appended to the generic list.</span></li>
+            <li><span>Every checklist item is falsifiable — it names a concrete code shape or a grep, not a vague "handled securely."</span></li>
+            <li><span>Each ticked item records evidence: a file:line and a one-sentence rationale.</span></li>
+            <li><span>Every "fail" links to a written finding with a severity and remediation owner.</span></li>
+            <li><span>Mechanical items were cleared by tooling (Semgrep, scanners) so human attention went to logic and authorization.</span></li>
+            <li><span>The completed worksheet is saved to the engagement record so the next audit can diff against it.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>A checklist defeats the expert's own overconfidence on <strong>routine</strong> steps — its job is to make the boring checks mandatory.</li>
+            <li>Every item must be <strong>falsifiable</strong>; every tick must carry <strong>evidence</strong>. A pass you cannot reproduce is worthless.</li>
+            <li><strong>Scope in, extend out</strong>: prune domains that don't apply, add the trust-model items the generic list can't know.</li>
+            <li>The list is <strong>data</strong> — harvest it, filter it to your domains, and check the worksheet into the audit record.</li>
+            <li>A fully green checklist is a <strong>floor, not a guarantee</strong>; the real findings often live just outside it.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://owasp.org/www-project-application-security-verification-standard/" target="_blank" rel="noopener">OWASP ASVS</a> · <a href="https://csrc.nist.gov/pubs/sp/800/218/final" target="_blank" rel="noopener">NIST SP 800-218 (SSDF)</a> · <a href="https://cwe.mitre.org/data/definitions/699.html" target="_blank" rel="noopener">CWE-699 Software Development view</a> · <a href="scoping.html">Scoping the Review</a> · <a href="standards-map.html">Standards Map</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

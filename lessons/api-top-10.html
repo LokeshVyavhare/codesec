@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>API Security: BOLA/BFLA, Mass Assignment &amp; Rate Limiting — Sentinel</title>
+  <meta name="description" content="The OWASP API Top 10 in practice: broken object- and function-level authorization, mass assignment, and unbounded resource consumption — how to see them in code and fix them." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%2322d3ee' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="api-top-10">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>API Security: BOLA/BFLA, Mass Assignment &amp; Rate Limiting</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>An API has no UI to hide behind.</strong> Every object id, every endpoint, and every field is directly reachable by anyone who can send an HTTP request. The top API bugs are not exotic: the server authenticates <em>who you are</em> but forgets to check <em>what you are allowed to touch</em> (BOLA/BFLA), it trusts fields the client should never set (mass assignment), or it lets one client consume the whole database (no rate limits). The fixes are boring and reliable — check ownership on every object, gate every function by role, allow-list writable fields, and cap consumption.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>A web app funnels users through pages. An API exposes the raw operations underneath — and attackers script directly against them, ignoring your UI entirely. So the security must live in the server, on every single request. Three failures dominate the <a href="https://owasp.org/API-Security/editions/2023/en/0x11-t10/" target="_blank" rel="noopener">OWASP API Top 10</a>.</p>
+          <p><strong>BOLA — Broken Object Level Authorization.</strong> The request names an object by id: <code>GET /api/invoices/8842</code>. The server looks it up and returns it. But it never asks <em>"does this caller own invoice 8842?"</em> The attacker, logged in as themselves, simply increments the id and reads everyone else's invoices. Authentication passed; authorization was never done. This is the same idea as IDOR from <a href="access-control.html">Broken Access Control</a>, and it is the single most common API vulnerability.</p>
+          <p><strong>BFLA — Broken Function Level Authorization.</strong> Same gap, one level up. A normal user discovers <code>DELETE /api/users/8842</code> or <code>POST /api/admin/promote</code> — endpoints the UI only shows to admins — and calls them directly. The function ran because the code checked that you were logged in, not that you had the <em>role</em> to invoke it.</p>
+          <p><strong>Mass assignment.</strong> Modern frameworks bind a request body straight onto a model object: <code>user.update(request.body)</code>. Convenient — and it means the client can set <em>any</em> field the model has, including <code>role</code>, <code>is_admin</code>, <code>account_balance</code>, or <code>verified</code>. The developer only pictured the form fields; the attacker sends the ones you didn't picture.</p>
+          <p><strong>Unrestricted resource consumption.</strong> No rate limit means one script can brute-force a login, scrape every record via pagination, or trigger a million password-reset emails. An expensive query with a client-controlled <code>?limit=1000000</code> can take the whole service down. Availability and cost are security properties too.</p>
+          <div class="callout note">
+            <div class="callout-title">The trust boundary is every request</div>
+            The HTTP request is the boundary; everything inside it — ids, field names, page sizes — is attacker-controlled. Authentication tells you the identity behind the request. It does <strong>not</strong> tell you the request is allowed. Those are two separate checks, and APIs fail by doing only the first. See <a href="trust-boundaries.html">Trust Boundaries</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The tells are visual and repeatable. Train your eye on the shape of each one.</p>
+
+          <h3>BOLA — look up by id, but never check the owner</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">invoices.py</span><span class="lang">python</span></div>
+              <pre><code>@app.get("/api/invoices/&lt;int:iid&gt;")
+@login_required
+def get_invoice(iid):
+    # authenticated — but whose invoice is it?
+    inv = Invoice.query.get_or_404(iid)
+    return jsonify(inv.to_dict())</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">invoices.py</span><span class="lang">python</span></div>
+              <pre><code>@app.get("/api/invoices/&lt;int:iid&gt;")
+@login_required
+def get_invoice(iid):
+    # scope the query to the caller — ownership is enforced in the WHERE
+    inv = Invoice.query.filter_by(
+        id=iid, owner_id=current_user.id
+    ).first_or_404()
+    return jsonify(inv.to_dict())</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a lookup keyed <em>only</em> by an id from the URL — <code>get(iid)</code>, <code>findById(id)</code>, <code>WHERE id = ?</code> — with no owner/tenant predicate and no ownership check after. The fix folds <code>owner_id = current_user.id</code> into the query so a foreign id simply returns 404. Grep every route that takes an id parameter.</div>
+
+          <h3>BFLA — authenticated is not authorized</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">admin.js</span><span class="lang">javascript</span></div>
+              <pre><code>// any logged-in user can reach this
+router.post("/api/users/:id/promote", auth, async (req, res) =&gt; {
+  await User.update({ role: "admin" },
+                    { where: { id: req.params.id } });
+  res.json({ ok: true });
+});</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">admin.js</span><span class="lang">javascript</span></div>
+              <pre><code>// requireRole fails closed: no admin role → 403, no handler runs
+router.post("/api/users/:id/promote",
+  auth, requireRole("admin"), async (req, res) =&gt; {
+    await User.update({ role: "admin" },
+                      { where: { id: req.params.id } });
+    res.json({ ok: true });
+});</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a privileged action (delete, promote, refund, export) guarded by <code>auth</code> alone — the middleware that proves login — with no role/permission middleware after it. Enumerate admin-ish routes and confirm each carries an explicit authorization gate, not just authentication.</div>
+
+          <h3>Mass assignment — binding the whole body onto the model</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">users.js</span><span class="lang">javascript</span></div>
+              <pre><code>router.patch("/api/me", auth, async (req, res) =&gt; {
+  // client sends { "name": "...", "role": "admin", "verified": true }
+  const user = await User.findByPk(req.user.id);
+  await user.update(req.body);   // every field is writable
+  res.json(user);
+});</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">users.js</span><span class="lang">javascript</span></div>
+              <pre><code>const ALLOWED = ["name", "email", "avatarUrl"];
+router.patch("/api/me", auth, async (req, res) =&gt; {
+  const patch = {};
+  for (const k of ALLOWED)
+    if (k in req.body) patch[k] = req.body[k];
+  const user = await User.findByPk(req.user.id);
+  await user.update(patch);       // only safe fields ever bound
+  res.json(user);
+});</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a whole request object handed to <code>update()</code>, <code>create()</code>, <code>assign()</code>, <code>save()</code>, <code>ModelForm</code>, or a spread <code>{ ...req.body }</code>. Safe code explicitly <em>allow-lists</em> writable fields (a DTO, <code>pick()</code>, or a serializer with <code>fields = [...]</code>). Sensitive columns — <code>role</code>, <code>is_admin</code>, <code>balance</code>, <code>owner_id</code> — must never be settable from a request body.</div>
+
+          <h3>Unrestricted consumption — no cap on cost</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">search.js</span><span class="lang">javascript</span></div>
+              <pre><code>router.post("/api/login", async (req, res) =&gt; {
+  // no throttle: brute-force and credential stuffing welcome
+  const ok = await verify(req.body.user, req.body.pass);
+  res.json({ ok });
+});
+// GET /api/rows?limit=1000000  → returns everything
+const rows = await Row.findAll({ limit: +req.query.limit });</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">search.js</span><span class="lang">javascript</span></div>
+              <pre><code>const limiter = rateLimit({ windowMs: 60_000, max: 10 });
+router.post("/api/login", limiter, async (req, res) =&gt; {
+  const ok = await verify(req.body.user, req.body.pass);
+  res.json({ ok });
+});
+// clamp client-supplied page size to a hard ceiling
+const limit = Math.min(Number(req.query.limit) || 50, 100);
+const rows = await Row.findAll({ limit });</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> an auth/costly endpoint with no rate-limit middleware, and a pagination or size parameter read straight from the query with no ceiling (<code>+req.query.limit</code>, <code>page_size=request.GET[...]</code>). Every client-controlled quantity needs a hard maximum.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>API authz review is a <strong>route inventory</strong>: list every endpoint, then for each one ask two questions — <em>is the object scoped to the caller?</em> and <em>is the function gated by role?</em> See <a href="reviewing-authz.html">Reviewing Authorization</a> for the full method.</p>
+
+          <h4>1. Inventory the sinks</h4>
+          <p>Find routes that take an object id, models bound from the request body, and lookups by bare id:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># routes with an :id / &lt;id&gt; parameter — every one is a BOLA candidate
+rg -n "route|@app\.(get|post|put|patch|delete)|router\.(get|post|put|patch|delete)" -g '*.{js,ts,py,rb,go,java}' | rg -i "[:{<]id|/:[a-z_]+_id"
+
+# mass-assignment shapes: whole body bound to a model
+rg -n "update\(req\.body|create\(req\.body|\{ *\.\.\.req\.body|Object\.assign\([a-z]+, *req\.body|\.save\(" -g '*.{js,ts}'
+rg -n "\*\*request\.(data|POST|json)|ModelForm|serializer\.save\(" -g '*.py'</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Lookup by bare id</td><td><code>Model.get(id)</code> with no owner filter</td><td class="diff-advanced">BOLA — almost always a bug</td></tr>
+                <tr><td>Query scoped to caller</td><td><code>filter_by(id=id, owner_id=me)</code></td><td class="diff-intro">Safe</td></tr>
+                <tr><td>Privileged route, auth only</td><td><code>router.delete(path, auth, ...)</code></td><td class="diff-core">BFLA — check for a role gate</td></tr>
+                <tr><td>Whole body bound to model</td><td><code>update(req.body)</code>, <code>**request.data</code></td><td class="diff-advanced">Mass assignment</td></tr>
+                <tr><td>Client-controlled size</td><td><code>limit = +req.query.limit</code></td><td class="diff-core">Needs a hard ceiling</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the pattern as a Semgrep rule</h4>
+          <p>This rule flags a request body bound directly into an ORM write — the mass-assignment tell — so it fires on every future PR:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">mass-assignment.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: js-mass-assignment
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: &gt;
+      Request body bound directly into a model write. Allow-list
+      writable fields instead of passing req.body wholesale.
+    patterns:
+      - pattern-either:
+          - pattern: $M.update(req.body, ...)
+          - pattern: $M.create(req.body, ...)
+          - pattern: $M.update({ ...req.body }, ...)</code></pre>
+          </div>
+          <p>BOLA is harder to catch statically because ownership is semantic — a good rule flags <em>id-taking routes whose handler never references the current user</em> as candidates for human review. See <a href="semgrep.html">Writing Semgrep Rules</a> and <a href="taint-mapping.html">Taint Mapping</a>.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Scope every object query to the caller.</strong> Push ownership into the <code>WHERE</code> clause (<code>owner_id = :me</code>, <code>tenant_id = :tenant</code>) so a foreign id returns 404, not someone else's data. Do not fetch then compare — fetch already-scoped.</li>
+            <li><strong>Gate every function by role, and fail closed.</strong> Default deny: a route with no explicit authorization decision should reject. Centralize the check in middleware or a policy layer so it can't be forgotten per-route.</li>
+            <li><strong>Allow-list writable fields.</strong> Never bind a raw request body onto a model. Use an explicit DTO / serializer field list. Sensitive fields (<code>role</code>, <code>balance</code>, <code>owner_id</code>, <code>verified</code>) are set only by server logic.</li>
+            <li><strong>Cap consumption.</strong> Rate-limit auth and expensive endpoints, clamp every client-supplied size/limit/depth to a server maximum, and set query timeouts. See <a href="cors.html">CORS</a> — a locked-down CORS policy stops a hostile site from riding a victim's session against your API.</li>
+            <li><strong>Don't trust the internal network.</strong> Service-to-service calls need their own authz, not just a firewall. See <a href="microservice-trust.html">Microservice Trust</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"The UI never shows that button" is not access control</div>
+            Hiding an endpoint, obfuscating ids (UUIDs, hashids), or omitting an admin link from the frontend stops nobody — attackers script the API directly and enumerate. Unguessable ids are <em>defense in depth at best</em>; they are not authorization. The check must run in the server on every request, keyed to the authenticated caller's identity and role. If the only thing standing between a user and another user's data is that they don't know the id, you have a BOLA.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>BOLA maps to <a href="https://cwe.mitre.org/data/definitions/639.html" target="_blank" rel="noopener">CWE-639: Authorization Bypass Through User-Controlled Key</a> and is <strong>API1:2023 – Broken Object Level Authorization</strong>, the #1 entry in the OWASP API Security Top 10. Mass assignment maps to <a href="https://cwe.mitre.org/data/definitions/915.html" target="_blank" rel="noopener">CWE-915: Improperly Controlled Modification of Dynamically-Determined Object Attributes</a> and is folded into <strong>API3:2023 – Broken Object Property Level Authorization</strong>. Unrestricted consumption is API4:2023, and BFLA is API5:2023.</p>
+          <ul>
+            <li><strong>BOLA is consistently the most-reported API bug.</strong> OWASP ranks it #1 precisely because it is a <em>class</em> of defect that appears once per endpoint: a single new route added without an ownership check reintroduces it. Bug-bounty programs report object-level authorization flaws as one of the highest-volume, highest-payout API categories.</li>
+            <li><strong>Mass assignment has a long pedigree.</strong> The classic public example is the 2012 GitHub incident, where a researcher used Rails mass assignment to add his public key to an organization's repository, demonstrating write access he shouldn't have had. The framework binding that made it possible — whole-params-onto-model — is still the default in many stacks.</li>
+            <li><strong>No rate limit turns a login endpoint into an oracle.</strong> Credential-stuffing campaigns rely on unthrottled auth APIs; a missing limiter is the difference between a few failed guesses and millions of automated attempts per hour.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>A route does <code>Invoice.get(id)</code> after <code>@login_required</code>. Is that safe?</summary>
+            <div class="answer">No — that is textbook BOLA. <code>@login_required</code> only proves the caller is authenticated; it says nothing about <em>which</em> invoices they may read. Any logged-in user can pass another user's invoice id and get it back. Fix it by scoping the query to the caller: <code>filter_by(id=id, owner_id=current_user.id)</code>, so a foreign id returns 404.</div>
+          </details>
+          <details class="quiz">
+            <summary>Would switching integer ids to random UUIDs fix a BOLA?</summary>
+            <div class="answer">No. Unguessable ids make enumeration harder but they are not authorization — ids leak through referrers, logs, shared links, other API responses, and error messages. Anyone who obtains a valid id still gets the object because no ownership check runs. UUIDs are defense in depth; the real fix is a server-side ownership check on every request.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your profile-update endpoint does <code>user.update(req.body)</code>. What's the risk, and the fix?</summary>
+            <div class="answer">Mass assignment. The client can include fields you never intended — <code>role</code>, <code>is_admin</code>, <code>balance</code>, <code>verified</code> — and the ORM will write all of them. Fix it by allow-listing writable fields (a DTO or explicit <code>pick(["name","email"])</code>) so only safe columns are ever bound, and set privileged fields only from server-side logic.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why is a missing rate limit a security bug, not just a performance issue?</summary>
+            <div class="answer">Because it enables attacks that depend on volume: brute-forcing passwords and OTPs, credential stuffing, scraping entire datasets through pagination, and denial of service (and cost blow-up on metered infrastructure). Availability and integrity are security properties. Rate limits, size ceilings, and query timeouts cap the blast radius of automated abuse.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every route that takes an object id scopes the lookup to the authenticated caller (owner/tenant in the query), not just <code>get(id)</code>.</span></li>
+            <li><span>Ownership is enforced <em>in the query</em> so a foreign id returns 404 — no fetch-then-compare that can be skipped.</span></li>
+            <li><span>Every privileged endpoint (delete, promote, refund, export, admin) carries an explicit role/permission gate, not authentication alone.</span></li>
+            <li><span>Authorization fails closed: a route with no explicit allow decision is denied by default.</span></li>
+            <li><span>No handler binds a whole request body onto a model (<code>update(req.body)</code>, <code>**request.data</code>, <code>{ ...req.body }</code>); writable fields are allow-listed.</span></li>
+            <li><span>Sensitive fields (<code>role</code>, <code>is_admin</code>, <code>balance</code>, <code>owner_id</code>, <code>verified</code>) can never be set from a request body.</span></li>
+            <li><span>Auth and expensive endpoints are rate-limited, and every client-supplied size/limit/depth is clamped to a server maximum.</span></li>
+            <li><span>Service-to-service and internal endpoints authorize callers rather than trusting the network.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>An API exposes raw operations with no UI to hide behind — every id, endpoint, and field is directly reachable, so authorization must run in the server on <strong>every request</strong>.</li>
+            <li><strong>Authentication ≠ authorization.</strong> BOLA and BFLA are the gap between proving who you are and checking what you may touch. Scope objects to the caller; gate functions by role.</li>
+            <li><strong>Mass assignment</strong> is trusting the client to pick which fields to write. Allow-list writable fields; never bind a raw body onto a model.</li>
+            <li><strong>Rate limits and resource caps</strong> are security controls: they stop brute force, scraping, and denial of service.</li>
+            <li>Unguessable ids and hidden buttons are not access control — encode the ownership and role checks as <strong>Semgrep rules and a route inventory</strong> so they can't silently regress.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://owasp.org/API-Security/editions/2023/en/0x11-t10/" target="_blank" rel="noopener">OWASP API Security Top 10 (2023)</a> · <a href="https://cwe.mitre.org/data/definitions/639.html" target="_blank" rel="noopener">CWE-639</a> · <a href="https://cwe.mitre.org/data/definitions/915.html" target="_blank" rel="noopener">CWE-915</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Authorization Cheat Sheet</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Mass_Assignment_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Mass Assignment Cheat Sheet</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

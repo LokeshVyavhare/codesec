@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Standards Map: NIST SSDF, ASVS, MASVS, SLSA — Sentinel</title>
+  <meta name="description" content="A one-page orientation to the standards this course leans on, and where each one applies." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%2394a3b8' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="standards-map">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Standards Map: NIST SSDF, ASVS, MASVS, SLSA</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Security standards are not bureaucracy — they are pre-written requirement lists.</strong> Instead of arguing from scratch about what "secure enough" means, you borrow a vetted set of requirements someone spent years refining. The trick is knowing which standard governs which layer: process, web app, mobile app, or build pipeline. Reach for the wrong one and you get busywork; reach for the right one and you get a concrete, testable checklist.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Every standard answers the same underlying question — "what must be true for this software to be trustworthy?" — but each answers it for a different <strong>layer</strong> of the system and in a different <strong>unit of work</strong>. Confusion between standards is almost always a layer mismatch: people try to use an awareness list as a test plan, or a build-pipeline standard to review application code.</p>
+          <p>Four standards carry most of this course. Keep this map in your head:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Standard</th><th>Layer it governs</th><th>Unit of work</th><th>How you use it</th></tr></thead>
+              <tbody>
+                <tr><td><strong>NIST SSDF</strong> (SP&nbsp;800-218)</td><td>Organization &amp; SDLC process</td><td>Practices: <code>PO</code>, <code>PS</code>, <code>PW</code>, <code>RV</code></td><td>Shape the process; attest to it</td></tr>
+                <tr><td><strong>OWASP ASVS</strong></td><td>Web application</td><td>Verifiable requirements (L1–L3)</td><td>Test and verify against each</td></tr>
+                <tr><td><strong>OWASP MASVS</strong></td><td>Mobile application</td><td>Categories (STORAGE, CRYPTO, …) + MASTG tests</td><td>Verify mobile builds</td></tr>
+                <tr><td><strong>SLSA</strong></td><td>Build &amp; supply chain</td><td>Build levels + signed provenance</td><td>Prove how an artifact was built</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>Two more sit alongside them. The <strong>OWASP Top 10</strong> is an <em>awareness</em> list — the ten risk categories most worth knowing — not a checklist to certify against. <strong>CWE</strong> is a <em>taxonomy</em>: stable identifiers that name a weakness class (for example <code>CWE-89</code> for SQL injection) so tools, advisories, and lessons can point at the same thing. You use the Top 10 to orient a newcomer, and CWE to name the root cause once you find it. See <a href="owasp-standards.html">OWASP Standards</a> and <a href="cve-cwe-cvss.html">CVE, CWE &amp; CVSS</a>.</p>
+          <div class="callout note">
+            <div class="callout-title">Awareness vs. verification vs. process</div>
+            The single most useful distinction: an <strong>awareness list</strong> (Top 10) tells you what to worry about; a <strong>verification standard</strong> (ASVS, MASVS) gives you requirements you can pass or fail; a <strong>process framework</strong> (SSDF) governs how the team builds software; a <strong>supply-chain standard</strong> (SLSA) governs how the artifact is produced. Match the layer to the tool.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>A standard only helps if it reaches the code. The "vulnerable" side below is not a broken feature — it is work that no standard can vouch for, because nothing ties it to a named, verifiable requirement. Train your eye on the traceability.</p>
+
+          <h3>Web: an ASVS requirement, made testable</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Unmapped</span><span class="file">test_login.py</span><span class="lang">python</span></div>
+              <pre><code>def test_login():
+    # "make sure login is secure"
+    r = client.post("/login", json=good_creds)
+    assert r.status_code == 200</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Mapped to a control</span><span class="file">test_login.py</span><span class="lang">python</span></div>
+              <pre><code># OWASP ASVS v5.0 — anti-automation on authentication
+@pytest.mark.asvs("V2.2.1")
+def test_login_is_rate_limited():
+    for _ in range(6):
+        r = client.post("/login", json=bad_creds)
+    assert r.status_code == 429   # locked out at threshold</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a test that asserts something is "secure" without naming a concrete requirement. A standard-backed test cites the control ID (an ASVS requirement), so your coverage becomes auditable — you can ask "which ASVS items have a passing test?" and get an answer.</div>
+
+          <h3>Supply chain: a SLSA-provenanced build</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ No provenance</span><span class="file">release.yml</span><span class="lang">yaml</span></div>
+              <pre><code>- name: Build &amp; publish
+  run: |
+    docker build -t app:$SHA .
+    docker push  app:$SHA</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Attested build</span><span class="file">release.yml</span><span class="lang">yaml</span></div>
+              <pre><code>- id: build
+  name: Build &amp; publish
+  run: |
+    docker build -t app:$SHA .
+    docker push  app:$SHA
+- name: Generate SLSA provenance
+  uses: actions/attest-build-provenance@v1
+  with:
+    subject-name: app
+    subject-digest: ${{ steps.build.outputs.digest }}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a pipeline that ships an artifact with no signed record of <em>how</em> it was built. SLSA asks one question — can a consumer verify the build? Look for an attestation/provenance step next to every <code>push</code>/<code>publish</code>. See <a href="slsa-attestation.html">SLSA &amp; Provenance</a>.</div>
+
+          <h3>Mobile: a MASVS-STORAGE requirement</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Cleartext on disk</span><span class="file">Auth.kt</span><span class="lang">kotlin</span></div>
+              <pre><code>getSharedPreferences("auth", MODE_PRIVATE)
+    .edit()
+    .putString("token", jwt)   // written in cleartext
+    .apply()</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Requirement met</span><span class="file">Auth.kt</span><span class="lang">kotlin</span></div>
+              <pre><code>// MASVS-STORAGE-1: no sensitive data in cleartext
+val prefs = EncryptedSharedPreferences.create(
+    ctx, "auth", masterKey,
+    AES256_SIV, AES256_GCM)
+prefs.edit().putString("token", jwt).apply()</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> sensitive data written to app storage with no encryption. MASVS-STORAGE-1 is the named requirement; in review, grep for <code>SharedPreferences</code>/SQLite writes of tokens or PII. See <a href="android-storage-ipc.html">Android Storage &amp; IPC</a>.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Reviewing "against a standard" is really an inventory: does the repo show evidence that the relevant controls are applied? You hunt for two things — requirement tags in the tests, and integrity steps in the pipeline.</p>
+
+          <h4>1. Inventory the evidence</h4>
+          <p>Grep the test suite for requirement tags and the CI config for attestation/signing:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># tests tagged with a verification requirement, and build-integrity steps
+rg -ni "asvs|masvs|mark\.asvs" tests/
+rg -ni "attest-build-provenance|slsa|cosign|sigstore|provenance" .github/workflows/</code></pre>
+          </div>
+
+          <h4>2. Match the standard to the layer</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>You are reviewing…</th><th>Reach for</th><th>The question it answers</th></tr></thead>
+              <tbody>
+                <tr><td>A web app or API</td><td>ASVS</td><td>Does each requirement have a passing check?</td></tr>
+                <tr><td>An Android/iOS app</td><td>MASVS + MASTG</td><td>Is sensitive data protected on-device?</td></tr>
+                <tr><td>A CI/CD pipeline</td><td>SLSA</td><td>Is the build tamper-evident?</td></tr>
+                <tr><td>A team's whole SDLC</td><td>NIST SSDF</td><td>Are secure practices defined and followed?</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Verify supply-chain claims with a real tool</h4>
+          <p>Where a standard produces an artifact you can check, check it. SLSA provenance is verifiable end-to-end with the reference verifier:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">verify.sh</span><span class="lang">bash</span></div>
+            <pre><code>slsa-verifier verify-artifact app.tar.gz \
+  --provenance-path app.intoto.jsonl \
+  --source-uri github.com/acme/app</code></pre>
+          </div>
+          <p>For web code, Semgrep ships a ruleset aligned to the OWASP Top 10 (<code>semgrep --config p/owasp-top-ten</code>), so scanner findings land in categories your requirement docs already use. See <a href="slsa-attestation.html">SLSA</a> and <a href="tool-matrix.html">the Tool Matrix</a>.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Pick by layer, then borrow the requirements.</strong> Use ASVS for web, MASVS for mobile, SLSA for the pipeline, SSDF for the process. Copy the relevant requirements into your backlog or checklist rather than inventing your own.</li>
+            <li><strong>Make each requirement testable.</strong> A requirement you cannot pass or fail is a slogan. Tie ASVS/MASVS items to automated tests, and SLSA to a verify step in CI, so coverage is a query, not an opinion. See <a href="checklist-library.html">the Checklist Library</a>.</li>
+            <li><strong>Choose the level honestly.</strong> ASVS has L1–L3 and SLSA has build levels for a reason: aim at the level your risk warrants and record which one you target, so "done" has a definition.</li>
+            <li><strong>Layer them.</strong> Awareness (Top 10) orients newcomers, verification (ASVS/MASVS) proves the app, process (SSDF) keeps it repeatable, and supply-chain (SLSA) protects the build. They compose; none replaces another. See <a href="sca.html">Software Composition Analysis</a> and <a href="sbom.html">SBOM</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We ran a scanner, so we're compliant"</div>
+            Treating the OWASP Top 10 as a pass/fail checklist, or a green scanner run as proof of an ASVS level, is the classic broken "fix." The Top 10 is an <em>awareness</em> list, not a verification standard — it has no requirement IDs to certify against. A scanner covers a fraction of ASVS (most requirements need design review or a manual test). Compliance-by-tooling gives you a clean report and untested controls.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>This lesson maps standards rather than a single weakness, so there is no one CWE to cite — CWE is itself one of the standards here. When you do need a weakness ID, name it from the <a href="https://cwe.mitre.org/top25/" target="_blank" rel="noopener">CWE Top 25 Most Dangerous Software Weaknesses</a>. The OWASP <strong>Top 10</strong> stays the awareness anchor for web risk.</p>
+          <ul>
+            <li><strong>NIST SSDF (SP 800-218)</strong> was published in 2022, and under US Executive Order 14028 and OMB guidance, software producers selling to the federal government must now <em>attest</em> to following its practices — a rare case of a security framework carrying real procurement weight.</li>
+            <li><strong>SLSA</strong> reached v1.0 in 2023 as an OpenSSF project, motivated directly by build-pipeline compromises like the 2020 SolarWinds attack, where a tampered build injected a backdoor into a signed, "trusted" release.</li>
+            <li><strong>OWASP ASVS</strong> reached v5.0 in 2025 and <strong>MASVS</strong> was restructured in 2023 into concise categories paired with the MASTG testing guide — both moving toward requirements written to be directly verifiable.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>A teammate says "we're OWASP Top 10 compliant." Why is that phrasing a red flag?</summary>
+            <div class="answer">The OWASP Top 10 is an <em>awareness</em> list of risk categories, not a verification standard — it has no pass/fail requirement IDs to certify against. You cannot be "compliant" with it. The verifiable web standard is ASVS, whose L1–L3 requirements you can actually test and demonstrate coverage for. "Top 10 compliant" usually means someone confused an orientation list with a checklist.</div>
+          </details>
+          <details class="quiz">
+            <summary>You need to review whether a CI/CD pipeline can be trusted to produce untampered artifacts. Which standard applies, and why not ASVS?</summary>
+            <div class="answer">SLSA. It governs the build-and-supply-chain layer: signed provenance describing how an artifact was produced, and build levels that make tampering evident. ASVS governs the running web application's behavior — it says nothing about build integrity. It is a layer mismatch to review a pipeline with ASVS.</div>
+          </details>
+          <details class="quiz">
+            <summary>What makes ASVS and MASVS more useful in a code review than the OWASP Top 10?</summary>
+            <div class="answer">They are written as discrete, verifiable requirements with stable IDs and levels. That lets you tie each requirement to a test or manual check and then answer "which controls are covered?" as a query. The Top 10 is intentionally broad orientation; it names what to worry about but gives you nothing to pass or fail line by line.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>The right standard is matched to each layer: ASVS for web, MASVS for mobile, SLSA for the pipeline, SSDF for the process.</span></li>
+            <li><span>A target level is chosen and recorded (ASVS L1–L3 / SLSA build level) so "done" has a definition.</span></li>
+            <li><span>Verification requirements (ASVS/MASVS items) are tied to automated tests or documented manual checks, not left as prose.</span></li>
+            <li><span>Test coverage against requirement IDs can be queried — tests are tagged with the control they verify.</span></li>
+            <li><span>Every artifact-publishing step emits signed SLSA provenance, and it is verified before consumption.</span></li>
+            <li><span>The OWASP Top 10 is used for orientation only — not treated as a certifiable checklist.</span></li>
+            <li><span>Weaknesses found are named with CWE IDs so tools, advisories, and tickets align.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Standards are <strong>pre-written requirement lists</strong>; the skill is matching the standard to the <strong>layer</strong> — process, web, mobile, or build.</li>
+            <li><strong>Awareness</strong> (Top 10) ≠ <strong>verification</strong> (ASVS/MASVS) ≠ <strong>process</strong> (SSDF) ≠ <strong>supply chain</strong> (SLSA). They compose; none substitutes for another.</li>
+            <li>A standard only counts when it reaches the code: tie each requirement to a <strong>test or a verify step</strong> so coverage is a query, not a claim.</li>
+            <li>Beware compliance-by-tooling — a green scan proves a fraction of a verification standard, and the Top 10 has nothing to certify against.</li>
+          </ul>
+          <p class="dim">Further reading:
+            <a href="https://csrc.nist.gov/pubs/sp/800/218/final" target="_blank" rel="noopener">NIST SSDF (SP 800-218)</a> ·
+            <a href="https://owasp.org/www-project-application-security-verification-standard/" target="_blank" rel="noopener">OWASP ASVS</a> ·
+            <a href="https://mas.owasp.org/MASVS/" target="_blank" rel="noopener">OWASP MASVS</a> ·
+            <a href="https://slsa.dev/spec/v1.0/" target="_blank" rel="noopener">SLSA v1.0</a> ·
+            <a href="https://cwe.mitre.org/top25/" target="_blank" rel="noopener">CWE Top 25</a>
+          </p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

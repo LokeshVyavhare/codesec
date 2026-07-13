@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CSRF &amp; SameSite Cookies — Sentinel</title>
+  <meta name="description" content="How a malicious page rides a logged-in user's credentials to perform unintended actions, and the tokens and cookie attributes that stop it." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f2545b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="csrf">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>CSRF &amp; SameSite Cookies</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>CSRF turns your own logged-in browser into the attacker's weapon.</strong> A page you visit quietly fires a request to a site where you are already authenticated — and the browser <em>helpfully</em> attaches your session cookie. The server sees a valid, authenticated request and does what it says: change your email, transfer money, add an admin. The fix is to demand proof that the request came from your app, not from someone else's — an unguessable token, plus cookies that refuse to travel cross-site.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Web sessions run on <strong>ambient authority</strong>. Once you log in, the server hands your browser a session cookie. From then on, the browser attaches that cookie to <em>every</em> request to that origin — automatically, regardless of which page triggered the request. That automatic attachment is the entire attack surface.</p>
+          <p>Consider a bank that changes your email on a simple form POST:</p>
+          <div class="code" data-lang="html">
+            <div class="code-bar"><span class="lang">html</span></div>
+            <pre><code>&lt;!-- the real form on bank.com --&gt;
+&lt;form method="POST" action="/account/email"&gt;
+  &lt;input name="email" value="you@bank.com"&gt;
+&lt;/form&gt;</code></pre>
+          </div>
+          <p>Now you visit <code>evil.com</code> while still logged into the bank in another tab. The malicious page contains a hidden form that auto-submits:</p>
+          <div class="code" data-lang="html">
+            <div class="code-bar"><span class="lang">html</span></div>
+            <pre><code>&lt;!-- served by evil.com --&gt;
+&lt;form method="POST" action="https://bank.com/account/email"&gt;
+  &lt;input name="email" value="attacker@evil.com"&gt;
+&lt;/form&gt;
+&lt;script&gt;document.forms[0].submit()&lt;/script&gt;</code></pre>
+          </div>
+          <p>The browser sends the POST to <code>bank.com</code> and, because the request goes to <code>bank.com</code>, attaches your <code>bank.com</code> session cookie. The server can't tell this request apart from a real one: same cookie, same shape, valid session. Your account email is now the attacker's — and they can trigger a password reset.</p>
+          <div class="callout note">
+            <div class="callout-title">CSRF is a confused deputy</div>
+            The server is a <strong>deputy</strong> acting on your authority. The attacker can't read your cookie or steal your session — they simply <em>trick the deputy into acting</em>. CSRF exploits <em>authenticated</em> users, so the more privileged the victim, the worse it is. Contrast this with <a href="xss.html">XSS</a>, where the attacker runs code <em>inside</em> your origin; with CSRF they never see your data, they only cause an action. The two combine badly: XSS can read anti-CSRF tokens and defeat every CSRF defense at once.
+          </div>
+          <p>The requirements for the attack are narrow, which is also the key to defending it: the action must (1) rely only on the ambient cookie for authorization, (2) have a predictable request body, and (3) not require a secret the attacker can't know. Break any one of those and CSRF fails.</p>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>CSRF bugs live in two places: routes that change state using only the cookie, and cookies configured to travel cross-site. Train your eye on both.</p>
+
+          <h3>State-changing GET (Express)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">routes.js</span><span class="lang">javascript</span></div>
+              <pre><code>// A GET that mutates state — triggerable by any &lt;img&gt; tag
+app.get("/account/delete", (req, res) =&gt; {
+  db.deleteUser(req.session.userId);
+  res.redirect("/");
+});
+// evil.com: &lt;img src="https://app.com/account/delete"&gt;</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">routes.js</span><span class="lang">javascript</span></div>
+              <pre><code>// Mutations use POST + a verified anti-CSRF token
+app.post("/account/delete", csrfProtection, (req, res) =&gt; {
+  db.deleteUser(req.session.userId);
+  res.redirect("/");
+});</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>app.get(...)</code> (or any GET route) that writes to the database, sends money, or logs out. A GET can be fired by an <code>&lt;img&gt;</code>, <code>&lt;script&gt;</code>, or prefetch with zero user interaction. Grep every GET handler for side effects. Reads use GET; writes use POST/PUT/DELETE <em>and</em> a token.</p></div>
+
+          <h3>The synchronizer token pattern (Flask)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">app.py</span><span class="lang">python</span></div>
+              <pre><code>@app.route("/transfer", methods=["POST"])
+def transfer():
+    # trusts the session cookie alone
+    move_money(session["uid"],
+               request.form["to"],
+               request.form["amount"])
+    return "ok"</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">app.py</span><span class="lang">python</span></div>
+              <pre><code>@app.route("/transfer", methods=["POST"])
+def transfer():
+    token = request.form.get("csrf_token", "")
+    if not hmac.compare_digest(token, session.get("csrf_token", "")):
+        abort(403)                       # reject cross-site forgeries
+    move_money(session["uid"],
+               request.form["to"],
+               request.form["amount"])
+    return "ok"</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a POST handler that reads <code>request.form</code>/<code>request.body</code> and acts, with no token check anywhere in the path. The fix compares a per-session random token from the form against the one stored server-side, using a <em>constant-time</em> compare (<code>hmac.compare_digest</code>) so timing can't leak it. In practice, use your framework's built-in (<code>flask-wtf</code>, Django's middleware, Rails <code>protect_from_forgery</code>) rather than rolling this by hand.</p></div>
+
+          <h3>Cookie attributes (the second half of the defense)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">session.js</span><span class="lang">javascript</span></div>
+              <pre><code>res.cookie("sid", id, {
+  httpOnly: true,
+  secure: true
+  // no sameSite → defaults vary; sent cross-site on top-level POST
+});</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">session.js</span><span class="lang">javascript</span></div>
+              <pre><code>res.cookie("sid", id, {
+  httpOnly: true,     // JS can't read it (limits XSS theft)
+  secure: true,       // HTTPS only
+  sameSite: "lax"     // not sent on cross-site POST/DELETE
+});</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a session or auth cookie set without an explicit <code>sameSite</code>. <code>SameSite=Lax</code> stops the cookie from riding cross-site <code>POST</code>/<code>PUT</code>/<code>DELETE</code> requests entirely — it kills the classic form-POST CSRF. Use <code>Strict</code> for the most sensitive cookies; use <code>None</code> only with <code>Secure</code> and only when you truly need cross-site sending (and then you <em>must</em> have tokens). See <a href="web-auth-sessions.html">Sessions &amp; Cookie Flags</a>.</p></div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>CSRF review is two hunts: find <strong>state-changing routes with no token</strong>, and find <strong>cookies that travel cross-site</strong>. Start from the routes.</p>
+
+          <h4>1. Inventory the state-changing sinks</h4>
+          <p>List every mutating handler, then check each for a token or a framework guard:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># route decls that mutate state, plus GETs worth auditing for side effects
+rg -n "\.(get|post|put|patch|delete)\(|@(app|router)\.(route|post|get)|methods=\[" \
+  --type-add 'web:*.{js,ts,py,rb,go,java}' -tweb
+
+# cookies set without an explicit SameSite
+rg -n "set[_-]?cookie|res\.cookie|SET_COOKIE" -tweb | rg -iv "samesite"</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>GET with a side effect</td><td><code>app.get("/logout")</code> that mutates</td><td class="diff-advanced">Almost always a bug</td></tr>
+                <tr><td>POST, no token in path</td><td>handler reads <code>request.form</code>, acts</td><td class="diff-advanced">Vulnerable unless a global guard covers it</td></tr>
+                <tr><td>Cookie without SameSite</td><td><code>res.cookie(..., {})</code></td><td class="diff-core">Depends on browser default; set it explicitly</td></tr>
+                <tr><td>CSRF check disabled per-route</td><td><code>@csrf_exempt</code>, <code>skip_before_action</code></td><td class="diff-core">Justify every exemption</td></tr>
+                <tr><td>Token verified only on presence</td><td><code>if token: ...</code></td><td class="diff-advanced">Broken — must compare to the session value</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the pattern as a Semgrep rule</h4>
+          <p>This flags Django views that opt out of CSRF protection so every exemption gets a second look:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">csrf-exempt.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: django-csrf-exempt
+    languages: [python]
+    severity: WARNING
+    message: &gt;
+      View disables CSRF protection. Confirm this endpoint is not
+      state-changing, or is authenticated by a bearer token instead
+      of an ambient cookie.
+    patterns:
+      - pattern-either:
+          - pattern: "@csrf_exempt"
+          - pattern: "@method_decorator(csrf_exempt)"</code></pre>
+          </div>
+          <p>See <a href="semgrep.html">Writing Semgrep Rules</a> to extend this to Express routes and to flag <code>res.cookie</code> calls missing <code>sameSite</code>.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Use your framework's CSRF middleware.</strong> Django, Rails, Spring Security, Laravel, and <code>flask-wtf</code> all ship a synchronizer-token or double-submit implementation. Turn it on globally and let mutating routes inherit it. Rolling your own is where mistakes hide.</li>
+            <li><strong>Set <code>SameSite</code> on every auth cookie.</strong> <code>Lax</code> is a strong default; <code>Strict</code> for the most sensitive sessions. This is defense in depth: a token defends even when a browser or config leaves <code>SameSite</code> off, and <code>SameSite</code> defends even when a token is missed.</li>
+            <li><strong>Separate reads from writes.</strong> GET must be side-effect-free. Every state change goes through POST/PUT/PATCH/DELETE, which are the methods the token guard actually protects.</li>
+            <li><strong>For token-based APIs, prefer a non-cookie credential.</strong> If auth is an <code>Authorization: Bearer</code> header rather than an ambient cookie, CSRF largely evaporates — the browser won't attach a custom header cross-site on its own. But guard that header against <a href="cors.html">CORS</a> misconfiguration.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">Broken "fix": checking the token exists but not that it matches</div>
+            A token you accept without comparing to the session value is theatre. The attacker just sends <em>any</em> string in the field. The same failure hides in double-submit-cookie schemes that only check the header equals the cookie without the cookie being unguessable, and in checks that skip when the field is present-but-empty. The token must be compared, constant-time, against a value bound to the session and unknowable to another origin.
+          </div>
+          <div class="callout warn">
+            <div class="callout-title">Referer/Origin checks are a supplement, not a foundation</div>
+            Validating the <code>Origin</code> header is a useful extra layer, but <code>Referer</code> can be stripped by privacy tools or absent on some navigations, so a policy that <em>fails open</em> when the header is missing gives no protection. Use it to <em>reject</em> known-bad origins, never as the sole gate.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>CSRF is catalogued as <a href="https://cwe.mitre.org/data/definitions/352.html" target="_blank" rel="noopener">CWE-352 (Cross-Site Request Forgery)</a>. It no longer has its own OWASP Top 10 row — it was a category through 2013, then folded into <strong>A01:2021 – Broken Access Control</strong>, because a forged request is ultimately an access-control failure: the server performed an action it should not have authorized in that context.</p>
+          <ul>
+            <li>The classic 2008 <strong>Gmail CSRF</strong> weakness let a malicious page add a mail-forwarding filter to a logged-in victim's account, silently siphoning their mail — a textbook confused-deputy action with no data ever read by the attacker.</li>
+            <li>Home-router administration has repeatedly been hit by CSRF: a page could POST to <code>192.168.x.x</code> and change the victim's DNS settings, redirecting all their traffic. The router trusted the ambient session of the logged-in admin.</li>
+            <li>The industry shift that changed the landscape was browsers moving toward <strong>SameSite=Lax by default</strong> (Chrome, 2020). That single default neutralized a large share of classic form-POST CSRF — but it is a floor, not a ceiling: subdomains, <code>SameSite=None</code> cookies, and GET-based state changes still need explicit defenses.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why can't the attacker just read the victim's session cookie and replay it themselves?</summary>
+            <div class="answer">The same-origin policy stops <code>evil.com</code> from reading cookies set for <code>bank.com</code>, and <code>HttpOnly</code> stops JavaScript from reading them at all. CSRF never <em>reads</em> the cookie — it triggers a request <em>to</em> <code>bank.com</code>, and the browser attaches the cookie automatically because of where the request is going. The attacker exploits the browser's ambient-authority behavior, not any leak of the secret.</div>
+          </details>
+          <details class="quiz">
+            <summary>You added <code>SameSite=Lax</code> to the session cookie. Do you still need anti-CSRF tokens?</summary>
+            <div class="answer">Yes — as defense in depth. <code>Lax</code> blocks cross-site POST/PUT/DELETE, which kills classic form CSRF, but it still permits top-level <em>GET</em> navigations, so any state-changing GET remains exploitable. It also doesn't protect across sibling subdomains that share a registrable domain, and older or misconfigured clients may not honor it. Tokens defend the request regardless of cookie behavior; keep both.</div>
+          </details>
+          <details class="quiz">
+            <summary>An API authenticates with an <code>Authorization: Bearer</code> header instead of a cookie. Is it automatically CSRF-safe?</summary>
+            <div class="answer">Largely, because browsers don't attach custom headers to cross-site requests automatically — the malicious page can't set <code>Authorization</code> on a form or image request. The risk returns if the token is <em>also</em> stored in a cookie and read ambiently, or if a permissive <a href="cors.html">CORS</a> policy lets a cross-origin script send credentialed requests. Verify how the credential actually travels before declaring it safe.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>No GET (or other safe-method) route has a side effect — every state change uses POST/PUT/PATCH/DELETE.</span></li>
+            <li><span>Every state-changing route is covered by an anti-CSRF token check or a global framework guard.</span></li>
+            <li><span>The token is compared constant-time against a per-session value, not merely checked for presence.</span></li>
+            <li><span>Every session/auth cookie sets an explicit <code>SameSite</code> (<code>Lax</code> or <code>Strict</code>); <code>None</code> only with <code>Secure</code> and a token.</span></li>
+            <li><span>Each CSRF exemption (<code>@csrf_exempt</code>, <code>skip_before_action</code>) is individually justified.</span></li>
+            <li><span>Origin/Referer checks (if used) fail closed when the header is absent, never open.</span></li>
+            <li><span>Cookie-based auth is not combined with a permissive <a href="cors.html">CORS</a> policy that reflects arbitrary origins with credentials.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>CSRF is a <strong>confused-deputy</strong> attack: the browser attaches your cookie automatically, so a request forged by another site looks authentic to the server.</li>
+            <li>The two-part fix is an <strong>unguessable per-session token</strong> on every mutation plus <strong><code>SameSite</code></strong> on every auth cookie — each covers the other's gaps.</li>
+            <li>The loudest tells in review are <strong>state-changing GETs</strong> and <strong>mutating POSTs with no token in the path</strong>.</li>
+            <li>Tokens must be <strong>compared, constant-time, to a session-bound value</strong> — presence checks and header-only schemes are broken fixes.</li>
+            <li>Combined with <a href="xss.html">XSS</a>, CSRF defenses collapse: script inside your origin can read the token. Fix injection too. See also <a href="broken-auth.html">Broken Authentication</a>.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/352.html" target="_blank" rel="noopener">CWE-352</a> · <a href="https://owasp.org/Top10/A01_2021-Broken_Access_Control/" target="_blank" rel="noopener">OWASP A01:2021</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP CSRF Prevention Cheat Sheet</a> · <a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Set-Cookie/SameSite" target="_blank" rel="noopener">MDN: SameSite cookies</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

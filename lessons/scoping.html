@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Scoping &amp; Threat-Model-First Reviews — Sentinel</title>
+  <meta name="description" content="How to aim a limited review at the code that matters most, driven by a threat model rather than reading top to bottom." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%2334d399' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="scoping">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Scoping &amp; Threat-Model-First Reviews</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>You will never have time to read all the code.</strong> A real review is a search under a deadline, so the only question that matters is <em>where do I look first?</em> Answer it by starting from a threat model — what an attacker wants and how they could reach it — not from the file tree. Aim the hours you have at the components where a bug would hurt most, and you will find more real issues than a reviewer who dutifully reads from <code>main()</code> down.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Reviewing code top-to-bottom feels thorough. It is not. A medium service is 50,000 lines; a careful human reads maybe 100&ndash;300 lines an hour with real understanding. Do the arithmetic and a linear read is weeks of work — so you never finish, and the time you did spend was distributed evenly across code that carries wildly uneven risk. The login handler and the logging formatter got the same attention. That is the failure mode of unscoped review.</p>
+          <p>Scoping fixes it with two moves. First, <strong>bound the work</strong>: decide up front what is in scope, what is out, and how many hours you have. Second, <strong>rank what is in scope by risk</strong> so the most dangerous code is read first, while you are fresh, and the trivial code is read last or not at all.</p>
+          <p>Risk here is the familiar product: <em>how reachable is this code by an attacker</em> times <em>how bad is it if this code is wrong</em>. A threat model gives you both factors before you open a single file. You enumerate what the system protects (the assets), who might attack it and from where (the entry points), and what would count as a win for them (the impact). Now the code that sits on the path between an untrusted entry point and a valuable asset lights up — and everything off that path dims.</p>
+          <div class="callout note">
+            <div class="callout-title">Threat model first, file tree second</div>
+            The file tree tells you how the code is <em>organized</em>. The threat model tells you where the code is <em>dangerous</em>. Those are different maps. Reviewers who navigate by the file tree spend their best hours in <code>utils/</code>; reviewers who navigate by the threat model spend them in the auth boundary. Build the threat model with <a href="stride-threat-modeling.html">STRIDE</a> over a data-flow diagram, then let it drive the read.
+          </div>
+          <p>Concretely, a threat-model-first pass produces a ranked target list before deep reading begins. Untrusted entry points (public HTTP handlers, message consumers, file/upload parsers, deserializers) sit at the top. Trust-boundary crossings — anywhere data or control moves between privilege levels — come next. Pure internal helpers with no attacker-reachable input sink to the bottom. You will read the whole list only if time allows, and that is the point: the ordering guarantees the highest-value reading happens no matter when you run out of time.</p>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The "bug" in a scoping lesson is a bad <em>plan</em>. The artifacts a reviewer produces — a scope document, an enumeration command, a time budget — can be right or wrong the same way code can. Train your eye on the shape of a weak plan.</p>
+
+          <h3>The scope document</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">scope.yml</span><span class="lang">yaml</span></div>
+              <pre><code># "Review the payments service"
+target: payments-service
+approach: read the repository and note anything suspicious
+time: whatever it takes</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">scope.yml</span><span class="lang">yaml</span></div>
+              <pre><code>target: payments-service
+timebox: 8h
+assets: [card data, refund authorization, webhook secrets]
+in_scope:      # attacker-reachable, ranked by risk
+  - src/api/checkout.py        # public, handles PAN + auth
+  - src/webhooks/stripe.py     # public, verifies signatures
+  - src/auth/session.py        # trust boundary
+out_of_scope:
+  - src/reporting/**           # internal-only, no untrusted input
+  - vendored/**                # separate SCA task
+open_questions:
+  - who can call /refund? (authz)</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a scope with no time budget, no named assets, and no in/out list is not a plan — it is a wish. In your own pre-review notes, look for a fixed <code>timebox</code>, an explicit <code>out_of_scope</code>, and a <em>ranked</em> in-scope list where the ordering is justified by attacker reachability, not alphabetization.</div>
+
+          <h3>Finding the high-risk targets fast</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">start-review.sh</span><span class="lang">bash</span></div>
+              <pre><code># Open the repo and start reading from the top
+$EDITOR src/
+# ...scroll through main.py, config.py, models.py,
+#    utils.py in whatever order they appear...</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">start-review.sh</span><span class="lang">bash</span></div>
+              <pre><code># Locate attacker-reachable entry points FIRST
+rg -n "@app\.(get|post|route)|@router\.|gRPC|@KafkaListener" src/
+# Then the trust boundaries worth reading early
+rg -n "login|authenticate|is_admin|verify_|@requires_" src/
+# Rank the rest by change churn (bugs cluster in hot files)
+git log --since=1.year --format= --name-only | sort | uniq -c | sort -rn | head</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a review that opens <code>src/index</code> and reads down is navigating by the file tree. A scoped review starts with three enumerations — entry points, auth boundaries, and change hotspots — and reads their intersection first. See <a href="reading-codebases.html">Reading Unfamiliar Codebases</a>.</div>
+
+          <h3>Spending the time budget</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">plan.md</span><span class="lang">markdown</span></div>
+              <pre><code>Plan: read every file for ~equal time until the 8h are gone.
+Result: got 60% through the tree, never reached src/auth,
+        wrote up three style nits in the reporting module.</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">plan.md</span><span class="lang">markdown</span></div>
+              <pre><code>Budget (8h), allocated by risk:
+  4h  auth + session + checkout (untrusted -> valuable asset)
+  2h  webhook signature verification + deserialization
+  1h  access-control checks on /refund, /admin
+  1h  buffer for chasing one deep finding to proof
+Explicitly skipped: reporting, migrations, test fixtures.</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> equal time per file is a red flag. A defensible budget names the high-risk targets, allocates the majority of hours to them, and states out loud what it is choosing not to review — so the gap is a documented decision, not an accident.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Here the "sink" you are hunting is not a vulnerability — it is a <strong>high-risk component worth your hours</strong>. The method is the same as any taint work: enumerate the sources (attacker entry points), the dangerous sinks, and let the overlap with valuable assets rank your reading. See <a href="taint-mapping.html">Attack-Surface &amp; Taint Mapping</a>.</p>
+
+          <h4>1. Inventory the entry points and dangerous sinks</h4>
+          <p>One ripgrep pass surfaces most of the code an attacker can reach. Read the hits, do not just count them:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># entry points + high-impact sinks across common stacks, in one sweep
+rg -n "app\.(get|post|put|delete)|@(Get|Post|Request)Mapping|@app\.route|http\.HandleFunc|def handle_|Consumer|@KafkaListener|pickle\.loads|yaml\.load|Runtime\.exec|subprocess\.|createQuery|\.raw\(" \
+  --type-add 'code:*.{py,js,ts,java,go,rb,php}' -tcode</code></pre>
+          </div>
+
+          <h4>2. Rank the shapes by review priority</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Component</th><th>Signal</th><th>Priority</th></tr></thead>
+              <tbody>
+                <tr><td>Public handler taking untrusted input</td><td>Reachable + often high impact</td><td class="diff-advanced">Read first</td></tr>
+                <tr><td>Auth / session / access-control code</td><td>Trust-boundary crossing</td><td class="diff-advanced">Read first</td></tr>
+                <tr><td>Deserializers, parsers, crypto, native calls</td><td>High blast radius when wrong</td><td class="diff-core">Read early</td></tr>
+                <tr><td>High-churn file (many recent commits)</td><td>Bugs cluster where code changes</td><td class="diff-core">Read early</td></tr>
+                <tr><td>Internal helper, no untrusted input</td><td>Low reachability</td><td class="diff-intro">Read last / skip</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Seed the scope with a broad tool sweep</h4>
+          <p>Before deep reading, run a fast, low-precision scan and use its <em>clusters</em> as a heat map — not as findings. Density of hits points you at where to spend human attention:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">seed-scope.sh</span><span class="lang">bash</span></div>
+            <pre><code># Broad Semgrep sweep to locate hotspots, grouped by file
+semgrep scan --config auto --severity ERROR --severity WARNING \
+  --json src/ | jq -r '.results[].path' | sort | uniq -c | sort -rn
+
+# Files with the most machine-flagged shapes bubble to the top —
+# start your manual read there, then work down the list.</code></pre>
+          </div>
+          <p>Use the tool to <em>aim</em>, then read with human judgement. A scanner is a metal detector, not the dig — its clusters point you at where an untrusted input might reach a dangerous sink, which is precisely what <a href="taint-mapping.html">taint mapping</a> then traces by hand.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Write the scope down before you read.</strong> Assets, entry points, time budget, in-scope list, out-of-scope list. A scope that lives only in your head drifts toward whatever file you happen to be looking at.</li>
+            <li><strong>Order the in-scope list by risk, then read in that order.</strong> Reachability &times; impact. The auth boundary and the public deserializer beat the internal helper every time.</li>
+            <li><strong>Time-box each block and defend the box.</strong> When a block's time is up, note what remains and move on. Finishing the high-risk 60% beats a random 90%.</li>
+            <li><strong>Record what you did not review.</strong> "Out of scope: reporting, migrations" is a finding in itself — it tells the owner exactly where the residual risk sits, so they can commission a follow-up.</li>
+            <li><strong>Defense in depth: pair scope with tooling.</strong> Let SCA, secret scanning, and CodeQL cover the breadth mechanically so your scarce human hours go to logic and authorization, which tools read poorly. See <a href="security-principles.html">Defense in Depth</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"I read every file, so it's covered" is not a fix</div>
+            Breadth without depth is the most common broken scope. A linear skim of the whole repo feels complete and audits well on paper, but it gives the login handler the same thirty seconds as the CSS. Attackers do not distribute their effort evenly, so neither should you. Coverage of lines is not coverage of <em>risk</em> — a review that read 100% of the code at skim depth and never traced one untrusted input to a sink has found nothing an attacker would fear.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>This lesson maps to review <em>methodology</em>, so there is no single CWE or OWASP category to cite — but the practice is codified in established guidance. The <a href="https://owasp.org/www-project-code-review-guide/" target="_blank" rel="noopener">OWASP Code Review Guide</a> opens with scoping and risk-based prioritization for exactly this reason, and Microsoft's <a href="https://www.microsoft.com/en-us/securityengineering/sdl" target="_blank" rel="noopener">Security Development Lifecycle</a> puts threat modeling before implementation review so that the review is aimed, not blind.</p>
+          <ul>
+            <li><strong>Defects cluster.</strong> Decades of empirical software-engineering research (from the classic Pareto-style findings onward) consistently show that a small fraction of modules contains the large majority of defects. Security bugs cluster the same way, which is why ranking by risk out-performs uniform reading.</li>
+            <li><strong>Change predicts risk.</strong> Files with high recent churn and high complexity are repeatedly shown to be more defect-prone. A <code>git log</code> churn count is a cheap, real prioritization signal — cheaper than reading, and available before you read.</li>
+            <li><strong>Attackers are already scoped.</strong> Offensive teams start from the attack surface — public endpoints, auth, parsers — and never read the whole tree. A defender who reviews top-to-bottom is optimizing a different objective than the attacker they are defending against.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>You have one day to review a 40k-line service. Where do you start, and why not at <code>main()</code>?</summary>
+            <div class="answer">Start by building a quick threat model: name the assets, enumerate the attacker-reachable entry points, and rank the code on the path from an entry point to a valuable asset. Read that ranked list top-down. You do not start at <code>main()</code> because the file tree's order reflects how the code is organized, not where it is dangerous — a linear read spends your freshest hours on whatever happens to be first, which is rarely the auth boundary.</div>
+          </details>
+          <details class="quiz">
+            <summary>A reviewer proudly reports they read every file in the repo. Why might that be worse than a scoped review that covered 60%?</summary>
+            <div class="answer">Reading every file within a fixed budget forces a uniform, shallow skim — each file gets the same thin slice of attention regardless of risk. The high-risk auth and deserialization code needed depth (tracing inputs to sinks), and it did not get it. A scoped review that spent its whole budget deeply on the risky 60% traces real data flows and finds real bugs; line coverage is not risk coverage.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why is it worth writing down what you deliberately did <em>not</em> review?</summary>
+            <div class="answer">Because unreviewed code is residual risk, and the owner needs to know precisely where it sits. An explicit out-of-scope list turns an invisible gap into a documented decision that can be revisited, staffed, or accepted with eyes open. Silence implies coverage that does not exist and misleads everyone who reads the report.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>A written scope exists before deep reading: assets, entry points, time budget, in-scope and out-of-scope lists.</span></li>
+            <li><span>The in-scope list is ranked by risk (attacker reachability &times; impact), not by file-tree order or alphabetization.</span></li>
+            <li><span>A threat model (assets, entry points, impact) was built first and drives the reading order.</span></li>
+            <li><span>Entry points, trust boundaries, and high-churn files were enumerated with grep/git before opening the editor.</span></li>
+            <li><span>Time is boxed per block, with the majority of hours allocated to the highest-risk components.</span></li>
+            <li><span>Breadth is delegated to tooling (SCA, secret scanning, CodeQL) so human hours go to logic and authorization.</span></li>
+            <li><span>The report states explicitly what was not reviewed, so residual risk is documented rather than implied.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>A review is a time-boxed search; the only question that matters is <strong>where to look first</strong>.</li>
+            <li>Navigate by the <strong>threat model</strong> (where the code is dangerous), not the file tree (how it is organized).</li>
+            <li>Rank in-scope code by <strong>reachability &times; impact</strong> and read the top of that list while you are fresh.</li>
+            <li>Line coverage is not risk coverage — depth on the risky 60% beats a shallow skim of 100%.</li>
+            <li>Write down what you <strong>skipped</strong>; unreviewed code is documented residual risk, not silent safety.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://owasp.org/www-project-code-review-guide/" target="_blank" rel="noopener">OWASP Code Review Guide</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Threat_Modeling_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Threat Modeling Cheat Sheet</a> · <a href="https://www.microsoft.com/en-us/securityengineering/sdl" target="_blank" rel="noopener">Microsoft SDL</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

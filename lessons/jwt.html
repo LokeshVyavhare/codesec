@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>JSON Web Token (JWT) Pitfalls — Sentinel</title>
+  <meta name="description" content="Stateless tokens are easy to misuse: algorithm confusion, the none algorithm, weak keys, and missing claim checks." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f2545b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="jwt">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>JSON Web Token (JWT) Pitfalls</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>A JWT is a signed note the client carries for you.</strong> It lets a server trust a request without a session lookup — but only if the signature is actually verified with the right key and the right algorithm, and only if the claims inside still mean what you think. Get any of those wrong and an attacker forges their own note: they become admin, they never expire, they were never really logged in. This lesson teaches you to read a token, spot the classic forgery bugs, and verify one correctly.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>A JWT is three Base64URL chunks joined by dots: <code>header.payload.signature</code>. The header and payload are plain JSON — <strong>not encrypted</strong>, just encoded. Anyone can read them. The only thing standing between the client and forgery is the third chunk: a signature over <code>header.payload</code>.</p>
+          <div class="code" data-lang="text">
+            <div class="code-bar"><span class="lang">a decoded token</span></div>
+            <pre><code>header  : {"alg":"HS256","typ":"JWT"}
+payload : {"sub":"alice","role":"user","exp":1720000000}
+sig     : HMAC-SHA256( base64url(header) + "." + base64url(payload), secret )</code></pre>
+          </div>
+          <p>The signature ties the bytes to a secret. With <strong>HMAC (HS256)</strong> the same shared secret both signs and verifies. With <strong>RSA/ECDSA (RS256/ES256)</strong> a private key signs and a <em>public</em> key verifies — the verifier never needs the signing key. Verification is one question: <em>does this signature match, computed with the algorithm and key I chose?</em></p>
+          <p>The trust boundary is exactly there. The token is <strong>attacker-controlled input</strong> — it lives in the client's browser or in a header they fully control. Every field is a <strong>source</strong>. The verify call is the <strong>sink</strong> that decides whether to believe those fields. If the verifier lets the <em>token</em> influence how it verifies — which algorithm, which key — the attacker steers their own check and the signature stops meaning anything.</p>
+          <div class="callout note">
+            <div class="callout-title">Decoding is not verifying</div>
+            Reading the payload proves nothing. A library that <em>decodes</em> a JWT will happily hand you the claims of a completely forged token. Trusting a claim requires a <em>verify</em> call that checked the signature. Keep that distinction sharp; half of all JWT bugs live in the gap between decode and verify. See <a href="broken-auth.html">Broken Authentication</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The bugs differ, but each one lets the token dictate a decision the server should have owned: which algorithm to trust, whether a signature was required, and whether the claims are still valid. Train your eye on those three.</p>
+
+          <h3>1. The <code>none</code> algorithm — accepting an unsigned token</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">auth.js</span><span class="lang">javascript</span></div>
+              <pre><code>// verify() with no algorithm list: the header decides
+const claims = jwt.verify(token, secret);
+// attacker sends {"alg":"none"} with an empty signature
+// many old libs then skip the check entirely
+req.user = claims;   // fully forged</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">auth.js</span><span class="lang">javascript</span></div>
+              <pre><code>// pin the algorithm; reject anything else, including "none"
+const claims = jwt.verify(token, secret, {
+  algorithms: ["HS256"],
+  issuer: "https://auth.example.com",
+  audience: "api.example.com",
+});
+req.user = claims;</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a <code>verify()</code> call with <em>no</em> <code>algorithms</code> option. The JWT spec lists <code>none</code> as a valid "unsecured" algorithm; a verifier that reads <code>alg</code> from the header lets the attacker select it and drop the signature. Always pass an explicit allow-list of algorithms.</div>
+
+          <h3>2. Algorithm confusion — RS256 verified as HS256</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">verify.py</span><span class="lang">python</span></div>
+              <pre><code>import jwt
+# public key is, by definition, public
+PUBKEY = open("rsa_public.pem").read()
+# no algorithms= -&gt; library honours the token's alg header
+claims = jwt.decode(token, PUBKEY)
+# attacker crafts alg=HS256 and signs with PUBKEY as the
+# HMAC secret; the server verifies HS256 using PUBKEY -&gt; match</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">verify.py</span><span class="lang">python</span></div>
+              <pre><code>import jwt
+PUBKEY = open("rsa_public.pem").read()
+claims = jwt.decode(
+    token, PUBKEY,
+    algorithms=["RS256"],      # only asymmetric verify allowed
+    issuer="https://auth.example.com",
+    audience="api.example.com",
+)</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> an asymmetric public key (an RSA/EC <code>.pem</code>) passed to a verify call that does not pin <code>algorithms</code>. If the server accepts HMAC too, the attacker sets <code>alg:HS256</code> and signs with the <em>public</em> key as the HMAC secret — a value they already have. Pin the exact algorithm family your keys use. See <a href="key-management.html">Key Management</a>.</div>
+
+          <h3>3. Weak HMAC key + missing claim checks</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">login.py</span><span class="lang">python</span></div>
+              <pre><code>SECRET = "secret"   # short, guessable, in source
+token = jwt.encode({"sub": user.id, "role": user.role}, SECRET)
+# ... later, on every request:
+claims = jwt.decode(token, SECRET, algorithms=["HS256"])
+# no exp -&gt; token never dies; no exp check -&gt; even if set, ignored
+grant(claims["role"])</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">login.py</span><span class="lang">python</span></div>
+              <pre><code>SECRET = os.environ["JWT_SECRET"]   # 32+ random bytes, from a vault
+now = int(time.time())
+token = jwt.encode(
+    {"sub": user.id, "role": user.role,
+     "iss": "https://auth.example.com", "aud": "api.example.com",
+     "iat": now, "exp": now + 900}, SECRET, algorithm="HS256")
+# verify enforces exp/iss/aud and requires them to be present:
+claims = jwt.decode(token, SECRET, algorithms=["HS256"],
+    issuer="https://auth.example.com", audience="api.example.com",
+    options={"require": ["exp", "iss", "aud"]})</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a short or hardcoded HMAC secret (<code>"secret"</code>, <code>"changeme"</code>, an app name) and no lifetime on the token. A weak HS256 key is brute-forceable offline from a single captured token — tools crack <code>"secret"</code> in seconds. And a token with no <code>exp</code>, or an <code>exp</code> the verifier never checks, is a permanent credential. See <a href="weak-crypto.html">Weak Cryptography</a>.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>JWT review is a <strong>sink hunt for verify calls</strong>: find every place a token is turned into trusted claims, then ask three questions of each — is the algorithm pinned, is the key strong and correct for that algorithm, and are the claims (<code>exp</code>, <code>iss</code>, <code>aud</code>) actually enforced? See <a href="taint-mapping.html">Taint Mapping</a>.</p>
+
+          <h4>1. Inventory the sinks</h4>
+          <p>Grep for token verification and decoding across common stacks, then read each hit:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># JWT verify/decode entry points and the "decode without verify" trap
+rg -n "jwt\.(verify|decode|sign)|jsonwebtoken|decodeJwt|parseClaimsJws|verifyOnce|verify_jwt|ValidateToken|WithoutValidation" \
+  --type-add 'code:*.{py,js,ts,java,go,rb,php,cs}' -tcode</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Verify with no algorithm list</td><td><code>jwt.verify(t, key)</code> (no <code>algorithms</code>)</td><td class="diff-advanced">Bug — <code>none</code> / alg-confusion</td></tr>
+                <tr><td>Decode used as auth</td><td><code>jwt.decode(t)</code>, <code>WithoutValidation</code></td><td class="diff-advanced">Bug — no signature checked</td></tr>
+                <tr><td>Algorithm read from header</td><td><code>alg = header.alg</code> then verify with it</td><td class="diff-advanced">Bug — attacker steers it</td></tr>
+                <tr><td>Hardcoded / short HMAC secret</td><td><code>secret = "changeme"</code></td><td class="diff-core">Brute-forceable — fix</td></tr>
+                <tr><td>Pinned alg + enforced claims</td><td><code>algorithms=["RS256"], audience=…</code></td><td class="diff-intro">Safe pattern</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the pattern as a Semgrep rule</h4>
+          <p>Turn the tell into a rule that fires on every PR. This catches a verify call that omits the algorithm allow-list:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">jwt-no-algs.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: jwt-verify-without-algorithms
+    languages: [python]
+    severity: ERROR
+    message: &gt;
+      jwt.decode/verify without an explicit algorithms= allow-list.
+      An attacker can set alg to "none" or swap RS256 for HS256.
+      Pin algorithms and enforce iss/aud/exp.
+    patterns:
+      - pattern: jwt.decode($T, $K, ...)
+      - pattern-not: jwt.decode($T, $K, ..., algorithms=[...], ...)</code></pre>
+          </div>
+          <p>Semgrep ships similar rules in its registry (<code>jwt-python-none-alg</code>, <code>jwt-none-alg</code> for JS). See <a href="semgrep.html">Writing Semgrep Rules</a> to extend this into taint mode and reach every stack. The dynamic-analysis companion is <code>jwt_tool</code>, which tampers a captured token — flipping <code>alg</code> to <code>none</code>, forcing the RS256→HS256 confusion, and brute-forcing weak HMAC secrets — to confirm the sink is actually exploitable.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Pin the algorithm.</strong> Always pass an explicit <code>algorithms</code> allow-list holding exactly the one family you use. Never let the token's <code>alg</code> header choose. This closes both <code>none</code> and RS256/HS256 confusion.</li>
+            <li><strong>Match the key to the algorithm.</strong> HS256 needs a high-entropy secret (32+ random bytes) kept out of source and out of the client. RS256/ES256 verify with a public key — fine to distribute, but the verifier must <em>only</em> accept the asymmetric algorithm so that public key can't double as an HMAC secret. See <a href="key-management.html">Key Management</a>.</li>
+            <li><strong>Enforce the claims, don't just read them.</strong> Require and check <code>exp</code> (expiry), <code>iss</code> (issuer), and <code>aud</code> (audience). A token minted for another service, or one from last year, must be rejected — not merely observed.</li>
+            <li><strong>Validate <code>kid</code> against an allow-list.</strong> If you select the verifying key by the header's <code>kid</code>, treat <code>kid</code> as untrusted input: map it through a fixed set of key IDs. A raw <code>kid</code> used as a file path or SQL lookup is path traversal / injection into your key selection.</li>
+            <li><strong>Defense in depth.</strong> Keep tokens short-lived and pair them with a revocation or rotation story (refresh tokens, a deny-list, or short TTLs). Stateless tokens can't be un-issued, so a leaked long-lived token is valid until it expires.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We block alg:none" is not the whole fix</div>
+            Blocklisting the literal string <code>none</code> misses the real lesson. Case variants (<code>None</code>, <code>nOnE</code>) slipped past early filters, and blocking <code>none</code> does nothing about RS256→HS256 confusion, weak secrets, or unchecked <code>exp</code>. The robust fix is an <em>allow-list</em> of the exact algorithm you expect, plus enforced claims — not a blocklist of the one attack you happened to read about.
+          </div>
+          <div class="callout tip">
+            <div class="callout-title">Prefer libraries that fail closed</div>
+            Modern JWT libraries require <code>algorithms=</code> and reject <code>none</code> by default; some make the algorithm a mandatory argument. Choosing a library that fails closed removes a whole class of "someone forgot the option" bugs.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>JWT forgery maps to <a href="https://cwe.mitre.org/data/definitions/347.html" target="_blank" rel="noopener">CWE-347: Improper Verification of Cryptographic Signature</a> and <a href="https://cwe.mitre.org/data/definitions/345.html" target="_blank" rel="noopener">CWE-345: Insufficient Verification of Data Authenticity</a>. It sits under OWASP's <strong>A02:2021 – Cryptographic Failures</strong> (and touches A07 Identification &amp; Authentication Failures), because the root cause is a signature that was never truly verified.</p>
+          <ul>
+            <li>The <strong>alg:none</strong> and <strong>RS256→HS256 confusion</strong> flaws were disclosed by Tim McLean in 2015 across a swathe of popular JWT libraries at once. They were library-design bugs: verifiers trusted the token's own <code>alg</code> header. The fix — forcing callers to specify allowed algorithms — reshaped how every modern JWT library is used.</li>
+            <li><strong>Weak HMAC secrets remain the most common finding in the wild.</strong> Because a signed token can be captured and attacked entirely offline, a short or dictionary secret (<code>secret</code>, <code>changeme</code>, a company name) is cracked in seconds by tools like <code>hashcat</code> or <code>jwt_tool</code> — after which the attacker mints any token they like.</li>
+            <li><strong>Missing claim checks</strong> — no <code>exp</code>, or an <code>aud</code> never validated so a token issued for service A is accepted by service B — turn a correctly signed token into a cross-service skeleton key. The signature can be perfect and the system still broken.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Your service verifies RS256 tokens with an RSA public key. Why is <em>also</em> accepting HS256 dangerous?</summary>
+            <div class="answer">Because the RSA public key is not secret — it's meant to be distributed. If the verifier also accepts HMAC, an attacker crafts a token with <code>alg:HS256</code> and computes the HMAC using the public key <em>as the shared secret</em>. Your verifier then recomputes the same HMAC with the same public key and the signatures match. Pinning <code>algorithms=["RS256"]</code> removes the choice, so the attacker can never downgrade to a symmetric algorithm keyed on a value they possess.</div>
+          </details>
+          <details class="quiz">
+            <summary>A reviewer sees <code>jwt.decode(token)</code> used to read the user's role. What's wrong?</summary>
+            <div class="answer">Decoding is not verifying. <code>decode</code> (without a key and without checking the signature) just Base64-decodes attacker-controlled JSON. Every claim in it can be forged. Trusting <code>role</code> from a decode-only call means anyone can be admin. The role must come from a <em>verify</em> call that checked the signature with a pinned algorithm and key, and enforced <code>exp</code>/<code>iss</code>/<code>aud</code>.</div>
+          </details>
+          <details class="quiz">
+            <summary>Is a 6-character HMAC secret acceptable if the algorithm (HS256) is otherwise correct?</summary>
+            <div class="answer">No. HS256's strength depends entirely on the secret's entropy. An attacker who captures one valid token can brute-force a short or dictionary secret offline — no interaction with your server, no rate limit, no lockout. Once cracked, they forge unlimited valid tokens. Use 32+ bytes of randomness from a secrets manager, never a word or an app name in source. See <a href="secrets-exposure.html">Secrets Exposure</a>.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every <code>verify</code>/<code>decode</code> sink that produces trusted claims has been inventoried.</span></li>
+            <li><span>Each verify call passes an explicit <code>algorithms</code> allow-list of exactly the expected algorithm — never reads <code>alg</code> from the token header.</span></li>
+            <li><span>No <code>decode</code>-only (unverified) token is used to make an authorization or identity decision.</span></li>
+            <li><span>HMAC secrets are 32+ random bytes loaded from a vault/env, never hardcoded or dictionary words.</span></li>
+            <li><span>Public keys are used only with asymmetric algorithms, so they can't double as an HMAC secret (RS256→HS256 confusion).</span></li>
+            <li><span>Tokens carry and the verifier enforces <code>exp</code>, and validates <code>iss</code> and <code>aud</code> for this service.</span></li>
+            <li><span>If <code>kid</code> selects the key, it is resolved through a fixed allow-list, not a file path or query built from the header.</span></li>
+            <li><span>Tokens are short-lived and there is a revocation or rotation plan for a leaked one.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>A JWT is attacker-controlled input; the signature is the only thing making it trustworthy — and only if you verify it correctly.</li>
+            <li>The universal fix is a <strong>pinned algorithm allow-list</strong>: it closes <code>alg:none</code> and RS256→HS256 confusion in one move.</li>
+            <li><strong>Decoding is not verifying</strong>, and a correct signature over a weak key or unchecked claims still fails — enforce <code>exp</code>, <code>iss</code>, and <code>aud</code>.</li>
+            <li>HMAC secrets must be long and random; a weak one is cracked offline from a single captured token.</li>
+            <li>Encode the pattern as a <strong>Semgrep rule</strong> and confirm exploitability with <code>jwt_tool</code> so the bug can't silently return.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/347.html" target="_blank" rel="noopener">CWE-347</a> · <a href="https://cwe.mitre.org/data/definitions/345.html" target="_blank" rel="noopener">CWE-345</a> · <a href="https://owasp.org/Top10/A02_2021-Cryptographic_Failures/" target="_blank" rel="noopener">OWASP A02:2021</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/JSON_Web_Token_for_Java_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP JWT Cheat Sheet</a> · <a href="https://datatracker.ietf.org/doc/html/rfc8725" target="_blank" rel="noopener">RFC 8725 — JWT Best Current Practices</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

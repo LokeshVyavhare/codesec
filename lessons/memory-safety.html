@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Memory Safety: Overflows, UAF &amp; Integer Bugs — Sentinel</title>
+  <meta name="description" content="The native-code bug classes that drive the most severe CVEs: spatial overflows, use-after-free, and the integer bugs that feed them." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f2545b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="memory-safety">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Memory Safety: Overflows, UAF &amp; Integer Bugs</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>In C and C++ the program manages its own memory, and nothing checks that it does so correctly.</strong> Write one byte past the end of a buffer, use a pointer after the memory it named was freed, or let an integer wrap so a size becomes tiny — and the process keeps running with corrupted state an attacker controls. These <em>spatial</em> and <em>temporal</em> memory errors are still the root cause of a large share of critical, remotely-exploitable CVEs. You cannot escape them with a placeholder the way you escape injection; you have to <em>see</em> the unsafe pattern in the code.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>A safe language checks every array access and never lets you touch freed memory. C and C++ make a different trade: raw pointers, manual allocation, and no bounds checks, in exchange for speed and control. The bug classes below are all the same underlying failure — <strong>the program accesses memory outside the bounds, or outside the lifetime, of the object it was supposed to touch</strong> — and the hardware happily obliges.</p>
+
+          <h3>Spatial errors: out-of-bounds read and write</h3>
+          <p>A buffer is a fixed region. Its bounds are a contract the compiler does not enforce. Copy more bytes in than fit and you overwrite whatever sits next in memory — an adjacent variable, a saved return address, a function pointer, heap metadata.</p>
+          <div class="code" data-lang="c">
+            <div class="code-bar"><span class="lang">c</span></div>
+            <pre><code>char name[16];
+strcpy(name, input);   // input is 40 bytes → 24 bytes written past `name`</code></pre>
+          </div>
+          <p>Those 24 stray bytes land on the stack after <code>name</code>. On a classic stack layout they reach the saved return address, so when the function returns the CPU jumps wherever the attacker wrote. That is a <strong>write</strong> primitive (<a href="https://cwe.mitre.org/data/definitions/787.html" target="_blank" rel="noopener">CWE-787</a>, out-of-bounds write). The mirror image is an out-of-bounds <strong>read</strong> (<a href="https://cwe.mitre.org/data/definitions/125.html" target="_blank" rel="noopener">CWE-125</a>): read past a buffer and you leak adjacent memory — keys, pointers, other users' data. Heartbleed was exactly this: a length field the attacker controlled, trusted without checking it against the real buffer size.</p>
+
+          <h3>Temporal errors: use-after-free</h3>
+          <p>An object has a lifetime. <code>free()</code> ends it and hands the memory back to the allocator, but any pointer still holding that address — a <em>dangling</em> pointer — is now a loaded gun. Use it and you are reading or writing memory the allocator may have already handed to something else.</p>
+          <div class="code" data-lang="c">
+            <div class="code-bar"><span class="lang">c</span></div>
+            <pre><code>free(conn);
+/* ... later, or in another callback ... */
+conn->state = READY;   // use-after-free: `conn` was freed</code></pre>
+          </div>
+          <p>Attackers turn use-after-free (<a href="https://cwe.mitre.org/data/definitions/416.html" target="_blank" rel="noopener">CWE-416</a>) into control by winning a race: free the object, allocate a new one they control into the same slot, then trigger the stale pointer so the program operates on their forged object. Double-free and freeing a stack pointer are the same family — the pointer's lifetime and its use disagree.</p>
+
+          <h3>Integer bugs: the upstream cause</h3>
+          <p>Most memory corruption starts as an arithmetic mistake. An <code>int</code> or <code>size_t</code> has a fixed width; exceed it and the value <em>wraps</em> (<a href="https://cwe.mitre.org/data/definitions/190.html" target="_blank" rel="noopener">CWE-190</a>). Compute an allocation size or a copy length with attacker-influenced arithmetic and the wrap produces a buffer that is too small — then the copy overflows it.</p>
+          <div class="code" data-lang="c">
+            <div class="code-bar"><span class="lang">c</span></div>
+            <pre><code>size_t n = header.count;          // attacker-controlled, e.g. 0x40000001
+char *buf = malloc(n * 16);       // 0x40000001 * 16 wraps to 16 on 32-bit
+for (size_t i = 0; i &lt; n; i++)    // loop still runs 0x40000001 times
+    buf[i * 16] = 0;              // writes far past the 16-byte allocation</code></pre>
+          </div>
+          <div class="callout note">
+            <div class="callout-title">Integers are a trust boundary too</div>
+            A length, count, or index taken from a file, packet, or request is <strong>untrusted data reaching a sink</strong> — the sink is the allocation and the memory access it feeds. The source → sink lens from <a href="trust-boundaries.html">Trust Boundaries</a> applies exactly; the "interpreter" is the memory allocator and the CPU. See <a href="integer-overflow-algo.html">Integer Overflow in Algorithms</a> and <a href="integer-format-bugs.html">Integer &amp; Format Bugs</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>These bugs live in the native layer — C, C++, and the <code>unsafe</code> corners of otherwise-safe languages. Train your eye on the three shapes: an <strong>unbounded copy</strong>, a <strong>size computed before it is checked</strong>, and a <strong>pointer used after free</strong>.</p>
+
+          <h3>C — unbounded copy into a fixed buffer</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">parse.c</span><span class="lang">c</span></div>
+              <pre><code>void set_name(const char *input) {
+    char name[16];
+    strcpy(name, input);        // no length check
+    sprintf(log, "name=%s", input);  // also unbounded
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">parse.c</span><span class="lang">c</span></div>
+              <pre><code>void set_name(const char *input) {
+    char name[16];
+    snprintf(name, sizeof name, "%s", input);  // bounded by dest size
+    /* name is now guaranteed NUL-terminated within 16 bytes */
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>strcpy</code>, <code>strcat</code>, <code>sprintf</code>, <code>gets</code>, and <code>memcpy</code> whose length is not derived from the <em>destination</em> size. The destination is fixed (<code>char name[16]</code>) but the amount written depends on input. Fixed dest + input-sized write = overflow. Always ask: "what bounds this copy, and is that bound the destination?"</p></div>
+
+          <h3>C — allocation size computed before it is validated</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">image.c</span><span class="lang">c</span></div>
+              <pre><code>uint32_t w = read_u32(f), h = read_u32(f);
+uint32_t total = w * h * 4;        // wraps if w*h*4 &gt; UINT32_MAX
+uint8_t *px = malloc(total);       // under-sized on overflow
+read_bytes(f, px, w * h * 4);      // writes the full, un-wrapped size</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">image.c</span><span class="lang">c</span></div>
+              <pre><code>uint32_t w = read_u32(f), h = read_u32(f);
+if (w == 0 || h == 0 || w &gt; MAX_DIM || h &gt; MAX_DIM)
+    return ERR_BOUNDS;             // reject before arithmetic
+size_t total;
+if (__builtin_mul_overflow((size_t)w, (size_t)h, &amp;total) ||
+    __builtin_mul_overflow(total, 4u, &amp;total))
+    return ERR_OVERFLOW;           // checked multiply
+uint8_t *px = malloc(total);</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> arithmetic on attacker-controlled sizes (<code>w * h</code>, <code>len + 1</code>, <code>count * stride</code>) feeding <code>malloc</code>/<code>memcpy</code> <em>without</em> a checked-multiply or an explicit upper bound before the operation. Grep the multiply and the <code>malloc</code> on the same value; if the bound check comes after — or never — it is a bug. See <a href="integer-format-bugs.html">Integer &amp; Format Bugs</a>.</p></div>
+
+          <h3>C — use-after-free through a dangling pointer</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">session.c</span><span class="lang">c</span></div>
+              <pre><code>void close_session(Session *s) {
+    free(s->buf);
+    /* error path forgets to null s->buf */
+}
+void on_data(Session *s) {
+    memcpy(s->buf, pkt, len);   // s->buf may be freed → UAF
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">session.c</span><span class="lang">c</span></div>
+              <pre><code>void close_session(Session *s) {
+    free(s->buf);
+    s->buf = NULL;              // poison the dangling pointer
+}
+void on_data(Session *s) {
+    if (!s->buf) return;        // now a safe, checkable state
+    memcpy(s->buf, pkt, len);
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a <code>free()</code> (or <code>delete</code>) that is not immediately followed by nulling every pointer to that object, plus any use of the pointer on a later code path or in another callback. Look for pointers that outlive their <code>free</code>, ownership that is unclear ("who frees this?"), and objects freed inside error paths but still referenced by a caller. In C++, prefer RAII and smart pointers so lifetime is explicit — see <a href="c-memory-review.html">Reviewing C/C++ Memory</a>.</p></div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Memory-safety review is a <strong>sink hunt over pointers and sizes</strong>: inventory the dangerous APIs, then walk each one to see whether a bound is missing or attacker-controlled. See <a href="c-memory-review.html">Reviewing C/C++ Memory</a> for the full method.</p>
+
+          <h4>1. Inventory the sinks</h4>
+          <p>Grep for the unsafe copy/alloc/free primitives, then read every hit for its bound:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># classic memory-unsafe APIs across C/C++ sources
+rg -n "\b(strcpy|strcat|sprintf|gets|scanf|memcpy|memmove|alloca|realloc|free|delete)\b" -g '*.{c,cc,cpp,cxx,h,hpp}'</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Copy bounded by source, not dest</td><td><code>strcpy(buf, in)</code>, <code>memcpy(dst, src, strlen(src))</code></td><td class="diff-advanced">Almost always a bug</td></tr>
+                <tr><td>Size arithmetic before a bound check</td><td><code>malloc(n * sz)</code>, <code>len + 1</code></td><td class="diff-core">Check for overflow &amp; upper bound</td></tr>
+                <tr><td>Signed length or index from input</td><td><code>int len = read()</code> used as size</td><td class="diff-core">Sign-extension / negative → huge</td></tr>
+                <tr><td>Pointer used after <code>free</code>/<code>delete</code></td><td>dangling <code>s-&gt;buf</code>, double free</td><td class="diff-advanced">Use-after-free</td></tr>
+                <tr><td><code>snprintf</code>/bounded API</td><td><code>snprintf(d, sizeof d, ...)</code></td><td class="diff-intro">Safer — verify the size arg</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Let the tools do the heavy lifting</h4>
+          <p>Static grep finds candidates; the corruption itself is best caught at runtime. Build with <strong>AddressSanitizer</strong> and drive the code with your test suite or a fuzzer — ASan traps the out-of-bounds access or use-after-free at the exact instruction, with an allocation/free stack trace:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># compile with the sanitizer, then run tests / a fuzz harness
+cc -fsanitize=address,undefined -g -O1 parse.c -o parse
+./parse corpus/*        # ASan aborts on the first OOB read/write or UAF
+
+# no rebuild available? Valgrind memcheck catches many of the same bugs
+valgrind --leak-check=full --error-exitcode=1 ./parse input.bin</code></pre>
+          </div>
+          <p>For continuous coverage, wire a fuzzer (libFuzzer / AFL++) to the parser and run it under ASan in CI. Fuzzing plus a sanitizer is the single highest-yield technique for these bug classes. See <a href="testing-landscape.html">The Testing Landscape</a>.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Bound every copy by the destination.</strong> Use <code>snprintf</code>, <code>strlcpy</code>, or an explicit length that is <code>min(src_len, sizeof dest)</code>. The length must come from the buffer you are writing <em>into</em>, never only from the input.</li>
+            <li><strong>Validate sizes before arithmetic.</strong> Reject implausible counts and dimensions up front, then use checked-multiply/add (<code>__builtin_mul_overflow</code>, <code>&lt;stdckdint.h&gt;</code>) so a wrap becomes an error, not a tiny allocation. See <a href="integer-overflow-algo.html">Integer Overflow in Algorithms</a>.</li>
+            <li><strong>Make lifetimes explicit.</strong> Null pointers right after <code>free</code>; give every allocation a single clear owner. In C++, prefer <code>std::unique_ptr</code>/<code>std::shared_ptr</code>, <code>std::vector</code>, and <code>std::string</code> over raw <code>new</code>/arrays so the compiler tracks lifetime and bounds for you.</li>
+            <li><strong>Turn on the guardrails.</strong> Compile with <code>-D_FORTIFY_SOURCE=2 -fstack-protector-strong</code>, keep ASLR and NX on, and run ASan/UBSan in test builds. These do not fix the bug but raise the cost of exploiting a missed one.</li>
+            <li><strong>Where you can, choose a memory-safe language.</strong> New native components in Rust, Go, or another bounds-checked language remove the whole class by construction. This is why regulators and large vendors now push memory-safe languages for new code.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We check the length" — but with the wrong type</div>
+            A length check written as <code>if (len &gt; sizeof buf) reject;</code> is <em>bypassed</em> when <code>len</code> is signed and attacker-controlled. A negative <code>int</code> passes the <code>&gt;</code> test, then gets implicitly converted to a huge <code>size_t</code> at the <code>memcpy</code> — and overflows anyway. Validate that lengths are unsigned and within range <em>before</em> using them, and never compare a signed length against an unsigned size. The same trap sinks blocklist-style "sanity checks" that run after the arithmetic instead of before it.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Memory-safety bugs map to a cluster of CWEs: <a href="https://cwe.mitre.org/data/definitions/787.html" target="_blank" rel="noopener">CWE-787</a> (out-of-bounds write), <a href="https://cwe.mitre.org/data/definitions/125.html" target="_blank" rel="noopener">CWE-125</a> (out-of-bounds read), <a href="https://cwe.mitre.org/data/definitions/416.html" target="_blank" rel="noopener">CWE-416</a> (use-after-free), and <a href="https://cwe.mitre.org/data/definitions/190.html" target="_blank" rel="noopener">CWE-190</a> (integer overflow, which feeds the others). There is no OWASP Top 10 web category for these — they live in native code, not the request/response layer — but they dominate the other direction: out-of-bounds write and use-after-free have repeatedly ranked at or near the top of MITRE's <em>Most Dangerous Software Weaknesses</em> list.</p>
+          <ul>
+            <li><strong>Heartbleed (2014, OpenSSL).</strong> A missing bounds check on an attacker-supplied length let a heartbeat request read far past the real buffer, leaking up to 64 KB of adjacent process memory per request — including private keys. A textbook out-of-bounds read.</li>
+            <li><strong>Use-after-free is the browser exploiter's staple.</strong> Studies published by both Microsoft and the Chromium team have reported that roughly 70% of their high-severity security bugs are memory-safety issues, with use-after-free a dominant share — which is why both organizations are moving new code toward memory-safe languages.</li>
+            <li><strong>Integer overflow as the entry point.</strong> Many image, font, and media parser CVEs begin with a size calculation that wraps, producing an undersized buffer that a later copy overruns. The corruption you see is spatial; the root cause is arithmetic.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why is an integer overflow in a size calculation a <em>memory-safety</em> bug and not just a wrong number?</summary>
+            <div class="answer">Because the wrapped value is used to size an allocation while a later copy uses the true, un-wrapped length. <code>malloc(n * 16)</code> wrapping to 16 bytes, followed by a loop that writes <code>n</code> elements, produces a heap buffer overflow. The arithmetic error becomes an out-of-bounds write — attacker-controlled memory corruption. Validate and use checked arithmetic <em>before</em> the value reaches the allocator.</div>
+          </details>
+          <details class="quiz">
+            <summary>You add <code>s->buf = NULL;</code> after <code>free(s->buf)</code>. Does that eliminate every use-after-free on that object?</summary>
+            <div class="answer">Only for that one pointer. If another pointer (a copy in a caller, an entry in a list, a captured reference in a callback) still holds the old address, it is still dangling. Nulling helps and makes misuse crash-early, but the real fix is clear single ownership: one owner frees, and no other alias outlives the free. RAII/smart pointers enforce this structurally.</div>
+          </details>
+          <details class="quiz">
+            <summary>A reviewer says "we call <code>strncpy</code>, so we're safe from overflow." What do you check?</summary>
+            <div class="answer">The size argument and NUL-termination. <code>strncpy(dst, src, n)</code> is only safe if <code>n</code> is the destination size (often <code>sizeof dst - 1</code>), not <code>strlen(src)</code>. And if <code>src</code> is at least <code>n</code> bytes, <code>strncpy</code> does <em>not</em> NUL-terminate, so a later <code>strlen</code>/<code>printf</code> reads past the buffer. A bounded API used with the wrong size is not bounded. Prefer <code>snprintf</code> or <code>strlcpy</code>.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every <code>strcpy</code>/<code>strcat</code>/<code>sprintf</code>/<code>gets</code>/<code>memcpy</code> is bounded by the <em>destination</em> size, not by input length.</span></li>
+            <li><span>Attacker-controlled size arithmetic (<code>n * sz</code>, <code>len + 1</code>) uses checked-multiply/add and an explicit upper bound <em>before</em> allocation.</span></li>
+            <li><span>Lengths and indices from files/packets/requests are unsigned and range-checked before use — no signed-to-<code>size_t</code> conversion traps.</span></li>
+            <li><span>Every <code>free</code>/<code>delete</code> nulls the pointer, and no alias to a freed object is used on any later path or callback.</span></li>
+            <li><span>Object ownership is single and explicit; C++ uses RAII / smart pointers / <code>std::vector</code> / <code>std::string</code> over raw pointers and arrays.</span></li>
+            <li><span>The code is built and tested under AddressSanitizer/UBSan, ideally driven by a fuzzer in CI.</span></li>
+            <li><span>Hardening flags are on: <code>_FORTIFY_SOURCE</code>, stack protector, ASLR, NX.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Memory-safety bugs are accesses <strong>outside the bounds or lifetime</strong> of an object; the CPU does not stop you, so an attacker gains read/write into the process.</li>
+            <li>The three shapes to spot in review: an <strong>unbounded copy</strong>, a <strong>size computed before it is checked</strong>, and a <strong>pointer used after free</strong>.</li>
+            <li>Integer overflow is usually the <strong>upstream cause</strong> — validate and use checked arithmetic before any size reaches an allocator.</li>
+            <li>You cannot "escape" your way out; bound copies by the destination, make lifetimes explicit, and prefer <strong>memory-safe languages</strong> for new code.</li>
+            <li><strong>AddressSanitizer plus fuzzing</strong> is the highest-yield way to turn these silent bugs into loud, reproducible crashes.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/787.html" target="_blank" rel="noopener">CWE-787</a> · <a href="https://cwe.mitre.org/data/definitions/416.html" target="_blank" rel="noopener">CWE-416</a> · <a href="https://cwe.mitre.org/data/definitions/190.html" target="_blank" rel="noopener">CWE-190</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/C-Based_Toolchain_Hardening_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP C-Based Toolchain Hardening</a> · <a href="https://github.com/google/sanitizers/wiki/AddressSanitizer" target="_blank" rel="noopener">AddressSanitizer</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

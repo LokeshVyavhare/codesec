@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Reviewing C/C++ Memory Safety &amp; Unsafe APIs — Sentinel</title>
+  <meta name="description" content="A reviewer's approach to native code: the unsafe functions, the bounds and lifetime mistakes, and the sanitizers that catch them." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23818cf8' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="c-memory-review">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Reviewing C/C++ Memory Safety &amp; Unsafe APIs</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>In C and C++, the language will let you write past the end of a buffer, read freed memory, or trust a length an attacker chose — and say nothing.</strong> There is no runtime that stops you. Memory-safety review is about seeing where a size, an index, or a pointer's lifetime is assumed rather than checked, because those assumptions are what an attacker turns into a crash, a leak, or code execution. The good news: a small set of unsafe APIs and a handful of sanitizers catch most of it.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>C gives you raw memory and raw pointers. A local array, a <code>malloc</code>'d block, and a string are all just bytes with a start address and a length <em>you</em> are responsible for tracking. The hardware and the language do not carry that length around. So every copy, every index, and every pointer dereference is a small promise: "this access stays inside the object, and the object is still alive." When a promise is broken, the program keeps running and reads or writes whatever happens to be adjacent in memory.</p>
+          <p>Three broken promises cover the bulk of real bugs:</p>
+          <ul>
+            <li><strong>Spatial (out-of-bounds).</strong> An index or copy length exceeds the object's size. A write past the end (<a href="https://cwe.mitre.org/data/definitions/787.html" target="_blank" rel="noopener">CWE-787</a>) can overwrite an adjacent variable, a heap header, or a return address. Classic buffer overflow (<a href="https://cwe.mitre.org/data/definitions/120.html" target="_blank" rel="noopener">CWE-120</a>).</li>
+            <li><strong>Temporal (lifetime).</strong> A pointer is used after the memory it points to is freed or goes out of scope — a use-after-free (<a href="https://cwe.mitre.org/data/definitions/416.html" target="_blank" rel="noopener">CWE-416</a>). The bytes may now belong to a different object the attacker controls.</li>
+            <li><strong>Trusting a length.</strong> A size or count arrives from a file, a socket, or a request and is used as a copy length or allocation size without validation. This is the <em>source</em> that feeds the sinks above.</li>
+          </ul>
+          <p>Consider the simplest sink. <code>gets</code> reads a line into a fixed buffer with no length argument at all:</p>
+          <div class="code" data-lang="c">
+            <div class="code-bar"><span class="lang">c</span></div>
+            <pre><code>char name[64];
+gets(name);          // input longer than 63 bytes writes past name[]</code></pre>
+          </div>
+          <p>The buffer holds 64 bytes; the input decides how many bytes are written. Nothing enforces the match. That gap — <strong>a length chosen by the attacker meeting a buffer sized by the programmer</strong> — is the shape you are hunting. Think of it as source → sink: an untrusted size crossing into a memory operation. See <a href="trust-boundaries.html">Trust Boundaries</a>.</p>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The same bug wears different clothes: a missing bound, a wrong bound, a stale pointer. Train your eye on each.</p>
+
+          <h3>Unbounded string copy</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">greet.c</span><span class="lang">c</span></div>
+              <pre><code>void greet(const char *user) {
+    char msg[32];
+    strcpy(msg, "Hi, ");
+    strcat(msg, user);   // user length is unbounded
+    puts(msg);
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">greet.c</span><span class="lang">c</span></div>
+              <pre><code>void greet(const char *user) {
+    char msg[32];
+    int n = snprintf(msg, sizeof msg, "Hi, %s", user);
+    if (n &lt; 0 || (size_t)n &gt;= sizeof msg)
+        return;          // truncated: handle, don't ignore
+    puts(msg);
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>strcpy</code>, <code>strcat</code>, <code>sprintf</code>, <code>gets</code> — any copy whose destination size never appears in the call. The fix passes <code>sizeof msg</code> and <em>checks the return value</em> for truncation. A copy without a size argument is guilty until proven innocent.</div>
+
+          <h3>memcpy with an attacker-controlled length</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">packet.c</span><span class="lang">c</span></div>
+              <pre><code>// hdr-&gt;len comes off the wire
+void read_body(pkt_hdr *hdr, const uint8_t *src) {
+    uint8_t body[256];
+    memcpy(body, src, hdr-&gt;len);   // len can exceed 256
+    process(body, hdr-&gt;len);
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">packet.c</span><span class="lang">c</span></div>
+              <pre><code>void read_body(pkt_hdr *hdr, const uint8_t *src) {
+    uint8_t body[256];
+    if (hdr-&gt;len &gt; sizeof body)
+        return;                    // reject before copying
+    memcpy(body, src, hdr-&gt;len);
+    process(body, hdr-&gt;len);
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> the third argument to <code>memcpy</code>/<code>memmove</code>/<code>read</code> is a variable that traces back to input, and no comparison against the destination size precedes it. Bound the length against <code>sizeof</code> the destination <em>before</em> the copy — and beware that a signed length can also be a hostile negative value. See <a href="integer-format-bugs.html">Integer &amp; Format Bugs</a>.</div>
+
+          <h3>Use-after-free</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">conn.c</span><span class="lang">c</span></div>
+              <pre><code>void close_conn(conn *c) {
+    free(c-&gt;buf);
+    log_bytes(c-&gt;buf, c-&gt;len);  // reads freed memory
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">conn.c</span><span class="lang">c</span></div>
+              <pre><code>void close_conn(conn *c) {
+    log_bytes(c-&gt;buf, c-&gt;len);  // use before releasing
+    free(c-&gt;buf);
+    c-&gt;buf = NULL;              // poison the dangling pointer
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a pointer used after a <code>free</code>/<code>delete</code>, or a <code>free</code> not followed by setting the pointer to <code>NULL</code>. Trace every freed pointer to its end of life; a lingering copy of that pointer elsewhere (an alias) is the same bug in disguise. See <a href="memory-safety.html">Memory Safety</a>.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Native review is a <strong>sink hunt</strong>: list the memory operations, then walk each length and each pointer lifetime backward to an input. See <a href="taint-mapping.html">Taint Mapping</a>.</p>
+
+          <h4>1. Inventory the unsafe sinks</h4>
+          <p>Grep for the banned and length-taking functions, then read every hit:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># unbounded string ops + raw byte copies + allocation sizes
+rg -n "\b(gets|strcpy|strcat|sprintf|vsprintf|scanf|memcpy|memmove|alloca|strncpy|strncat)\s*\(" --type-add 'c:*.{c,cc,cpp,cxx,h,hpp}' -tc</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Copy with no size arg</td><td><code>strcpy(d,s)</code>, <code>gets(b)</code>, <code>sprintf(b,...)</code></td><td class="diff-advanced">Ban outright</td></tr>
+                <tr><td>Length from input</td><td><code>memcpy(d, s, hdr-&gt;len)</code></td><td class="diff-advanced">Bounds-check first</td></tr>
+                <tr><td>Bounded but off-by-one</td><td><code>strncpy(d,s,sizeof d)</code> (may not NUL-terminate)</td><td class="diff-core">Check carefully</td></tr>
+                <tr><td>Pointer used post-free</td><td><code>free(p); ... use p</code></td><td class="diff-advanced">Use-after-free</td></tr>
+                <tr><td>Size arithmetic</td><td><code>malloc(n * sizeof x)</code> with attacker <code>n</code></td><td class="diff-core">Overflow risk</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode a rule and run a sanitizer</h4>
+          <p>A clang-tidy invocation flags the banned APIs and many bounds mistakes on every build:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">lint.sh</span><span class="lang">bash</span></div>
+            <pre><code>clang-tidy pkt.c -checks='-*,clang-analyzer-*,bugprone-*,cert-*,-clang-diagnostic-*' -- -I include</code></pre>
+          </div>
+          <p>But static tools miss lengths they cannot resolve. The real workhorse is a runtime sanitizer. Build the test suite and fuzz targets with <strong>AddressSanitizer</strong>; it instruments every access and aborts at the exact out-of-bounds or use-after-free, with a stack trace:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">build.sh</span><span class="lang">bash</span></div>
+            <pre><code>clang -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer pkt.c -o pkt
+./pkt &lt; corpus/crash.bin   # ASan prints heap-buffer-overflow + backtrace</code></pre>
+          </div>
+          <p>Pair ASan with a fuzzer (libFuzzer, AFL++) so it drives the parser with adversarial lengths automatically. See <a href="testing-landscape.html">The Testing Landscape</a>.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Always carry the destination size.</strong> Prefer <code>snprintf</code> over <code>sprintf</code>, and bounded copies where the size is <code>sizeof</code> the <em>destination</em>, not the source. Check every return value for truncation.</li>
+            <li><strong>Validate the length at the boundary.</strong> Compare an incoming size against the buffer capacity <em>before</em> the copy, and reject signed or overflowing values. Validate the untrusted length once, at the trust boundary, not scattered downstream.</li>
+            <li><strong>Kill dangling pointers.</strong> Set pointers to <code>NULL</code> after <code>free</code>; in C++, use <code>std::unique_ptr</code>/<code>std::vector</code>/<code>std::string</code> so lifetime and bounds are managed for you. RAII removes whole bug classes.</li>
+            <li><strong>Defense in depth.</strong> Ship with compiler hardening — <code>-D_FORTIFY_SOURCE=3</code>, stack canaries (<code>-fstack-protector-strong</code>), ASLR, and non-executable stacks. They do not fix the bug; they raise the cost of exploiting a missed one. See <a href="security-principles.html">Security Principles</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We switched to strncpy" is not automatically a fix</div>
+            <code>strncpy(dst, src, sizeof dst)</code> does bound the write, but if <code>src</code> is at least as long as <code>dst</code> it leaves <code>dst</code> <strong>without a NUL terminator</strong> — the next <code>strlen</code> or <code>printf</code> then reads off the end. The <code>n</code>-functions trade an overflow for a different bug unless you also terminate and check for truncation. A blind "add an <code>n</code>" is not review-complete.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>These bugs map to <a href="https://cwe.mitre.org/data/definitions/120.html" target="_blank" rel="noopener">CWE-120</a> (classic buffer overflow), <a href="https://cwe.mitre.org/data/definitions/787.html" target="_blank" rel="noopener">CWE-787</a> (out-of-bounds write), and <a href="https://cwe.mitre.org/data/definitions/416.html" target="_blank" rel="noopener">CWE-416</a> (use-after-free). CWE-787 has sat at or near the top of the MITRE "Top 25 Most Dangerous Software Weaknesses" for several years running — out-of-bounds writes are both common and high-impact. Memory safety has no dedicated OWASP Top 10 category; it is a native-code concern rather than a web one.</p>
+          <ul>
+            <li><strong>Heartbleed (CVE-2014-0160)</strong> was an out-of-bounds <em>read</em> in OpenSSL: the code trusted a length field in a TLS heartbeat request and <code>memcpy</code>'d that many bytes back to the caller, leaking adjacent server memory — including private keys. A single missing bounds check against the actual payload size.</li>
+            <li>Microsoft and the Chromium team have each reported that roughly <strong>70% of their severe security vulnerabilities</strong> are memory-safety issues in C/C++ — the statistic behind the industry push toward memory-safe languages and sanitizer-gated CI.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why can a buffer overflow lead to <em>code execution</em> and not just a crash?</summary>
+            <div class="answer">A write past a buffer overwrites whatever is adjacent in memory. On the stack that can be a saved return address; on the heap it can be allocator metadata or a function pointer. By choosing the overflowing bytes, an attacker can redirect control flow to code or a gadget chain of their choosing. A crash is the <em>lucky</em> outcome — it means the corruption hit something that failed loudly rather than something exploitable.</div>
+          </details>
+          <details class="quiz">
+            <summary>Static analysis passed clean. Do you still need AddressSanitizer?</summary>
+            <div class="answer">Yes. Static tools reason about code without running it, so they miss any length or index they cannot resolve — values that arrive at runtime from files, sockets, or computed arithmetic. ASan instruments actual executions and catches the access at the moment it goes out of bounds or touches freed memory. Static analysis narrows the search; sanitizers plus fuzzing confirm the behavior. Use both.</div>
+          </details>
+          <details class="quiz">
+            <summary>A reviewer sees <code>memcpy(dst, src, len)</code> guarded by <code>if (len &lt; sizeof dst)</code>. Anything to worry about?</summary>
+            <div class="answer">Check the type of <code>len</code>. If it is signed and an attacker can make it negative, the comparison against an unsigned <code>sizeof</code> promotes the negative value to a huge unsigned number — the check passes and <code>memcpy</code> copies an enormous length. Validate that the length is non-negative and within range, ideally using an unsigned type end to end. See <a href="integer-format-bugs.html">Integer &amp; Format Bugs</a>.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every unsafe API (<code>gets</code>, <code>strcpy</code>, <code>strcat</code>, <code>sprintf</code>, <code>scanf</code>) has been inventoried and replaced or justified.</span></li>
+            <li><span>Every <code>memcpy</code>/<code>memmove</code>/<code>read</code> length traces to a value bounds-checked against the destination <code>sizeof</code> before the copy.</span></li>
+            <li><span>Lengths and indices from input are validated at the trust boundary, with correct signedness and no integer overflow in size arithmetic.</span></li>
+            <li><span>Bounded copies (<code>strncpy</code>, <code>snprintf</code>) NUL-terminate and have their return value checked for truncation.</span></li>
+            <li><span>Every freed pointer is set to <code>NULL</code>, and no alias of it is used after the free.</span></li>
+            <li><span>Tests and fuzz targets build and run under AddressSanitizer + UBSan in CI, gating merges.</span></li>
+            <li><span>Release builds enable hardening (<code>_FORTIFY_SOURCE</code>, stack protector, ASLR, NX).</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>C/C++ tracks no bounds and no lifetimes for you; every copy and dereference is an unchecked promise about size and liveness.</li>
+            <li>The universal tells in review are <strong>a copy with no size argument</strong>, <strong>a length from input used without a bound</strong>, and <strong>a pointer used after free</strong>.</li>
+            <li>Fix at the boundary: carry the destination size, validate lengths (and their signedness) once, and NULL out freed pointers — or let C++ RAII types own bounds and lifetime.</li>
+            <li>Static tools narrow the hunt; <strong>AddressSanitizer plus fuzzing</strong> is what actually catches the runtime bug — gate CI on it.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/787.html" target="_blank" rel="noopener">CWE-787</a> · <a href="https://cwe.mitre.org/data/definitions/416.html" target="_blank" rel="noopener">CWE-416</a> · <a href="https://clang.llvm.org/docs/AddressSanitizer.html" target="_blank" rel="noopener">Clang AddressSanitizer</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/C-Based_Toolchain_Hardening_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP C Toolchain Hardening</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

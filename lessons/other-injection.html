@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LDAP, XPath, Header &amp; Log Injection — Sentinel</title>
+  <meta name="description" content="The injection family is bigger than SQL: the same source-to-sink discipline finds LDAP, XPath, CRLF header, and log-forging bugs — and context-correct encoding fixes them." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f2545b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="other-injection">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>LDAP, XPath, Header &amp; Log Injection</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Injection is not a SQL problem — it is an <em>interpreter</em> problem.</strong> Any time your code hands a string to something that parses it (a directory server, an XPath engine, an HTTP response, a log line), untrusted input mixed into that string can change its meaning. SQL taught you the pattern: a <em>source</em> reaches a <em>sink</em> without separating data from syntax. This lesson generalizes it to four more sinks you will meet in real code, and shows the one habit that kills all of them — <strong>context-correct encoding, or no string-building at all</strong>.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Pick any component that takes a string and <em>interprets</em> it. It has a grammar: some characters are structure and some are data. Injection is what happens when attacker-controlled input supplies characters the interpreter reads as <strong>structure</strong>. The interpreter cannot tell your intent from the attacker's — it only sees one flat string. That is the same bug you learned in <a href="sql-injection.html">SQL &amp; NoSQL Injection</a>, and it does not care that the interpreter is a database. Once you see it as a <a href="trust-boundaries.html">trust-boundary</a> crossing, the whole family collapses into one shape: <strong>source → string-building → interpreter sink</strong>.</p>
+          <p>Four interpreters you feed strings to every day:</p>
+          <ul>
+            <li><strong>LDAP</strong> (<a href="https://cwe.mitre.org/data/definitions/90.html" target="_blank" rel="noopener">CWE-90</a>) — directory servers use search <em>filters</em> like <code>(&amp;(uid=alice)(active=TRUE))</code>. The characters <code>* ( ) \ NUL</code> are filter syntax. Inject them and you rewrite the filter.</li>
+            <li><strong>XPath</strong> (<a href="https://cwe.mitre.org/data/definitions/643.html" target="_blank" rel="noopener">CWE-643</a>) — queries over XML like <code>//user[name='alice']</code>. A quote plus <code>or 1=1</code> turns a lookup into "match everything", exactly like SQL's <code>' OR '1'='1</code>.</li>
+            <li><strong>HTTP headers / response</strong> (<a href="https://cwe.mitre.org/data/definitions/93.html" target="_blank" rel="noopener">CWE-93</a>, CRLF injection) — HTTP is line-oriented; a carriage-return + line-feed (<code>\r\n</code>) ends a header. Inject a CRLF into a value that lands in a header and you can add headers, forge cookies, or split the response.</li>
+            <li><strong>Application logs</strong> (<a href="https://cwe.mitre.org/data/definitions/117.html" target="_blank" rel="noopener">CWE-117</a>, log forging) — logs are newline-delimited records read by humans and tools. Inject a newline into a logged value and you can fabricate log entries, hide your tracks, or break the parser downstream.</li>
+          </ul>
+          <p>Here is the CRLF idea concretely. Say the app reflects a user-supplied <code>lang</code> value into a redirect header:</p>
+          <div class="code" data-lang="http">
+            <div class="code-bar"><span class="lang">http</span></div>
+            <pre><code>Location: /home?lang=en</code></pre>
+          </div>
+          <p>The attacker sends <code>lang=en%0d%0aSet-Cookie:%20session=attacker</code>. Decoded, that <code>%0d%0a</code> is a real CRLF, so the response the server writes becomes:</p>
+          <div class="code" data-lang="http">
+            <div class="code-bar"><span class="lang">http</span></div>
+            <pre><code>Location: /home?lang=en
+Set-Cookie: session=attacker</code></pre>
+          </div>
+          <p>Two headers now, not one. The attacker injected a header the developer never wrote. Same trick, aimed at a log file, forges a fake "login succeeded" line.</p>
+          <div class="callout note">
+            <div class="callout-title">One mechanism, many sinks</div>
+            Every bug in this lesson is the same sentence with a different noun: untrusted input reaches an <em>interpreter</em> as <strong>text</strong>, carrying that interpreter's metacharacters. Learn to ask "what parses this string, and what are its special characters?" and you can find injection in a technology you have never seen before.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The tell is always the same as SQL: <strong>a variable concatenated or interpolated into a string that some interpreter will parse.</strong> Only the metacharacters change. Train your eye on the shape.</p>
+
+          <h3>LDAP injection (Java / JNDI)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">Directory.java</span><span class="lang">java</span></div>
+              <pre><code>// user comes from a login form — untrusted
+String filter = "(&amp;(uid=" + user + ")(active=TRUE))";
+NamingEnumeration&lt;SearchResult&gt; r =
+    ctx.search("ou=people,dc=corp", filter, controls);
+// attacker sends user = "*)(uid=*))(|(uid=*"
+// filter becomes (&amp;(uid=*)(uid=*))(|(uid=*)(active=TRUE))
+// → matches every account, auth check bypassed</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">Directory.java</span><span class="lang">java</span></div>
+              <pre><code>// escape LDAP filter metacharacters * ( ) \ NUL
+String safe = encodeLDAPSearchFilter(user);   // OWASP ESAPI
+String filter = "(&amp;(uid=" + safe + ")(active=TRUE))";
+NamingEnumeration&lt;SearchResult&gt; r =
+    ctx.search("ou=people,dc=corp", filter, controls);
+// '*' and ')' are now \2a and \29 — inert data, not syntax</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a string built with <code>(&amp;(</code> / <code>(uid=</code> and a <code>+</code> or interpolation putting input inside it. LDAP has no bound-parameter API in classic JNDI, so the fix is <strong>filter encoding</strong> — escape <code>*&nbsp;(&nbsp;)&nbsp;\</code> and NUL. Grep for <code>ctx.search(</code>, <code>DirContext</code>, <code>(uid=</code>, <code>(cn=</code>.</div>
+
+          <h3>XPath injection (Python / lxml)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">auth.py</span><span class="lang">python</span></div>
+              <pre><code>def login(tree, name, pw):
+    # name/pw from the request — untrusted
+    q = "//user[name='%s' and pass='%s']" % (name, pw)
+    return tree.xpath(q)          # attacker: name = "' or '1'='1"
+    # //user[name='' or '1'='1' and pass='...'] → matches a user</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">auth.py</span><span class="lang">python</span></div>
+              <pre><code>def login(tree, name, pw):
+    # bind values as variables — parser keeps them as data
+    q = "//user[name=$n and pass=$p]"
+    return tree.xpath(q, n=name, p=pw)   # lxml variables
+    # input can never become XPath syntax</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a quote character inside an XPath string built with <code>%</code>, <code>.format()</code>, f-strings, or <code>+</code>. Unlike LDAP, XPath engines often <em>do</em> support variable binding (<code>lxml</code> keyword args, <code>XPathExpression</code> variables in Java). Prefer binding; fall back to escaping quotes only if binding is unavailable. Grep for <code>.xpath(</code>, <code>compile(</code>, <code>selectNodes</code>, <code>evaluate(</code>.</div>
+
+          <h3>CRLF header &amp; log injection (Python)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">views.py</span><span class="lang">python</span></div>
+              <pre><code>@app.get("/set-lang")
+def set_lang():
+    lang = request.args["lang"]          # untrusted
+    log.info("user set language to " + lang)   # log forging
+    resp = redirect("/home")
+    resp.headers["X-Lang"] = lang        # CRLF → header split
+    return resp
+    # lang = "en\r\nSet-Cookie: admin=1"  forges a header
+    # lang = "en\nINFO login OK user=root" forges a log line</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">views.py</span><span class="lang">python</span></div>
+              <pre><code>@app.get("/set-lang")
+def set_lang():
+    lang = request.args["lang"]
+    if lang not in {"en", "fr", "de"}:   # allow-list the values
+        abort(400)
+    log.info("user set language to %s", lang)  # no CR/LF possible
+    resp = redirect("/home")
+    resp.headers["X-Lang"] = lang        # value is now known-safe
+    return resp</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a request value written into <code>resp.headers[...]</code>, <code>set_cookie</code>, a <code>Location</code>/redirect, or a log call — with no CRLF stripping and no allow-list. Look for <code>\r</code> / <code>\n</code> that are never rejected. Any user string that reaches a header or a log line is a CRLF sink.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Same method as every injection: <strong>inventory the sinks, then walk backward to the source.</strong> See <a href="taint-mapping.html">Taint Mapping</a>. The only new work is knowing which API calls are the sinks for each interpreter.</p>
+
+          <h4>1. Inventory the sinks</h4>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># LDAP · XPath · CRLF-header · log sinks across common stacks
+rg -n "\.search\(|DirContext|InitialLdapContext|\.xpath\(|selectNodes|XPathExpression|compile\(|\.setHeader\(|addHeader|resp\.headers|set_cookie|sendRedirect|Location|log\.(info|warn|error)|logger\." \
+  --type-add 'code:*.{java,py,js,ts,go,rb,php}' -tcode</code></pre>
+          </div>
+          <p>Then, for each hit, ask the two questions that decide the verdict:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Sink</th><th>Metacharacters</th><th>Correct fix</th></tr></thead>
+              <tbody>
+                <tr><td>LDAP filter</td><td><code>* ( ) \ NUL</code></td><td>Filter-encode (ESAPI / manual escape)</td></tr>
+                <tr><td>LDAP distinguished name</td><td><code>, + " \ &lt; &gt; ; =</code></td><td>DN-encode (a different rule set)</td></tr>
+                <tr><td>XPath</td><td><code>' " ( ) [ ]</code></td><td>Bind variables; else escape quotes</td></tr>
+                <tr><td>HTTP header / redirect</td><td><code>\r \n</code></td><td>Reject/strip CRLF; allow-list values</td></tr>
+                <tr><td>Log line</td><td><code>\r \n</code> (and terminal escapes)</td><td>Strip newlines; encode; structured logging</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="callout tip">
+            <div class="callout-title">Encoding is context-specific</div>
+            There is no universal "sanitize()". LDAP <em>filter</em> escaping differs from LDAP <em>DN</em> escaping; XPath quote-escaping differs from HTML escaping. Encode for the exact grammar the string enters. Applying the wrong encoder is the same as applying none.
+          </div>
+
+          <h4>2. Encode the pattern as a Semgrep rule</h4>
+          <p>Turn a tell into a rule so it fires on every future PR. This one flags request data concatenated into an LDAP search filter in Java:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">ldap-filter-concat.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: ldap-filter-concat
+    languages: [java]
+    severity: ERROR
+    message: &gt;
+      User input concatenated into an LDAP search filter. Escape
+      filter metacharacters (ESAPI encodeLDAPSearchFilter) first.
+    patterns:
+      - pattern: $CTX.search($BASE, $FILTER, ...)
+      - metavariable-pattern:
+          metavariable: $FILTER
+          patterns:
+            - pattern: "\"...\" + $X"        # any string concat into the filter
+      - pattern-not-inside: |
+          $SAFE = encodeLDAPSearchFilter(...);
+          ...</code></pre>
+          </div>
+          <p>See <a href="semgrep.html">Writing Semgrep Rules</a> to lift this into <em>taint mode</em>, which tracks a request parameter from source to sink and cuts false positives. The same rule shape works for XPath (<code>.xpath()</code> with a concatenated argument) and CRLF (a tainted value reaching <code>setHeader</code>/<code>addHeader</code>).</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Prefer separation over escaping.</strong> Where the interpreter offers bound parameters — XPath variables, parameterized directory APIs, structured logging — use them. Like SQL placeholders, they put data on a channel that can never be reparsed as syntax.</li>
+            <li><strong>When you must build a string, encode for that exact grammar.</strong> LDAP filter → escape <code>* ( ) \ NUL</code>. XPath → escape or bind quotes. Header → reject any value containing <code>\r</code> or <code>\n</code>. Log → strip/replace newlines before writing.</li>
+            <li><strong>Allow-list closed sets.</strong> A language code, a sort field, a status — if the legal values are a small fixed set, map input through an allow-list and reject the rest. This is the strongest fix and it sidesteps encoding entirely.</li>
+            <li><strong>Log the structured, not the raw.</strong> Use structured logging (key/value or JSON fields) so user data is a <em>field value</em>, never part of the log's line syntax. Modern HTTP servers also reject CRLF in header values at the framework layer — keep that protection on, do not roll your own header writer.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">Broken "fix": one blocklist for everything</div>
+            A single <code>sanitize()</code> that strips <code>&lt;</code>, <code>'</code>, and <code>;</code> does <em>nothing</em> for LDAP (whose metacharacters are <code>* ( ) \</code>) or CRLF (whose metacharacters are invisible <code>\r \n</code>). Worse, it creates false confidence. Blocklists also miss encoding tricks — a <code>%0d%0a</code> that a downstream layer URL-decodes into a real CRLF, or an overlong UTF-8 sequence. Encode for the destination grammar, or use an allow-list; never a catch-all denylist.
+          </div>
+          <div class="callout warn">
+            <div class="callout-title">Watch the second hop</div>
+            Input that looks safe where you validate it may be decoded later — a value pulled from a database, URL-decoded, or base64-decoded before it hits the sink. Validate/encode at the point the string enters the interpreter, not only at the front door. This is second-order injection, and it defeats input-only filtering.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>These bugs share OWASP's <strong>A03:2021 – Injection</strong> and map to four CWEs: <a href="https://cwe.mitre.org/data/definitions/90.html" target="_blank" rel="noopener">CWE-90 (LDAP)</a>, <a href="https://cwe.mitre.org/data/definitions/643.html" target="_blank" rel="noopener">CWE-643 (XPath)</a>, <a href="https://cwe.mitre.org/data/definitions/93.html" target="_blank" rel="noopener">CWE-93 (CRLF)</a>, and <a href="https://cwe.mitre.org/data/definitions/117.html" target="_blank" rel="noopener">CWE-117 (log injection)</a>. They get less press than SQL injection but appear in the same code for the same reason: string-built queries are the convenient path.</p>
+          <ul>
+            <li><strong>Log injection went mainstream with Log4Shell (CVE-2021-44228).</strong> That was a remote-code-execution flaw, but its root was a logging library <em>interpreting</em> attacker text (the <code>${jndi:...}</code> lookup) inside a logged string. The lesson stuck: values you log are untrusted input reaching an interpreter, and logging frameworks must treat them as inert data.</li>
+            <li><strong>CRLF / HTTP response splitting</strong> was widespread enough that virtually every modern web framework and server (Node's http module, Java servlet containers, Python WSGI servers) now rejects newline characters in header values by default. Bugs today usually come from code that bypasses those guards with a hand-built response or an old library.</li>
+            <li><strong>LDAP and XPath injection remain live in enterprise and XML-heavy apps.</strong> They are under-tested precisely because engineers assume "injection means SQL." Any login form backed by a directory server or an XML user store is a candidate — and an LDAP filter bypass is an <em>authentication</em> bypass.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why can't you fix every one of these bugs with the same <code>sanitize()</code> function?</summary>
+            <div class="answer">Because each interpreter has a <em>different</em> grammar and therefore different metacharacters. LDAP filters care about <code>* ( ) \</code>; XPath cares about quotes; CRLF injection turns on invisible <code>\r \n</code>. A function that escapes HTML characters does nothing to LDAP or header sinks. Encoding must match the destination grammar — the right question is never "is this input clean?" but "clean for <em>which</em> interpreter?"</div>
+          </details>
+          <details class="quiz">
+            <summary>An attacker sends <code>*)(uid=*))(|(uid=*</code> to a login form backed by LDAP. What is the impact?</summary>
+            <div class="answer">The <code>*</code> and <code>)</code> are LDAP filter syntax. Concatenated into <code>(&amp;(uid=INPUT)(active=TRUE))</code>, they rewrite the filter so it matches every account (<code>uid=*</code>) regardless of the intended constraints. That is an authentication bypass — the login check now passes for arbitrary users. Fix it by filter-encoding the input so <code>*</code> becomes <code>\2a</code> and <code>)</code> becomes <code>\29</code>.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your framework already rejects CRLF in HTTP headers. Are you done with newline injection?</summary>
+            <div class="answer">No. The same <code>\r\n</code> injection also forges <strong>log entries</strong> (CWE-117), and the framework's header guard does nothing for your log calls. A logged user value containing a newline can fabricate a fake log line — e.g. a forged "login succeeded". Strip or encode newlines before logging, or use structured logging so the value is a field, not part of the line syntax.</div>
+          </details>
+          <details class="quiz">
+            <summary>Input is validated at the API edge but the bug still fires. How?</summary>
+            <div class="answer">Second-order injection. The value may be decoded or transformed after validation — URL-decoded, pulled back out of a database, or base64-decoded — turning a harmless-looking string into live metacharacters (e.g. <code>%0d%0a</code> becoming a real CRLF) right before it reaches the sink. Encode/validate at the point the string enters the interpreter, not only at the front door.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every non-SQL interpreter sink is inventoried: LDAP <code>search()</code>, XPath <code>.xpath()</code>/<code>evaluate()</code>, header/redirect writes, and log calls.</span></li>
+            <li><span>LDAP filters escape <code>* ( ) \</code> and NUL (or use a parameterized directory API); DN construction uses DN-specific escaping.</span></li>
+            <li><span>XPath queries bind variables where the engine supports it; otherwise quotes in input are escaped, never concatenated raw.</span></li>
+            <li><span>No user value reaches an HTTP header, cookie, or <code>Location</code> without CRLF rejection or an allow-list.</span></li>
+            <li><span>Logged user input has newlines stripped/encoded, or the app uses structured logging so input is a field value.</span></li>
+            <li><span>Encoding matches the destination grammar — no single catch-all <code>sanitize()</code> is relied on across different sinks.</span></li>
+            <li><span>Validation/encoding happens at the sink, closing off second-order (decoded-later) injection.</span></li>
+            <li><span>Closed-set inputs (language, status, sort field) go through an allow-list, not escaping.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Injection is an <strong>interpreter</strong> problem, not a SQL problem — LDAP, XPath, HTTP headers, and logs are all interpreters you feed strings to.</li>
+            <li>The universal tell is the same as SQL: <strong>untrusted input concatenated into a string an interpreter will parse.</strong> Only the metacharacters change.</li>
+            <li>Fix with <strong>separation first</strong> (bound variables, structured logging) and <strong>context-correct encoding</strong> second — matched to the exact destination grammar.</li>
+            <li>CRLF (<code>\r\n</code>) drives both header injection and log forging; a framework's header guard does not protect your log lines.</li>
+            <li>Reject a single catch-all sanitizer and beware second-order decoding; validate at the sink.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/90.html" target="_blank" rel="noopener">CWE-90</a> · <a href="https://cwe.mitre.org/data/definitions/643.html" target="_blank" rel="noopener">CWE-643</a> · <a href="https://cwe.mitre.org/data/definitions/93.html" target="_blank" rel="noopener">CWE-93</a> · <a href="https://cwe.mitre.org/data/definitions/117.html" target="_blank" rel="noopener">CWE-117</a> · <a href="https://owasp.org/Top10/A03_2021-Injection/" target="_blank" rel="noopener">OWASP A03:2021</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/LDAP_Injection_Prevention_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP LDAP Injection Prevention</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Injection_Prevention_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Injection Prevention</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

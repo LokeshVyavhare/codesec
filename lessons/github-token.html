@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>GITHUB_TOKEN Least Privilege &amp; Environments — Sentinel</title>
+  <meta name="description" content="The automatic Actions token is powerful by default; how to shrink its permissions, scope secrets to jobs, and gate deployments behind environments with required reviewers." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23a78bfa' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="github-token">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>GITHUB_TOKEN Least Privilege &amp; Environments</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Every workflow run is handed a live credential to your repository — and by default it can write.</strong> The automatic <code>GITHUB_TOKEN</code> is minted fresh for each job, but its default scope is broad enough to push commits, publish packages, and edit issues. When a job runs attacker-influenced code, that token is the weapon. The fix is boring and effective: declare the <em>minimum</em> permissions each workflow needs, scope secrets to the jobs that use them, and put a human gate in front of anything that deploys.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>When a GitHub Actions workflow starts, GitHub creates a short-lived installation token and exposes it as the secret <code>${{ secrets.GITHUB_TOKEN }}</code> (also injected as the <code>GITHUB_TOKEN</code> environment variable for many actions). It exists only for the length of the run and is revoked when the job finishes. That part is good design.</p>
+          <p>The danger is its <strong>default permission set</strong>. Historically, and still on many older repositories and organizations, that default is <em>read/write to almost everything</em> in the repo: contents, pull requests, issues, packages, deployments, and more. So a one-line workflow that just runs your tests is carrying a credential that can also <code>git push</code> to your default branch or publish a package under your name.</p>
+          <p>Think of it as a <strong>trust boundary</strong> problem (see <a href="trust-boundaries.html">Trust Boundaries</a>). The token is trusted; the code the job runs may not be. Any step can read the token — a malicious dependency, a compromised third-party action, or attacker-controlled input that reaches a shell (see <a href="actions-injection.html">Script Injection in Actions</a>). The blast radius equals the token's permissions. Shrink the permissions, shrink the blast.</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">.github/workflows/ci.yml</span><span class="lang">yaml</span></div>
+            <pre><code># No permissions block = inherit the repo/org default.
+# On a legacy default that means read+write to contents,
+# pull-requests, issues, packages, deployments...
+name: CI
+on: [push]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci &amp;&amp; npm test   # any of these can read GITHUB_TOKEN</code></pre>
+          </div>
+          <div class="callout note">
+            <div class="callout-title">Least privilege is the whole idea</div>
+            A credential should carry only the rights the task genuinely needs (see <a href="security-principles.html">Least Privilege</a>). A test job needs to <em>read</em> code. It does not need to <em>write</em> to the repo, publish packages, or edit deployments. The default gives it all of them anyway — CWE-250, execution with unnecessary privileges.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>These bugs live in YAML, not application code. The tell is consistent: <strong>a workflow with no <code>permissions:</code> block, or one broader than the job actually needs.</strong> Train your eye on the shape.</p>
+
+          <h3>1. Set a read-only default, widen per job</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">ci.yml</span><span class="lang">yaml</span></div>
+              <pre><code>name: CI
+on: [pull_request]
+# no permissions block -&gt; inherits broad default
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./build.sh   # token can push, publish, edit issues</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">ci.yml</span><span class="lang">yaml</span></div>
+              <pre><code>name: CI
+on: [pull_request]
+permissions:
+  contents: read        # top-level default for ALL jobs
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./build.sh   # token can now only read code</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> no top-level <code>permissions:</code> key at all. Add <code>permissions: contents: read</code> as the workflow-wide default. A top-level block resets <em>every</em> unlisted scope to <code>none</code>, so listing one scope silently drops the rest — that is exactly what you want.</div>
+
+          <h3>2. Grant write only to the job that needs it</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">release.yml</span><span class="lang">yaml</span></div>
+              <pre><code>permissions: write-all      # every scope, every job
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps: [ { run: npm test } ]   # test job holds write too
+  publish:
+    runs-on: ubuntu-latest
+    steps: [ { run: npm publish } ]</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">release.yml</span><span class="lang">yaml</span></div>
+              <pre><code>permissions:
+  contents: read            # default for all jobs
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps: [ { run: npm test } ]
+  publish:
+    runs-on: ubuntu-latest
+    permissions:            # widen ONLY here
+      contents: read
+      packages: write
+    steps: [ { run: npm publish } ]</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>write-all</code> anywhere, or a broad top-level grant that all jobs inherit. Push write scopes <em>down</em> onto the single job that needs them. A job-level <code>permissions:</code> block overrides the top-level one for that job only.</div>
+
+          <h3>3. Scope secrets to the deploy job behind an environment</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">deploy.yml</span><span class="lang">yaml</span></div>
+              <pre><code>jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      # repo secret visible to the build step,
+      # which runs untrusted PR code
+      PROD_KEY: ${{ secrets.PROD_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./build-and-deploy.sh</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">deploy.yml</span><span class="lang">yaml</span></div>
+              <pre><code>jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps: [ { uses: actions/checkout@v4 }, { run: ./build.sh } ]
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: production   # gate + env-scoped secret
+    steps:
+      - run: ./deploy.sh
+        env:
+          PROD_KEY: ${{ secrets.PROD_KEY }}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a production secret referenced in a build/test job, or at the top level, where untrusted code runs. Move the secret into a job bound to an <code>environment:</code>, and store the secret <em>on that environment</em> so it is only decryptable for runs that pass the environment's protection rules.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>This is a review of configuration, not runtime behaviour. You are hunting for workflows that carry more authority than their work justifies. Start with an inventory of every workflow file.</p>
+
+          <h4>1. Inventory the workflows and their permissions</h4>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># List every workflow, then find the ones with NO permissions block
+# and the ones that grant write-all — both are red flags.
+rg -L --files .github/workflows
+rg -n "permissions:|write-all|contents:\s*write|packages:\s*write|id-token:\s*write" .github/workflows</code></pre>
+          </div>
+          <p>A workflow that returns <em>no</em> <code>permissions:</code> hit is inheriting the org/repo default — treat it as broad until proven otherwise. Then read each hit against this table:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>No permissions block</td><td>workflow inherits default</td><td class="diff-core">Broad by default — set <code>contents: read</code></td></tr>
+                <tr><td>Blanket write</td><td><code>permissions: write-all</code></td><td class="diff-advanced">Almost always wrong</td></tr>
+                <tr><td>Top-level read, job-level write</td><td>write scoped to one job</td><td class="diff-intro">Good pattern</td></tr>
+                <tr><td>Secret in build/test job</td><td><code>env: KEY: ${{ secrets.X }}</code></td><td class="diff-core">Move behind an environment</td></tr>
+                <tr><td><code>id-token: write</code></td><td>OIDC cloud federation</td><td class="diff-core">Fine, but verify audience/subject claims</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>2. Enforce it with a scanner</h4>
+          <p>Set the org default to read-only in <em>Settings → Actions → Workflow permissions</em>, then let a linter catch drift in PRs. <code>zizmor</code> flags over-broad token permissions and missing <code>permissions:</code> blocks directly:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">shell</span><span class="lang">bash</span></div>
+            <pre><code>pipx run zizmor .github/workflows/
+# flags: excessive-permissions, dangerous-triggers,
+# unpinned third-party actions, template injection</code></pre>
+          </div>
+          <p>You can also write a Semgrep rule that fails any workflow missing a top-level <code>permissions:</code> key, so the default-broad case can never merge:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">require-permissions.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: workflow-missing-permissions
+    languages: [yaml]
+    severity: WARNING
+    message: &gt;
+      Workflow has no top-level permissions block, so it
+      inherits a broad default GITHUB_TOKEN. Add
+      'permissions: {contents: read}' and widen per job.
+    patterns:
+      - pattern: |
+          on: ...
+      - pattern-not-inside: |
+          permissions: ...</code></pre>
+          </div>
+          <p>See <a href="third-party-actions.html">Third-Party Actions &amp; OIDC</a> — a pinned, minimal-permission workflow is the pair of controls that neutralises most supply-chain risk in CI.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Default to read-only, org-wide.</strong> In organization settings, set the default <code>GITHUB_TOKEN</code> permissions to read-only. Every repo now starts safe; workflows opt into more.</li>
+            <li><strong>Declare permissions explicitly in every workflow.</strong> A top-level <code>permissions: { contents: read }</code> resets all scopes to <code>none</code> except the ones you list. Widen with a <em>job-level</em> block only on the job that needs write.</li>
+            <li><strong>Scope secrets to jobs and environments.</strong> Never reference a production secret in a job that runs untrusted code. Store it on a GitHub <em>environment</em> and reference it only from the job that declares <code>environment:</code>.</li>
+            <li><strong>Gate deployments with required reviewers.</strong> On the environment, enable <em>required reviewers</em> and a wait timer / deployment branch rule. The deploy job pauses until an approver clicks — a human trust boundary in front of production.</li>
+            <li><strong>Prefer OIDC over stored cloud keys.</strong> For cloud deploys, request a short-lived token with <code>permissions: { id-token: write }</code> and federate into AWS/GCP/Azure. There is no long-lived secret to leak. See <a href="pipeline-secrets.html">Pipeline Secrets</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">Broken "fix": a job-level permissions block does NOT protect secrets</div>
+            Restricting <code>permissions:</code> shrinks what the <code>GITHUB_TOKEN</code> can do — it does <em>not</em> hide repository secrets. Any step in a job can still read <code>${{ secrets.* }}</code> that the job can see, regardless of the token's scopes. Secrets are protected by <strong>environments and required reviewers</strong>, not by the permissions block. Confusing the two leaves production credentials readable by the very PR code you were trying to contain.
+          </div>
+          <div class="callout warn">
+            <div class="callout-title">Watch the trigger, too</div>
+            Least privilege on the token cannot save a <code>pull_request_target</code> workflow that checks out and runs fork code with write permissions and secrets. Fix the trigger first (see <a href="actions-injection.html">Actions Injection</a>), then minimise the token.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Over-privileged automation is catalogued as <a href="https://cwe.mitre.org/data/definitions/250.html" target="_blank" rel="noopener">CWE-250: Execution with Unnecessary Privileges</a>. It has no dedicated OWASP Top 10 category, but it is the amplifier behind the <em>CI/CD</em> weaknesses in the OWASP Top 10 CI/CD Security Risks (notably <em>CICD-SEC-1: Insufficient Flow Control</em> and <em>CICD-SEC-5: Insufficient PBAC / over-privileged pipeline identities</em>).</p>
+          <ul>
+            <li>GitHub changed the <strong>default token permissions for new repositories to read-only</strong> (and let organizations enforce it) precisely because the historic read/write default made a single compromised step able to push code or publish packages. Repos created before that change, or with the old org setting, still inherit the broad default — which is why the "no permissions block" case is so common in real audits.</li>
+            <li>The dominant real-world exploit chain is not exotic: an over-privileged token plus an <strong>injection or malicious dependency</strong> in a run step. When attacker-influenced text reaches a shell, the step reads the write-capable token and pushes a commit or publishes an artifact. Minimising the token turns a repo takeover into a failed read.</li>
+            <li>Publishing ecosystems increasingly reward the OIDC pattern: npm's <strong>trusted publishing</strong> and PyPI's <strong>trusted publishers</strong> let a workflow prove its identity with a short-lived OIDC token instead of a long-lived <code>NPM_TOKEN</code>/API key stored as a secret — removing the credential an attacker would try to steal.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>A workflow has no <code>permissions:</code> block. Is that safe?</summary>
+            <div class="answer">Not by itself. With no block, the workflow inherits the repository/organization default. On repos created before GitHub's read-only default — or where the org still sets read/write — that default lets the <code>GITHUB_TOKEN</code> push commits, edit issues, and publish packages. Always declare an explicit top-level <code>permissions: { contents: read }</code> so the workflow does not depend on an invisible default.</div>
+          </details>
+          <details class="quiz">
+            <summary>You set <code>permissions: { contents: read }</code> on a job. Does that stop that job's steps from reading <code>secrets.PROD_KEY</code>?</summary>
+            <div class="answer">No. The permissions block only governs what the auto-generated <code>GITHUB_TOKEN</code> can do. It has no effect on other secrets. Any step in the job can still read every secret exposed to that job. To keep <code>PROD_KEY</code> away from untrusted code, store it on a protected <em>environment</em> and reference it only from a job that declares <code>environment:</code> — then a required reviewer gates access.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why prefer <code>id-token: write</code> + OIDC over a stored cloud access key?</summary>
+            <div class="answer">OIDC lets the workflow request a short-lived token minted at run time and federated into the cloud provider, scoped by the run's identity claims (repo, branch, environment). There is no long-lived secret sitting in the repo for an attacker to exfiltrate, and access can be tied to a specific branch or environment. A stored key is a standing target that must be rotated and can leak in logs or artifacts.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>The organization/repo default <code>GITHUB_TOKEN</code> permission is set to <strong>read-only</strong>.</span></li>
+            <li><span>Every workflow declares an explicit top-level <code>permissions:</code> block (no reliance on the inherited default).</span></li>
+            <li><span>No workflow uses <code>write-all</code>; write scopes are granted at the job level only where genuinely needed.</span></li>
+            <li><span>Production and other high-value secrets are referenced only from jobs bound to a protected <code>environment:</code>, never from build/test jobs.</span></li>
+            <li><span>Deployment environments have <strong>required reviewers</strong> and appropriate deployment-branch rules configured.</span></li>
+            <li><span>Cloud deploys use OIDC (<code>id-token: write</code>) with verified audience/subject claims instead of long-lived stored keys.</span></li>
+            <li><span>A linter (<code>zizmor</code>, actionlint, or a Semgrep rule) fails PRs that add a workflow with missing or over-broad permissions.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>The <code>GITHUB_TOKEN</code> is a live, write-capable credential handed to every run; its default scope is the blast radius when a step runs untrusted code.</li>
+            <li>Default to <strong>read-only</strong>, declare permissions explicitly per workflow, and push write scopes <strong>down to the single job</strong> that needs them.</li>
+            <li>The permissions block shrinks the token — it does <strong>not</strong> hide secrets. Use <strong>environments and required reviewers</strong> to gate secrets and deployments.</li>
+            <li>Prefer <strong>OIDC</strong> over stored cloud keys so there is no standing credential to steal.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/250.html" target="_blank" rel="noopener">CWE-250</a> · <a href="https://docs.github.com/en/actions/security-guides/automatic-token-authentication" target="_blank" rel="noopener">GitHub: Automatic token authentication</a> · <a href="https://docs.github.com/en/actions/deployment/targeting-different-environments/using-environments-for-deployment" target="_blank" rel="noopener">GitHub: Using environments for deployment</a> · <a href="https://owasp.org/www-project-top-10-ci-cd-security-risks/" target="_blank" rel="noopener">OWASP Top 10 CI/CD Security Risks</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

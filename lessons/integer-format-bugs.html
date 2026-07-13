@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Integer Overflow &amp; Format-String Bugs — Sentinel</title>
+  <meta name="description" content="Two classic native bugs: arithmetic that wraps into undersized buffers, and user input used as a format string." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23818cf8' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="integer-format-bugs">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Integer Overflow &amp; Format-String Bugs</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Native code trusts your arithmetic and your format strings — so attackers target both.</strong> An integer that wraps past its maximum can compute a tiny allocation size for a large copy, handing the attacker a heap overflow. A <code>printf</code> whose format string is user-controlled lets the attacker read the stack, crash the process, or overwrite memory with <code>%n</code>. Both bugs are invisible in most languages and lethal in C/C++.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>These are two separate weaknesses that share a home in C/C++. Take them one at a time.</p>
+
+          <h3>Integer overflow: arithmetic that lies</h3>
+          <p>A machine integer is a fixed number of bits. A 32-bit <code>unsigned int</code> holds values from 0 to 4,294,967,295. Add one to the maximum and it does not error — it <em>wraps</em> to 0. Signed overflow is worse: in C it is <em>undefined behavior</em>, so the compiler may assume it never happens and optimize your safety check away.</p>
+          <p>The danger is when a wrapped value becomes a <strong>size</strong>. Suppose you allocate space for <code>count</code> records of 16 bytes each:</p>
+          <div class="code" data-lang="c">
+            <div class="code-bar"><span class="lang">c</span></div>
+            <pre><code>size_t n = count * 16;      // count is uint32_t from the network
+void *buf = malloc(n);      // then you copy count*16 bytes into buf</code></pre>
+          </div>
+          <p>If <code>count</code> is <code>0x10000000</code> (268,435,456), then <code>count * 16</code> is <code>0x1_0000_0000</code> — which does not fit in 32 bits and wraps to <strong>0</strong>. <code>malloc(0)</code> returns a tiny (or null) allocation, and the following copy writes gigabytes past it. The size check that should have caught this <em>is</em> the thing that overflowed.</p>
+
+          <h3>Format strings: data used as a program</h3>
+          <p>The <code>printf</code> family reads a <em>format string</em> — a mini-language of <code>%</code> directives — and pulls one argument off the stack for each directive. The function has no idea how many arguments you actually passed; it trusts the format string to tell it. So when the format string is attacker-controlled, the attacker controls that mini-program:</p>
+          <div class="code" data-lang="c">
+            <div class="code-bar"><span class="lang">c</span></div>
+            <pre><code>printf(user_input);         // attacker sends "%x %x %x %s"</code></pre>
+          </div>
+          <p>Each <code>%x</code> leaks a word off the stack; <code>%s</code> dereferences a stack value as a pointer and prints memory there (a crash, or an info leak of secrets and pointers that defeat ASLR); and <code>%n</code> <em>writes</em> the byte count printed so far to a pointer argument — a primitive for overwriting memory. The bug hides in plain sight because <code>printf(x)</code> compiles and "works" in testing.</p>
+          <div class="callout note">
+            <div class="callout-title">The trust boundary is the point</div>
+            Both bugs are the same failure: untrusted input (a <strong>source</strong>) reaches a primitive that treats it as trusted — an allocation size, or a format program (a <strong>sink</strong>) — without validation. Hold that source → sink picture. See <a href="trust-boundaries.html">Trust Boundaries</a> and <a href="memory-safety.html">Memory Safety</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The tells are specific and greppable: arithmetic on an untrusted count that feeds an allocation, a signed length that reaches an unsigned API, and a format function whose first argument is a variable. Train your eye on all three.</p>
+
+          <h3>Overflow in an allocation size</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">parse.c</span><span class="lang">c</span></div>
+              <pre><code>uint32_t count = read_u32(net);      // untrusted
+uint32_t *arr = malloc(count * sizeof(uint32_t));
+for (uint32_t i = 0; i &lt; count; i++)
+    arr[i] = read_u32(net);          // heap overflow when count*4 wraps</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">parse.c</span><span class="lang">c</span></div>
+              <pre><code>uint32_t count = read_u32(net);
+if (count &gt; MAX_RECORDS) return -1;   // bound it first
+uint32_t *arr = calloc(count, sizeof(uint32_t));  // checks overflow
+if (!arr) return -1;</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a multiplication or addition <em>inside</em> a <code>malloc</code>/<code>alloca</code>/<code>memcpy</code> size argument where an operand is attacker-influenced. <code>calloc(n, size)</code> detects the multiply overflow for you and returns <code>NULL</code>; a raw <code>malloc(n * size)</code> does not. Bound the count against a sane maximum <em>before</em> you compute anything.</div>
+
+          <h3>Signed/unsigned confusion in a length check</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">copy.c</span><span class="lang">c</span></div>
+              <pre><code>char dst[64];
+int len = read_int(net);             // attacker sends -1
+if (len &gt; 64) return -1;             // -1 &gt; 64 is false, passes
+memcpy(dst, src, len);               // len becomes SIZE_MAX as size_t</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">copy.c</span><span class="lang">c</span></div>
+              <pre><code>char dst[64];
+size_t len = read_size(net);         // unsigned end to end
+if (len &gt; sizeof dst) return -1;     // no negative to slip through
+memcpy(dst, src, len);</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a <code>signed int</code> length that is range-checked, then passed to a function taking <code>size_t</code> (<code>memcpy</code>, <code>read</code>, <code>malloc</code>). A negative value passes an upper-bound check, then converts to a huge unsigned value at the call. Keep sizes and lengths <em>unsigned from the source</em>, and check both ends of the range.</div>
+
+          <h3>User-controlled format string</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">log.c</span><span class="lang">c</span></div>
+              <pre><code>void log_line(const char *msg) {     // msg from the request
+    fprintf(logf, msg);              // "%n" writes memory
+    syslog(LOG_INFO, msg);           // same bug, second sink
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">log.c</span><span class="lang">c</span></div>
+              <pre><code>void log_line(const char *msg) {
+    fprintf(logf, "%s", msg);        // msg is data, never a format
+    syslog(LOG_INFO, "%s", msg);
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> any <code>printf</code>-family call whose <em>format argument is a variable</em> instead of a string literal — <code>printf(x)</code>, <code>fprintf(f, x)</code>, <code>sprintf(buf, x)</code>, <code>syslog(pri, x)</code>. The format string must always be a literal you control; the untrusted data goes into a <code>%s</code> argument.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Two hunts run in parallel: an <strong>allocation-arithmetic</strong> hunt for integer overflow, and a <strong>format-sink</strong> hunt. Both start by inventorying sinks, then walking back to the source. See <a href="taint-mapping.html">Taint Mapping</a> for the general technique.</p>
+
+          <h4>1. Inventory the sinks</h4>
+          <p>Format sinks are enumerable and the false-positive rate is low — a variable format string is nearly always a bug:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># format-string sinks whose format arg is not a string literal
+rg -n '\b(printf|fprintf|sprintf|snprintf|vprintf|syslog|err|warn)\s*\([^"]*[a-z_]\w*\s*[,)]' -g '*.{c,cc,cpp,h}'
+
+# arithmetic reaching an allocation/copy size
+rg -n '(malloc|calloc|realloc|alloca|memcpy|memmove)\s*\([^)]*[*+][^)]*\)' -g '*.{c,cc,cpp,h}'</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Multiply/add in a size arg</td><td><code>malloc(n * sz)</code>, <code>alloca(len + 1)</code></td><td class="diff-advanced">Overflow risk — check bounds</td></tr>
+                <tr><td>Signed length to unsigned API</td><td><code>int len</code> → <code>memcpy(...,len)</code></td><td class="diff-advanced">Negative slips the check</td></tr>
+                <tr><td>Variable format string</td><td><code>printf(x)</code>, <code>syslog(p, x)</code></td><td class="diff-advanced">Almost always a bug</td></tr>
+                <tr><td>Literal format + %s arg</td><td><code>printf("%s", x)</code></td><td class="diff-intro">Safe</td></tr>
+                <tr><td>Overflow-checked allocator</td><td><code>calloc(n, sz)</code>, <code>reallocarray</code></td><td class="diff-intro">Safe multiply</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Let the compiler and a rule find them</h4>
+          <p>The format-string bug is one the compiler already knows about — turn the warning into an error:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># -Wformat-security flags non-literal formats; UBSan traps signed overflow at runtime
+gcc -Wall -Wformat=2 -Wformat-security -Werror=format-security \
+    -fsanitize=integer,undefined app.c</code></pre>
+          </div>
+          <p>Encode the arithmetic tell as a Semgrep rule so it fires on every PR, not just when someone remembers to build with sanitizers:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">malloc-mul.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: c-malloc-multiply-overflow
+    languages: [c]
+    severity: WARNING
+    message: &gt;
+      Multiplication inside malloc() can overflow and under-allocate.
+      Use calloc(n, size) or check the product against SIZE_MAX first.
+    patterns:
+      - pattern: malloc($A * $B)</code></pre>
+          </div>
+          <p>See <a href="semgrep.html">Writing Semgrep Rules</a> and <a href="c-memory-review.html">Reviewing C/C++ Memory Safety</a> to extend this across the unsafe-API surface.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Compute sizes with overflow-aware primitives.</strong> Use <code>calloc(n, size)</code> or <code>reallocarray</code>, which fail on multiply overflow, or check <code>if (n &gt; SIZE_MAX / size) fail();</code> before multiplying. Compilers also offer <code>__builtin_mul_overflow</code>, which returns a flag.</li>
+            <li><strong>Keep sizes unsigned, and bound them at the source.</strong> Read lengths as <code>size_t</code>/<code>uint32_t</code>, never <code>int</code>. Validate each untrusted count against a domain-specific maximum <em>before</em> any arithmetic — an allocation of a billion records is a bug regardless of overflow.</li>
+            <li><strong>Format strings are always literals.</strong> <code>printf("%s", data)</code>, never <code>printf(data)</code>. Prefer <code>snprintf</code> over <code>sprintf</code> so output length is bounded too.</li>
+            <li><strong>Defense in depth.</strong> Ship with <code>-D_FORTIFY_SOURCE=2</code>, stack canaries, and ASLR; run the test suite under UBSan and AddressSanitizer in CI so wraps and overflows abort loudly instead of corrupting silently. See <a href="security-principles.html">Security Principles</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We check the size after the multiply" is not a fix</div>
+            Writing <code>size_t n = count * size; if (n &lt; count) fail();</code> only works for <em>unsigned</em> types, and only for a two-operand multiply — it silently misses signed operands (undefined behavior the optimizer may delete) and three-way products. Likewise, <em>sanitizing</em> a format string by stripping <code>%n</code> still leaves <code>%s</code> and <code>%x</code> info leaks. Don't detect the wrap after it happened or filter the format language; make the wrap impossible (overflow-checked allocator) and the format a fixed literal.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Integer overflow is catalogued as <a href="https://cwe.mitre.org/data/definitions/190.html" target="_blank" rel="noopener">CWE-190</a> (with the signed/unsigned variant as <a href="https://cwe.mitre.org/data/definitions/195.html" target="_blank" rel="noopener">CWE-195</a>), and uncontrolled format strings as <a href="https://cwe.mitre.org/data/definitions/134.html" target="_blank" rel="noopener">CWE-134</a>. Neither maps to an OWASP Top 10 web category — both live in native and systems code. They are old but not extinct.</p>
+          <ul>
+            <li>Format-string bugs were a mainstream exploitation class around 2000, when researchers showed that a lone <code>%n</code> in a user-supplied string could turn a "harmless" logging call into arbitrary code execution — driving the addition of <code>-Wformat-security</code> and <code>FORTIFY_SOURCE</code> to the toolchain.</li>
+            <li>Integer overflows feeding allocations remain a steady source of critical CVEs in media parsers, font and image libraries, and network stacks — anywhere a length or count read from a file or packet is multiplied into a buffer size.</li>
+            <li>Because the wrap or the format is <em>data-dependent</em>, these bugs routinely pass unit tests and code review by eye. They surface under fuzzing and sanitizers — which is exactly why UBSan and ASan belong in CI.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why does <code>calloc(n, size)</code> beat <code>malloc(n * size)</code> for an untrusted count?</summary>
+            <div class="answer"><code>calloc</code> multiplies the two arguments internally and is specified to return <code>NULL</code> if that product overflows <code>size_t</code>. A raw <code>malloc(n * size)</code> computes the product in your code, where an overflow wraps to a small value and <code>malloc</code> happily returns a tiny buffer — which you then overrun. <code>calloc</code> moves the overflow check into the allocator, and also zeroes the memory.</div>
+          </details>
+          <details class="quiz">
+            <summary>A length is read as <code>int</code>, checked with <code>if (len &gt; sizeof buf) return;</code>, then passed to <code>memcpy</code>. Where's the bug?</summary>
+            <div class="answer">A negative <code>len</code> (say <code>-1</code>) passes the upper-bound check because <code>-1 &gt; sizeof buf</code> is false. But <code>memcpy</code> takes a <code>size_t</code>, so <code>-1</code> converts to <code>SIZE_MAX</code> — a copy of ~18 exabytes that overruns instantly. Fix: read and store the length as an unsigned <code>size_t</code> from the start, so no negative value can exist to slip through.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why is <code>printf(user_input)</code> dangerous even if the attacker can't inject <code>%n</code>?</summary>
+            <div class="answer"><code>%n</code> gives a memory <em>write</em>, but <code>%x</code> and <code>%p</code> leak words off the stack and <code>%s</code> dereferences a stack value as a pointer and prints memory there. That leaks secrets, stack canaries, and pointers that defeat ASLR — a serious information disclosure and often a crash, all without any write primitive. The format string must be a literal; the data belongs in a <code>%s</code> argument.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every allocation/copy size argument is checked for arithmetic (<code>*</code>, <code>+</code>) on an untrusted operand.</span></li>
+            <li><span>Multiplied sizes use <code>calloc</code>/<code>reallocarray</code> or an explicit <code>SIZE_MAX / size</code> pre-check.</span></li>
+            <li><span>Untrusted counts and lengths are bounded against a sane maximum before any arithmetic.</span></li>
+            <li><span>Lengths and sizes are <code>size_t</code>/unsigned from the source — no signed <code>int</code> reaching a <code>size_t</code> API.</span></li>
+            <li><span>No <code>printf</code>-family call passes a variable as its format string; untrusted data goes into a <code>%s</code>.</span></li>
+            <li><span>The build enables <code>-Wformat=2 -Werror=format-security</code> and <code>-D_FORTIFY_SOURCE=2</code>.</span></li>
+            <li><span>Tests and fuzzers run under UBSan and AddressSanitizer in CI so wraps and overruns abort.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Integer overflow becomes memory corruption when a wrapped value is used as an <strong>allocation or copy size</strong> — the check that should catch it is the thing that overflows.</li>
+            <li>Signed lengths that reach unsigned APIs let a <strong>negative value pass an upper-bound check</strong> and convert to a huge size. Keep sizes unsigned end to end.</li>
+            <li>A <code>printf</code>-family call with a <strong>variable format string</strong> is almost always a bug: <code>%s</code>/<code>%x</code> leak memory, <code>%n</code> writes it. Format strings are always literals.</li>
+            <li>These bugs are data-dependent and pass review by eye — <strong>compiler warnings, Semgrep, UBSan, and ASan</strong> are how you catch them reliably.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/190.html" target="_blank" rel="noopener">CWE-190</a> · <a href="https://cwe.mitre.org/data/definitions/134.html" target="_blank" rel="noopener">CWE-134</a> · <a href="https://wiki.sei.cmu.edu/confluence/display/c/INT30-C.+Ensure+that+unsigned+integer+operations+do+not+wrap" target="_blank" rel="noopener">SEI CERT INT30-C</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/C-Based_Toolchain_Hardening_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP C Toolchain Hardening</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

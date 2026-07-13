@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>XML External Entity (XXE) Injection — Sentinel</title>
+  <meta name="description" content="How XML parsers that resolve external entities read files and reach internal services, how to spot it in parser config, and the one-flag fix." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f2545b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="xxe">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>XML External Entity (XXE) Injection</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>XML is not just data — it is a small programming language with a macro system.</strong> That macro system, the <em>DTD</em>, lets a document define entities that expand to the contents of a file or a URL. Point a default-configured parser at attacker-controlled XML and it will happily read <code>/etc/passwd</code>, fetch a URL on your internal network, or blow up on a 3&nbsp;KB payload that expands to gigabytes. The vulnerability is entirely in <em>parser configuration</em>, and the fix is usually one flag.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Before an XML parser reads your data, it reads the document's <strong>Document Type Definition (DTD)</strong> — an optional preamble that can declare <em>entities</em>. An entity is a named substitution: wherever the parser later sees <code>&amp;name;</code>, it splices in whatever the entity was defined as. You have already met the built-in ones: <code>&amp;lt;</code> becomes <code>&lt;</code>.</p>
+          <p>The danger is that a DTD can declare its <em>own</em> entities, and an <strong>external entity</strong> can be defined as the contents of a URL — including a <code>file://</code> URL. A default parser resolves it during parsing, before your code ever sees the result.</p>
+          <div class="code" data-lang="xml">
+            <div class="code-bar"><span class="lang">xml</span></div>
+            <pre><code>&lt;?xml version="1.0"?&gt;
+&lt;!DOCTYPE foo [
+  &lt;!ENTITY xxe SYSTEM "file:///etc/passwd"&gt;
+]&gt;
+&lt;order&gt;&lt;item&gt;&amp;xxe;&lt;/item&gt;&lt;/order&gt;</code></pre>
+          </div>
+          <p>The parser sees <code>&amp;xxe;</code>, resolves the <code>SYSTEM</code> identifier, reads the file off disk, and substitutes its contents into the <code>&lt;item&gt;</code> node. If the application echoes that field back — an error message, a rendered value, an API response — the attacker just read a server file through your XML endpoint. This is <strong>CWE-611</strong>.</p>
+          <p>Swap the <code>file://</code> for <code>http://169.254.169.254/…</code> or <code>http://internal-service:8080/…</code> and the parser makes a request from inside your network. That is server-side request forgery delivered through XML — see <a href="ssrf.html">SSRF</a>. And when no value is reflected back, attackers use a <em>parameter entity</em> pointing at an external DTD to exfiltrate the file contents to a server they control (<em>out-of-band</em>, or "blind", XXE).</p>
+          <div class="callout note">
+            <div class="callout-title">The trust boundary is the parse call</div>
+            The source is untrusted XML — an upload, a SOAP body, a webhook, an SVG, a DOCX, a SAML assertion. The sink is the parser configured to resolve external entities. Nothing in <em>your</em> code looks wrong; the bug lives in the parser's defaults. See <a href="trust-boundaries.html">Trust Boundaries</a>.
+          </div>
+          <p>There is a second, related abuse that needs no external URL at all. <strong>Entity expansion</strong> nests entities so each one references the previous many times over. Ten levels of ten-fold nesting is 10<sup>10</sup> characters from a tiny file — the classic "billion laughs" denial of service, <strong>CWE-776</strong>.</p>
+          <div class="code" data-lang="xml">
+            <div class="code-bar"><span class="lang">xml</span></div>
+            <pre><code>&lt;!DOCTYPE lol [
+  &lt;!ENTITY a "dododo"&gt;
+  &lt;!ENTITY b "&amp;a;&amp;a;&amp;a;&amp;a;&amp;a;&amp;a;&amp;a;&amp;a;&amp;a;&amp;a;"&gt;
+  &lt;!ENTITY c "&amp;b;&amp;b;&amp;b;&amp;b;&amp;b;&amp;b;&amp;b;&amp;b;&amp;b;&amp;b;"&gt;
+]&gt;
+&lt;doc&gt;&amp;c;&lt;/doc&gt;</code></pre>
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>You will almost never see the attack payload in your codebase. You see the <em>parser setup</em>. Train your eye on the factory or reader object and the flags set on it — or, more dangerously, the flags <em>not</em> set. Below are the three ecosystems where XXE appears most.</p>
+
+          <h3>Java (DocumentBuilderFactory)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">Parse.java</span><span class="lang">java</span></div>
+              <pre><code>// Defaults resolve external entities and DTDs
+DocumentBuilderFactory dbf =
+    DocumentBuilderFactory.newInstance();
+DocumentBuilder db = dbf.newDocumentBuilder();
+Document doc = db.parse(request.getInputStream());</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">Parse.java</span><span class="lang">java</span></div>
+              <pre><code>DocumentBuilderFactory dbf =
+    DocumentBuilderFactory.newInstance();
+// One flag shuts the whole class off:
+dbf.setFeature(
+  "http://apache.org/xml/features/disallow-doctype-decl", true);
+dbf.setXIncludeAware(false);
+dbf.setExpandEntityReferences(false);
+DocumentBuilder db = dbf.newDocumentBuilder();
+Document doc = db.parse(request.getInputStream());</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>DocumentBuilderFactory</code>, <code>SAXParserFactory</code>, <code>XMLInputFactory</code>, or <code>TransformerFactory</code> constructed and used <em>without</em> a <code>setFeature(...)</code> call disabling doctypes. If you can read the parse from setup to <code>.parse()</code> and see no hardening, it is vulnerable. <code>disallow-doctype-decl=true</code> is the strongest single setting because a document with no DTD can declare no entities.</div>
+
+          <h3>Python (lxml / ElementTree)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">parse.py</span><span class="lang">python</span></div>
+              <pre><code>from lxml import etree
+
+# resolve_entities is ON by default; no_network is
+# not enough on its own for file:// reads
+parser = etree.XMLParser()
+root = etree.fromstring(untrusted_bytes, parser)</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">parse.py</span><span class="lang">python</span></div>
+              <pre><code># Prefer a hardened parser (or the drop-in defusedxml lib)
+from lxml import etree
+
+parser = etree.XMLParser(
+    resolve_entities=False,   # no entity substitution
+    no_network=True,          # no http(s) fetches
+    dtd_validation=False,
+    load_dtd=False)
+root = etree.fromstring(untrusted_bytes, parser)</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> any <code>etree.XMLParser()</code> built with no arguments, or <code>etree.parse()/fromstring()</code> with the default parser. Grep for <code>resolve_entities</code> — if it is absent, entities resolve. The bulletproof move is to swap the whole import for <a href="https://pypi.org/project/defusedxml/" target="_blank" rel="noopener"><code>defusedxml</code></a>, which ships safe defaults for every stdlib XML API.</div>
+
+          <h3>C# / .NET (XmlReader)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">Parse.cs</span><span class="lang">csharp</span></div>
+              <pre><code>// .NET Framework &lt; 4.5.2 resolved DTDs by default
+var settings = new XmlReaderSettings();
+settings.DtdProcessing = DtdProcessing.Parse;
+settings.XmlResolver = new XmlUrlResolver(); // fetches!
+var reader = XmlReader.Create(stream, settings);</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">Parse.cs</span><span class="lang">csharp</span></div>
+              <pre><code>var settings = new XmlReaderSettings();
+settings.DtdProcessing = DtdProcessing.Prohibit; // reject DTDs
+settings.XmlResolver = null;                     // no fetching
+var reader = XmlReader.Create(stream, settings);</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>DtdProcessing.Parse</code> or a non-null <code>XmlResolver</code> (especially <code>XmlUrlResolver</code>). <code>Prohibit</code> plus <code>XmlResolver = null</code> is the safe pair. Watch legacy <code>XmlDocument</code> too — set its <code>XmlResolver</code> to <code>null</code> before <code>Load()</code>.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>XXE review is a <strong>configuration hunt</strong>, not a taint hunt: find every XML parser, then confirm each one has doctype/entity resolution turned off. Untrusted input reaching a hardened parser is safe; a pristine parser reaching <em>any</em> parse of external data is the bug.</p>
+
+          <h4>1. Inventory the parsers</h4>
+          <p>Grep for the parser factories and reader constructors across your stack, then read each hit's configuration:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code>rg -n "DocumentBuilderFactory|SAXParserFactory|XMLInputFactory|TransformerFactory|SAXReader|XMLParser\(|etree\.(parse|fromstring)|xml\.(dom|sax)|XmlReader\.Create|new XmlDocument|libxml_|simplexml_load" \
+  --type-add 'code:*.{java,kt,py,cs,php,rb,go}' -tcode</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <p>For each parser, the verdict comes from its settings, not its inputs:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Factory with no hardening</td><td><code>DocumentBuilderFactory.newInstance()</code> then <code>.parse()</code></td><td class="diff-advanced">Vulnerable</td></tr>
+                <tr><td>Doctypes disallowed</td><td><code>disallow-doctype-decl=true</code></td><td class="diff-intro">Safe</td></tr>
+                <tr><td>Resolver present</td><td><code>XmlResolver = new XmlUrlResolver()</code></td><td class="diff-advanced">Vulnerable (fetches URLs)</td></tr>
+                <tr><td>Entities off</td><td><code>resolve_entities=False</code>, <code>XmlResolver=null</code></td><td class="diff-intro">Safe</td></tr>
+                <tr><td>Hardened library</td><td><code>defusedxml</code>, <code>OWASP ESAPI</code> encoder</td><td class="diff-intro">Safe by default</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the pattern as a Semgrep rule</h4>
+          <p>Semgrep ships a maintained <code>p/xxe</code> ruleset, but you can pin the exact Java sink so it fires on every PR that builds a factory without disabling doctypes:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">java-xxe.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: java-dbf-missing-doctype-guard
+    languages: [java]
+    severity: ERROR
+    message: &gt;
+      DocumentBuilderFactory used without disabling DOCTYPE
+      declarations. Set disallow-doctype-decl=true to stop XXE.
+    patterns:
+      - pattern: |
+          $F = DocumentBuilderFactory.newInstance();
+          ...
+          $F.newDocumentBuilder();
+      - pattern-not: |
+          $F.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+          ...</code></pre>
+          </div>
+          <p>See <a href="semgrep.html">Writing Semgrep Rules</a> to tune the <code>pattern-not</code> guards for the other safe feature combinations your codebase uses.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Disallow doctypes.</strong> A document with no DTD can declare no entities, so the strongest fix is to reject DTDs outright: <code>disallow-doctype-decl=true</code> (Java), <code>DtdProcessing.Prohibit</code> (.NET), <code>load_dtd=False</code> + <code>resolve_entities=False</code> (lxml). Do this whenever your app does not legitimately need DTDs — which is nearly always.</li>
+            <li><strong>Kill the resolver.</strong> Where a DTD must be allowed, set the external resolver to null / no-network so <code>SYSTEM</code> identifiers cannot fetch <code>file://</code> or <code>http://</code>. Disable external general <em>and</em> parameter entities, and disable XInclude.</li>
+            <li><strong>Use a hardened library.</strong> Python's <code>defusedxml</code>, and safe wrappers in other stacks, ship these settings by default. Adopting one removes the chance that a new parser is added later without the flags.</li>
+            <li><strong>Defense in depth.</strong> Cap entity expansion and document size to blunt billion-laughs. Run the parsing service with least privilege and restrict its egress so a resolved URL cannot reach cloud metadata or internal hosts — the same control that limits <a href="ssrf.html">SSRF</a>. And remember XXE can read files the same way <a href="path-traversal.html">Path Traversal</a> does; least file-system privilege caps both.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We block <code>&lt;!DOCTYPE</code> with a regex" is not a fix</div>
+            Filtering the raw XML string for <code>DOCTYPE</code> or <code>ENTITY</code> is bypassed by encoding tricks (UTF-16, byte-order marks, whitespace), and it misses the parameter-entity and external-DTD variants used for blind exfiltration. Equally, <em>only</em> setting <code>no_network=True</code> in lxml still allows local <code>file://</code> reads. Configure the parser itself to reject DTDs or entities — do not try to sanitize XML text before it reaches the parser.
+          </div>
+          <div class="callout warn">
+            <div class="callout-title">XXE hides in file formats</div>
+            DOCX, XLSX, SVG, RSS/Atom, SOAP, and SAML are all XML underneath. An "image upload" or "spreadsheet import" feature is an XML parse. Harden the parser behind every one of them, not just the endpoints that obviously accept XML.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>XXE is catalogued as <a href="https://cwe.mitre.org/data/definitions/611.html" target="_blank" rel="noopener">CWE-611 (Improper Restriction of XML External Entity Reference)</a>, with the denial-of-service variant tracked as <a href="https://cwe.mitre.org/data/definitions/776.html" target="_blank" rel="noopener">CWE-776 (Improper Restriction of Recursive Entity References / "Billion Laughs")</a>. It falls under OWASP's <strong>A05:2021 – Security Misconfiguration</strong> (in the 2017 Top 10 it had its own category, A4 – XML External Entities).</p>
+          <ul>
+            <li>XXE was a workhorse of <strong>SAML single sign-on</strong> attacks: SAML assertions are signed XML, and several identity libraries parsed them with default settings, opening file-read and SSRF paths during authentication before parsers were hardened across the ecosystem.</li>
+            <li>Because so many document formats are XML, XXE has surfaced repeatedly in <strong>office-document and image parsers</strong> — the vulnerable code is a shared XML library, so a single default-configured parser exposes every feature that reaches it.</li>
+            <li>In cloud environments the payoff is often <strong>SSRF to the metadata endpoint</strong> (<code>169.254.169.254</code>): an external entity pointed there can retrieve temporary credentials, turning a file-read bug into account compromise.</li>
+          </ul>
+          <p>The reason XXE persisted for years is the same reason it is easy to fix once seen: the vulnerable state is the <em>default</em>, and the secure state is one deliberate flag.</p>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>An endpoint parses XML but never reflects any field back to the user. Is it safe from XXE?</summary>
+            <div class="answer">No. That only rules out the simplest in-band file read. Attackers use <em>out-of-band</em> (blind) XXE: a parameter entity that loads an external DTD from a server they control, which in turn defines an entity that exfiltrates a local file's contents into a URL the attacker's server logs. No reflection is needed. The parser must still be hardened.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why is <code>disallow-doctype-decl=true</code> a stronger fix than disabling only external entities?</summary>
+            <div class="answer">All entity declarations — general, parameter, external, and recursive — live inside the DTD (the <code>&lt;!DOCTYPE ...&gt;</code> block). If the parser rejects any document that contains a DTD, there is nowhere to declare an entity at all, so file reads, SSRF, and billion-laughs are all impossible at once. Disabling external entities alone still leaves the recursive-expansion DoS on the table.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your app only accepts image uploads, not XML. Can XXE still apply?</summary>
+            <div class="answer">Yes, if it accepts SVG — SVG is XML, and an SVG can carry a DTD with external entities. The same is true for DOCX/XLSX (zipped XML), RSS feeds, and SAML. "We don't take XML" is only true if none of your accepted formats are XML under the hood. Harden the parser behind every format that is.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every XML parser factory/reader (<code>DocumentBuilderFactory</code>, <code>SAXParserFactory</code>, <code>XmlReader</code>, <code>lxml.etree.XMLParser</code>, PHP <code>libxml</code>) has been inventoried.</span></li>
+            <li><span>Each parser disallows DTD declarations where possible (<code>disallow-doctype-decl=true</code> / <code>DtdProcessing.Prohibit</code> / <code>load_dtd=False</code>).</span></li>
+            <li><span>External general and parameter entities are disabled, and the external resolver is null / no-network so <code>SYSTEM</code> URLs cannot be fetched.</span></li>
+            <li><span>XInclude and entity expansion are disabled; document size and expansion limits are set to blunt billion-laughs.</span></li>
+            <li><span>Parsers behind non-obvious XML formats (SVG, DOCX/XLSX, SAML, RSS, SOAP) are hardened too, not just explicit XML endpoints.</span></li>
+            <li><span>No "fix" relies on regex/string filtering of the raw XML before parsing.</span></li>
+            <li><span>Where available, a hardened library (e.g. <code>defusedxml</code>) is used so new parsers inherit safe defaults.</span></li>
+            <li><span>The parsing service runs with least file-system privilege and restricted egress to cap file-read and SSRF blast radius.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>XXE is a <strong>parser-configuration</strong> bug: the DTD's external-entity feature reads files and fetches URLs, and the vulnerable state is the default.</li>
+            <li>The universal tell is an <strong>XML parser built without disabling doctypes/entities</strong>; the universal fix is <strong>disallow doctypes</strong> (or null the resolver where DTDs are required).</li>
+            <li>XXE reaches beyond file reads into <strong>SSRF, blind out-of-band exfiltration, and denial of service</strong> via recursive entities.</li>
+            <li>Many "non-XML" features (SVG, DOCX, SAML) parse XML — harden the parser behind each one, and prefer a safe-by-default library.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/611.html" target="_blank" rel="noopener">CWE-611</a> · <a href="https://cwe.mitre.org/data/definitions/776.html" target="_blank" rel="noopener">CWE-776</a> · <a href="https://owasp.org/Top10/A05_2021-Security_Misconfiguration/" target="_blank" rel="noopener">OWASP A05:2021</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/XML_External_Entity_Prevention_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP XXE Prevention Cheat Sheet</a> · <a href="https://pypi.org/project/defusedxml/" target="_blank" rel="noopener">defusedxml</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

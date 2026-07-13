@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Fault Injection Basics — Sentinel</title>
+  <meta name="description" content="Deliberately glitching a chip to skip a security check or corrupt a computation, and how to write firmware that survives it." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f472b6' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="fault-injection">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Fault Injection Basics</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Fault injection is the physical answer to <code>if (authenticated)</code>.</strong> Instead of finding a software bug, the attacker briefly pushes the chip outside its safe operating envelope — a dip in voltage, a stretched clock edge, an electromagnetic pulse — timed to the instant a security check executes. The processor skips an instruction, mis-reads a comparison, or corrupts a value. A single glitched instruction can turn "signature invalid" into "boot the image." You cannot patch physics, but you <em>can</em> write firmware that refuses to trust one instruction with a security decision.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>A CPU is a physical machine. Every instruction needs a stable supply voltage and a clock edge that arrives after the logic has settled. Break one of those assumptions for a few nanoseconds and the hardware does something undefined: a flip-flop latches the wrong value, an instruction fetch returns garbage that decodes as a <code>NOP</code>, or the program counter jumps.</p>
+          <p>An attacker with physical access exploits this deliberately. The common techniques:</p>
+          <ul>
+            <li><strong>Voltage glitching</strong> — briefly drop (or spike) the core supply so one instruction executes incorrectly.</li>
+            <li><strong>Clock glitching</strong> — inject an extra-fast clock edge so the pipeline advances before logic settles, effectively skipping the instruction.</li>
+            <li><strong>Electromagnetic (EM) and optical (laser) injection</strong> — couple energy into a specific region of the die to flip bits without a wired connection.</li>
+          </ul>
+          <p>The goal is almost always one of two things: <strong>skip a check</strong> (bypass a comparison, an early <code>return</code>, or a branch) or <strong>corrupt a computation</strong> (turn a valid-looking value into an attacker-useful one, or break out of a loop early). Consider the instruction that a secure bootloader spends its life on:</p>
+          <div class="code" data-lang="c">
+            <div class="code-bar"><span class="lang">c</span></div>
+            <pre><code>if (verify_signature(image) != OK)
+    reject();          // &lt;-- glitch the branch here, and reject() never runs</code></pre>
+          </div>
+          <p>If the glitch lands on the compare-and-branch, the CPU falls through to whatever comes next — usually "run the image." The attacker never forges a signature. They only make one instruction misbehave at the right microsecond, found by sweeping glitch timing until the device boots unsigned code.</p>
+          <div class="callout note">
+            <div class="callout-title">The trust boundary is the instruction stream</div>
+            In web bugs the trust boundary is between data and code. Here it is between <em>the code you wrote</em> and <em>the code that actually executed</em>. Fault injection breaks the assumption every programmer makes for free — that instructions run exactly once, in order, correctly. See <a href="side-channels.html">Side Channels</a> for the sibling attack that <em>reads</em> secrets instead of <em>changing</em> execution.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>You cannot stop a glitch, but you can make one skipped instruction insufficient to win. The defensive pattern is the same every time: <strong>a security decision must survive the loss of any single instruction.</strong> Train your eye on the single point of failure.</p>
+
+          <h3>1. A boolean gate that one glitch defeats</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">boot.c</span><span class="lang">c</span></div>
+              <pre><code>if (verify_signature(img) == OK) {
+    run(img);
+} else {
+    halt();          // one skipped branch == boot anything
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">boot.c</span><span class="lang">c</span></div>
+              <pre><code>volatile int r1 = verify_signature(img);
+volatile int r2 = verify_signature(img);   // redundant, independent
+if (r1 == OK &amp;&amp; r2 == OK &amp;&amp; r1 == r2) {
+    rand_delay();                          // desync the attacker
+    if (verify_signature(img) != OK) halt(); // triple-check default-deny
+    run(img);
+}
+halt();                                    // fall-through must be fatal</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a security decision that hinges on a <em>single</em> comparison or branch, with a benign fall-through. If skipping one instruction leads to the "allow" path, it is glitchable. Harden it with redundant independent checks, a default-deny fall-through, and a fatal <code>halt()</code> that a glitch cannot conveniently land on.</p></div>
+
+          <h3>2. Magic-boolean checks: <code>== true</code> is worse than it looks</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">auth.c</span><span class="lang">c</span></div>
+              <pre><code>bool authed = check_pin(entered);
+if (authed) {              // any non-zero glitched value passes
+    unlock();
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">auth.c</span><span class="lang">c</span></div>
+              <pre><code>// use sparse constants, not 0/1: a random bit-flip won't hit them
+#define PASS 0xA5A5C3C3u
+#define FAIL 0x5A5A3C3Cu
+uint32_t s = check_pin(entered);   // returns PASS or FAIL
+if (s == PASS &amp;&amp; s != FAIL) {
+    unlock();
+} else {
+    lockout();
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a security state stored as <code>bool</code> or <code>0/1</code>. A corrupted register is far more likely to be "non-zero" than to equal a specific sparse constant like <code>0xA5A5C3C3</code>. Represent go/no-go with two complementary magic values and test for the pass value explicitly, not just "truthy."</p></div>
+
+          <h3>3. A loop a glitch can cut short</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">wipe.c</span><span class="lang">c</span></div>
+              <pre><code>// zeroize the key on tamper
+for (i = 0; i &lt; KEY_LEN; i++) {
+    key[i] = 0;        // glitch the counter -&gt; loop exits early, key survives
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">wipe.c</span><span class="lang">c</span></div>
+              <pre><code>for (i = 0; i &lt; KEY_LEN; i++) {
+    key[i] = 0;
+}
+// verify the loop actually ran to completion
+if (i != KEY_LEN) fault_handler();
+for (i = 0; i &lt; KEY_LEN; i++)
+    if (key[i] != 0) fault_handler();   // confirm the effect, not the count</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a security-critical loop (key wipe, memory compare, firmware copy) whose completion is assumed rather than checked. After the loop, assert that the counter reached its terminal value <em>and</em> that the intended effect actually happened.</p></div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Fault-injection review is not a taint hunt — no untrusted <em>data</em> is involved. It is a search for <strong>single points of failure in security-critical control flow</strong>: places where one skipped or corrupted instruction flips a decision. Scope the review to the firmware that makes trust decisions (boot verification, secure-element auth, key handling, debug-lock, lifecycle state).</p>
+
+          <h4>1. Inventory the decision sinks</h4>
+          <p>Grep the security-critical code for the single-branch gates and the loops that guard secrets:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># single-comparison security gates + assumed-complete loops
+rg -n "verify|authenticate|check_|_ok|is_valid|secure|unlock|jtag|debug_lock" \
+   --type c -g '!*test*' | rg -i "if\s*\(|return|memcmp|for\s*\("</code></pre>
+          </div>
+          <p>Read each hit and ask one question: <em>if this instruction were skipped, or its result forced to a random value, what happens?</em> If the answer is "the device unlocks, boots, or stays authenticated," it is a finding.</p>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Single-branch security gate</td><td><code>if (ok) unlock();</code></td><td class="diff-advanced">Glitchable</td></tr>
+                <tr><td>Boolean / 0-1 trust flag</td><td><code>bool authed</code></td><td class="diff-advanced">Weak — use sparse constants</td></tr>
+                <tr><td><code>memcmp</code> for secrets</td><td><code>if (memcmp(a,b,n)==0)</code></td><td class="diff-core">Early-exit; skippable and non-constant-time</td></tr>
+                <tr><td>Loop with assumed completion</td><td><code>for(...) key[i]=0;</code></td><td class="diff-core">Verify the terminal count</td></tr>
+                <tr><td>Redundant + default-deny + flow-check</td><td>double verify, fatal fall-through</td><td class="diff-intro">Hardened</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the pattern as a Semgrep rule</h4>
+          <p>You cannot detect a glitch statically, but you <em>can</em> flag the un-hardened shapes so a reviewer inspects every one:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">fi-single-gate.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: c-fault-single-security-branch
+    languages: [c]
+    severity: WARNING
+    message: &gt;
+      Security decision gated on a single comparison. A fault-injection
+      glitch that skips this branch bypasses the check. Use redundant,
+      independent checks with a default-deny fall-through.
+    patterns:
+      - pattern: |
+          if (verify_signature(...) == $OK) { ... }
+      - pattern-not-inside: |
+          verify_signature(...);
+          verify_signature(...);
+          ...</code></pre>
+          </div>
+          <p>The high-confidence path is dynamic: a bench with a <strong>ChipWhisperer</strong> sweeps glitch offset and width against the running device and reports which timings bypass the check. Static review finds the candidates; the glitch bench proves them. See <a href="side-channels.html">Side Channels</a> for the same tool used to <em>read</em> keys.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Redundancy.</strong> Perform every critical check two or three times via independent code paths. One glitch skips one check; make winning require several precisely-timed skips.</li>
+            <li><strong>Default-deny fall-through.</strong> Structure code so that "do nothing" means "stay locked." The dangerous shape is when falling through the check lands on the allow path. Put a fatal <code>halt()</code>/reset after the guarded action so a skipped branch dead-ends.</li>
+            <li><strong>Sparse constants, not booleans.</strong> Represent go/no-go with complementary magic values (e.g. <code>0xA5A5C3C3</code> / <code>0x5A5A3C3C</code>). A random corrupted register almost never equals your pass constant.</li>
+            <li><strong>Control-flow integrity.</strong> Increment a flow counter at each mandatory step and assert its expected value before acting. A glitch that skips a stage leaves the counter wrong.</li>
+            <li><strong>Random delays and detectors.</strong> Randomized timing forces the attacker to re-find the glitch window every run; on-chip voltage/clock/temperature sensors trap out-of-range conditions and reset. Prefer hardware secure elements that implement these countermeasures in silicon. See <a href="secure-boot.html">The Secure-Boot Chain</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We check the signature, so we're fine" is not a countermeasure</div>
+            A correct cryptographic check gives you <em>zero</em> fault-injection resistance if the result funnels through one branch. The attacker never touches your crypto; they skip the instruction that acts on its result. Verifying the signature and then hardening the branch that consumes it are two separate jobs — doing only the first is the most common firmware mistake in this class.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Fault injection is catalogued as <a href="https://cwe.mitre.org/data/definitions/1247.html" target="_blank" rel="noopener">CWE-1247</a> (Improper Protection Against Voltage and Clock Glitches), part of MITRE's hardware-design weakness set. It has no OWASP Top 10 entry — it is a physical-access, embedded-systems attack, outside the web-application scope OWASP covers.</p>
+          <ul>
+            <li>Voltage and clock glitching are the workhorse techniques of the game-console and set-top-box modding scene: bypassing secure boot to run unsigned code has repeatedly been achieved by glitching the verification step rather than breaking the signature math.</li>
+            <li>The open-source <strong>ChipWhisperer</strong> platform brought glitching from specialist labs to a hobbyist bench — it automates sweeping glitch timing and width until a target skips a check, which is exactly why redundant checks now appear in serious bootloaders.</li>
+            <li>Fault injection is often combined with <a href="side-channels.html">side-channel</a> analysis: leak the timing of the check with power analysis, then glitch precisely at that moment.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why is <code>if (authed) unlock();</code> considered vulnerable even when <code>check_pin()</code> is cryptographically sound?</summary>
+            <div class="answer">Because fault injection does not attack the PIN check — it attacks the branch that consumes the result. A glitch on the compare-and-branch can make the CPU take the <code>unlock()</code> path regardless of what <code>authed</code> holds, or corrupt <code>authed</code> to a non-zero value. The cryptography is irrelevant if a single skipped instruction reaches the allow path. Harden the decision itself: redundant checks, sparse constants, default-deny fall-through.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why prefer sparse magic constants like <code>0xA5A5C3C3</code> over a plain <code>bool</code> for a trust flag?</summary>
+            <div class="answer">A glitch corrupts a value into something roughly random. A <code>bool</code> passes any check for "truthy" if it becomes almost any non-zero value — a very likely outcome of corruption. A specific sparse constant with a balanced bit pattern is astronomically unlikely to appear by accident, so testing <code>s == PASS</code> (and <code>s != FAIL</code>) turns a random corruption into a rejection instead of a bypass.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your bootloader verifies the image and only then copies it to RAM in a loop. What extra check does fault resistance demand?</summary>
+            <div class="answer">Verify that the loop actually completed. A glitch on the loop counter can exit early, so after the loop assert that the index reached its terminal value (<code>i == LEN</code>) and, where feasible, confirm the intended effect happened (e.g. the copied/zeroed region matches expectation). Never assume a loop ran to completion just because control returned from it.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every security-critical decision (boot verify, auth, debug-lock, key wipe) has been inventoried and asked "what if this instruction is skipped?"</span></li>
+            <li><span>No trust decision hinges on a single comparison or branch — critical checks are redundant and independent.</span></li>
+            <li><span>Fall-through and default states are deny/locked; the "allow" path is never what happens when a branch is skipped.</span></li>
+            <li><span>Trust flags use sparse complementary constants, not <code>bool</code> / <code>0</code> / <code>1</code>.</span></li>
+            <li><span>Security-critical loops assert they ran to their terminal count and verify the intended effect.</span></li>
+            <li><span>A control-flow counter (or equivalent) confirms mandatory steps executed in order before acting.</span></li>
+            <li><span>Random delays, glitch/voltage detectors, or a hardware secure element back up the software countermeasures.</span></li>
+            <li><span>Candidate gates were validated on a glitch bench (e.g. ChipWhisperer), not just by reading code.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Fault injection breaks the assumption that instructions run once, in order, correctly — it skips or corrupts execution with voltage, clock, EM, or laser glitches.</li>
+            <li>The attacker targets the <strong>branch that acts on a result</strong>, not the cryptography — a sound signature check with a single-branch gate is still glitchable.</li>
+            <li>The universal defense is to make one skipped instruction insufficient: <strong>redundant checks, default-deny fall-through, sparse constants, verified loops, and flow integrity</strong>.</li>
+            <li>Static review finds the single-point-of-failure shapes; a glitch bench like ChipWhisperer proves which ones actually break.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/1247.html" target="_blank" rel="noopener">CWE-1247</a> · <a href="https://cwe.mitre.org/data/definitions/1332.html" target="_blank" rel="noopener">CWE-1332 (instruction skip)</a> · <a href="https://chipwhisperer.readthedocs.io/" target="_blank" rel="noopener">ChipWhisperer docs</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

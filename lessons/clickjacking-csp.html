@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Clickjacking &amp; Content Security Policy — Sentinel</title>
+  <meta name="description" content="Framing protection stops clickjacking; a good Content Security Policy is defense-in-depth against injection. How to write both without breaking the app." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f2545b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="clickjacking-csp">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Clickjacking &amp; Content Security Policy</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Two response headers carry a lot of weight.</strong> One decides whether other sites may load your pages in a frame — get it wrong and an attacker overlays your real UI under a decoy and steals clicks (<em>clickjacking</em>). The other, Content-Security-Policy, tells the browser which sources of script, style, and framing to trust — a second wall that blunts injection even when a bug slips through. Neither is a substitute for fixing bugs; both are cheap, high-value defense you set once and verify in review.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Start with the browser's default: any page may load almost any other page inside an <code>&lt;iframe&gt;</code>. That default is the raw material for a <strong>UI redress</strong> attack. The attacker builds a page they control, loads <em>your</em> real, logged-in page in an iframe on top of it, and makes that iframe transparent. Underneath, they draw a decoy — "You won a prize, click here." The victim's click lands on your real button (Transfer, Delete, Authorize) that they cannot see. The victim's own cookies ride along, so the action is fully authenticated. Nothing on your site was "hacked"; its UI was borrowed and re-dressed.</p>
+          <p>The defense is to tell the browser who, if anyone, may frame you. Two headers do that:</p>
+          <div class="code" data-lang="http">
+            <div class="code-bar"><span class="lang">http</span></div>
+            <pre><code>Content-Security-Policy: frame-ancestors 'none';
+X-Frame-Options: DENY</code></pre>
+          </div>
+          <p><code>frame-ancestors</code> is the modern control (part of CSP); <code>X-Frame-Options</code> is the older header that every browser still honors. <code>frame-ancestors 'none'</code> forbids all framing; <code>'self'</code> allows only your own origin; a list of origins allows exactly those. When a browser is told not to frame, it refuses to render the iframe at all — the overlay never forms.</p>
+          <p>Content Security Policy is the bigger idea behind that one directive. A CSP is an allow-list, delivered as a header, of where each kind of resource may come from. <code>script-src 'self'</code> means "only run JavaScript served from my own origin." If an attacker injects <code>&lt;script src="https://evil.example/x.js"&gt;</code> through a <a href="xss.html">cross-site scripting</a> hole, the browser sees that <code>evil.example</code> is not on the script allow-list and refuses to load it. The injection bug is still there — CSP just denied it a payload delivery route.</p>
+          <div class="callout note">
+            <div class="callout-title">This is a trust-boundary control, enforced by the browser</div>
+            Both headers move a decision from your server code to the user's browser: <em>who may embed me</em> and <em>what may run inside me</em>. Because the browser enforces it, the control holds even on paths your server code forgot to guard. It is defense-in-depth, not the primary fix — see <a href="trust-boundaries.html">Trust Boundaries</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>These headers live in your framework config or a proxy, not scattered through handlers. The tell in every language is the same: <strong>no framing header set, or a CSP so loose it protects nothing.</strong></p>
+
+          <h3>Express (Node.js) — missing framing protection</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">app.js</span><span class="lang">javascript</span></div>
+              <pre><code>const app = express();
+// Renders the account transfer page. No framing
+// header anywhere, so any site can iframe it.
+app.get("/transfer", requireLogin, (req, res) =&gt; {
+  res.render("transfer");
+});</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">app.js</span><span class="lang">javascript</span></div>
+              <pre><code>const app = express();
+app.use((req, res, next) =&gt; {
+  res.setHeader("Content-Security-Policy",
+    "frame-ancestors 'none'");
+  res.setHeader("X-Frame-Options", "DENY");
+  next();
+});
+app.get("/transfer", requireLogin, (req, res) =&gt; {
+  res.render("transfer");
+});</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a sensitive, state-changing page with no <code>frame-ancestors</code> and no <code>X-Frame-Options</code> on its response. Grep the app for either header; if neither is set globally, every page is frameable by default. Set it once in middleware, not per route.</div>
+
+          <h3>Content-Security-Policy — a policy that protects nothing</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">headers.py</span><span class="lang">python</span></div>
+              <pre><code># 'unsafe-inline' lets ANY injected inline &lt;script&gt;
+# run, and the wildcard trusts every origin.
+CSP = (
+    "default-src *; "
+    "script-src * 'unsafe-inline' 'unsafe-eval'"
+)
+resp.headers["Content-Security-Policy"] = CSP</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">headers.py</span><span class="lang">python</span></div>
+              <pre><code># Per-response nonce; only tagged scripts run.
+nonce = secrets.token_urlsafe(16)
+CSP = (
+    "default-src 'self'; "
+    f"script-src 'self' 'nonce-{nonce}'; "
+    "object-src 'none'; base-uri 'none'; "
+    "frame-ancestors 'none'"
+)
+resp.headers["Content-Security-Policy"] = CSP
+# templates emit: &lt;script nonce="{{nonce}}"&gt;</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>'unsafe-inline'</code> or <code>'unsafe-eval'</code> in <code>script-src</code>, or a <code>*</code> wildcard source. <code>'unsafe-inline'</code> re-permits exactly the injected inline scripts CSP exists to block — it neutralizes the whole policy. A real policy uses a per-request <code>nonce</code> or a hash, plus <code>object-src 'none'</code> and <code>base-uri 'none'</code>.</div>
+
+          <h3>Meta tag instead of a header</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">index.html</span><span class="lang">html</span></div>
+              <pre><code>&lt;!-- frame-ancestors is IGNORED in a meta tag,
+     and X-Frame-Options never worked as meta --&gt;
+&lt;meta http-equiv="Content-Security-Policy"
+      content="frame-ancestors 'none'"&gt;</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">nginx.conf</span><span class="lang">nginx</span></div>
+              <pre><code># Framing must be decided by a real HTTP header.
+add_header Content-Security-Policy
+  "frame-ancestors 'none'" always;
+add_header X-Frame-Options "DENY" always;</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> framing or navigation directives (<code>frame-ancestors</code>, <code>sandbox</code>) delivered via <code>&lt;meta http-equiv&gt;</code>. Browsers ignore those in meta tags — they only take effect as a real response header. If clickjacking protection lives in HTML, it does not exist.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>This is a <strong>header-presence review</strong>, not a taint hunt. You are checking that the right header is set, everywhere, with a value that actually means something.</p>
+
+          <h4>1. Inventory where headers are set</h4>
+          <p>Find every place framing and CSP are configured, then confirm coverage is global rather than per route:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code>rg -n -i "frame-ancestors|x-frame-options|content-security-policy|frameguard|helmet\(" \
+   --type-add 'web:*.{js,ts,py,rb,go,java,php,conf,yaml,yml}' -tweb</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>No framing header at all</td><td>neither <code>frame-ancestors</code> nor <code>X-Frame-Options</code></td><td class="diff-advanced">Clickjackable</td></tr>
+                <tr><td>Framing set globally</td><td><code>frame-ancestors 'none'</code> in middleware</td><td class="diff-intro">Good</td></tr>
+                <tr><td>CSP with <code>'unsafe-inline'</code></td><td><code>script-src 'self' 'unsafe-inline'</code></td><td class="diff-advanced">Script rule is void</td></tr>
+                <tr><td>Wildcard source</td><td><code>script-src *</code> / <code>default-src *</code></td><td class="diff-advanced">Trusts everyone</td></tr>
+                <tr><td>Header only via <code>&lt;meta&gt;</code></td><td><code>http-equiv</code> framing</td><td class="diff-core">Framing directive ignored</td></tr>
+                <tr><td>Nonce/hash based CSP</td><td><code>script-src 'self' 'nonce-…'</code></td><td class="diff-intro">Strong</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Test the deployed policy with a tool</h4>
+          <p>Static grep proves a header is emitted; a scanner proves it is <em>effective</em>. Paste the deployed value into Google's <strong>CSP Evaluator</strong>, or check it from the shell:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">check-headers.sh</span><span class="lang">bash</span></div>
+            <pre><code># See exactly what the server sends for a URL
+curl -sSI https://app.example.com/transfer \
+  | grep -i -E "content-security-policy|x-frame-options"
+
+# Fail if framing protection is absent (CI gate)
+h=$(curl -sSI https://app.example.com/transfer)
+echo "$h" | grep -qi "frame-ancestors\|x-frame-options" \
+  || { echo "MISSING framing protection"; exit 1; }</code></pre>
+          </div>
+          <p>Feed the CSP string to CSP Evaluator to catch <code>'unsafe-inline'</code>, wildcards, and missing <code>object-src</code>/<code>base-uri</code> that a human skims past.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Set framing protection globally.</strong> Send <code>Content-Security-Policy: frame-ancestors 'none'</code> (or <code>'self'</code> if you legitimately frame yourself) on every response, plus <code>X-Frame-Options: DENY</code> for older browsers. Do it in one place — middleware or a reverse proxy — so no route is missed.</li>
+            <li><strong>Build a CSP from a default-deny base.</strong> Start with <code>default-src 'self'</code>, then open only what the app needs. Add <code>object-src 'none'</code> and <code>base-uri 'none'</code> — cheap directives that close common bypasses.</li>
+            <li><strong>Allow scripts by nonce or hash, never <code>'unsafe-inline'</code>.</strong> Generate a fresh nonce per response, put it on every legitimate <code>&lt;script&gt;</code>, and reference it in <code>script-src</code>. Injected inline scripts have no nonce, so they do not run.</li>
+            <li><strong>Roll out with report-only first.</strong> Ship <code>Content-Security-Policy-Report-Only</code> with a reporting endpoint, watch what would have broken, fix those sources, then switch to the enforcing header. This avoids breaking the app on day one.</li>
+            <li><strong>Remember CSP is depth, not the cure.</strong> It reduces the impact of <a href="xss.html">XSS</a>; it does not fix it. Escape output and validate input regardless.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">Two "fixes" that quietly do nothing</div>
+            <strong>Adding <code>'unsafe-inline'</code> "to make the site work"</strong> turns the script allow-list off — every injected inline script now executes, which is precisely the attack CSP was meant to stop. If inline scripts break, add a nonce, don't add <code>'unsafe-inline'</code>. Separately, <strong>frame-busting JavaScript</strong> (<code>if (top !== self) top.location = self.location</code>) is not a substitute for the headers: a framing page can neutralize it with the <code>sandbox</code> attribute, and it fails entirely if the attacker suppresses script. The framing header is enforced by the browser before any of your script runs.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Clickjacking is catalogued as <a href="https://cwe.mitre.org/data/definitions/1021.html" target="_blank" rel="noopener">CWE-1021 — Improper Restriction of Rendered UI Layers or Frames</a>, and missing security headers fall under OWASP's <strong>A05:2021 – Security Misconfiguration</strong>. Both are common precisely because the insecure state is the <em>default</em>: a fresh app frames and runs inline script freely until you tell the browser otherwise.</p>
+          <ul>
+            <li><strong>Likejacking</strong> was a widespread early clickjacking family: transparent Facebook "Like" buttons overlaid on decoy content caused users to like or share pages they never saw. It drove Facebook and others to adopt framing headers and pushed <code>X-Frame-Options</code> into mainstream use around 2010–2011.</li>
+            <li>Researcher demonstrations against routers and account-settings pages (for example, one-click actions on admin consoles that lacked framing protection) are a recurring class in bug-bounty programs — the archetype is a sensitive state-changing page with no <code>frame-ancestors</code>.</li>
+            <li>CSP's payoff shows up in reverse: sites that adopted a strict, nonce-based policy have repeatedly reported that reflected-XSS attempts were blocked at the browser even where an output-encoding bug existed. The policy did not fix the bug; it denied the exploit its script.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why does <code>frame-ancestors 'none'</code> stop clickjacking when a hidden iframe seems like a client-side trick?</summary>
+            <div class="answer">The browser reads the header on <em>your</em> response before it will render your page inside anyone's frame. If framing is denied, the iframe never paints, so there is no invisible layer to overlay a decoy under. The control runs in the victim's browser, ahead of any attacker script, which is why it beats client-side frame-busting code that the attacker can suppress.</div>
+          </details>
+          <details class="quiz">
+            <summary>A team adds a CSP but includes <code>script-src 'self' 'unsafe-inline'</code>. What protection remains against XSS?</summary>
+            <div class="answer">Essentially none from the script rule. <code>'unsafe-inline'</code> re-permits inline scripts, which is exactly what an injected <code>&lt;script&gt;…&lt;/script&gt;</code> payload is. The policy looks present in review but blocks nothing it was meant to block. Use a per-response nonce or hash instead so only your own tagged scripts run.</div>
+          </details>
+          <details class="quiz">
+            <summary>Is <code>&lt;meta http-equiv="Content-Security-Policy" content="frame-ancestors 'none'"&gt;</code> enough to prevent framing?</summary>
+            <div class="answer">No. <code>frame-ancestors</code> (and framing controls generally) only take effect as a real HTTP response header — browsers ignore them in a meta tag. The page stays fully frameable. Set the policy at the server or proxy layer.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your app is a pure JSON API with no HTML pages. Do you still need these headers?</summary>
+            <div class="answer">Framing protection matters little for a page that renders nothing, but the misconfiguration mindset still applies: set restrictive defaults, and remember that <a href="cors.html">CORS</a>, not CSP, governs which origins may <em>read</em> your API responses. Different header, different threat — don't conflate them.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every response sets <code>frame-ancestors</code> (<code>'none'</code> or <code>'self'</code>) plus <code>X-Frame-Options</code>, configured globally in middleware or a proxy — not per route.</span></li>
+            <li><span>Sensitive state-changing pages (transfer, delete, admin, settings) were spot-checked with <code>curl -I</code> for a framing header.</span></li>
+            <li><span>The CSP starts from <code>default-src 'self'</code> and opens only what the app needs, with <code>object-src 'none'</code> and <code>base-uri 'none'</code> set.</span></li>
+            <li><span><code>script-src</code> contains no <code>'unsafe-inline'</code>, no <code>'unsafe-eval'</code>, and no <code>*</code> wildcard; inline scripts use a per-response nonce or hash.</span></li>
+            <li><span>No framing/CSP directive is delivered only through a <code>&lt;meta http-equiv&gt;</code> tag.</span></li>
+            <li><span>The deployed policy was run through CSP Evaluator (or equivalent) and passed, not just visually skimmed.</span></li>
+            <li><span>CSP is treated as defense-in-depth: output encoding and input validation for <a href="xss.html">XSS</a> are still in place independently.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Clickjacking borrows your real UI under a decoy; <strong><code>frame-ancestors 'none'</code></strong> (plus <code>X-Frame-Options</code>) tells the browser to refuse the frame.</li>
+            <li>CSP is a browser-enforced allow-list of resource sources — <strong>defense-in-depth against injection</strong>, not a replacement for fixing it.</li>
+            <li>The two policy-killers to grep for are <strong><code>'unsafe-inline'</code></strong> and <strong>wildcard sources</strong>; a real CSP uses nonces or hashes.</li>
+            <li>Set these globally, deliver them as real headers (never <code>&lt;meta&gt;</code> for framing), and roll CSP out in <strong>report-only</strong> mode first.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/1021.html" target="_blank" rel="noopener">CWE-1021</a> · <a href="https://owasp.org/Top10/A05_2021-Security_Misconfiguration/" target="_blank" rel="noopener">OWASP A05:2021</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Clickjacking_Defense_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Clickjacking Defense Cheat Sheet</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Content_Security_Policy_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP CSP Cheat Sheet</a> · <a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Security-Policy" target="_blank" rel="noopener">MDN: Content-Security-Policy</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

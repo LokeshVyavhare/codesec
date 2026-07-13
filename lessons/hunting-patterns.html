@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Grep/Semgrep-Driven Hunting &amp; Dangerous-Function Inventories — Sentinel</title>
+  <meta name="description" content="Turn security intuition into repeatable searches: build a dangerous-function inventory and use ripgrep and Semgrep to surface candidate bugs fast." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%2334d399' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="hunting-patterns">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Grep/Semgrep-Driven Hunting &amp; Dangerous-Function Inventories</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>You cannot read every line of a large codebase, but you do not have to.</strong> Most serious bugs pass through a small set of <em>dangerous functions</em> — the sinks where data becomes code, a file, a query, or a command. Hunting is the discipline of listing those functions once, turning each into a grep, and reading only the hits. It converts a vague "this feels risky" into a repeatable query that finds the bug today and guards against it forever.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Every vulnerability class has a <strong>sink</strong>: the exact API call where untrusted data does damage. SQL injection needs <code>execute()</code>. Command injection needs <code>exec()</code>. Deserialization needs <code>pickle.loads()</code>. Path traversal needs <code>open()</code>. The list of dangerous functions for a given language and framework is finite and well-known — so the fastest way into an unfamiliar codebase is to inventory those sinks and read backwards from each one to see whether a <strong>source</strong> (request data, a file, a message) reaches it. That source → sink walk is the whole method; see <a href="taint-mapping.html">Taint Mapping</a> for the framing.</p>
+          <p>Hunting is the mechanical front half of that walk. Instead of reading files top to bottom, you ask the codebase a question and let it answer:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># "Where does this codebase run a shell?" — answered in one line
+rg -n --pcre2 '\b(system|popen|exec[lv]?|subprocess\.\w+|child_process\.\w+)\s*\(' </code></pre>
+          </div>
+          <p>The output is your worklist. A codebase with two million lines might have forty shell-invocation sites. You read those forty, not the two million. This is why senior reviewers look fast: they are not reading more, they are reading <em>less</em>, guided by an inventory built from experience.</p>
+          <div class="callout note">
+            <div class="callout-title">A dangerous function is not automatically a bug</div>
+            A grep hit is a <strong>candidate</strong>, not a finding. <code>exec()</code> called on a hard-coded string is fine; <code>exec()</code> called on a request parameter is a critical. Hunting produces the list; your eyes and the taint walk produce the verdict. The goal is a short, high-signal list — not zero hits and not ten thousand.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>These pairs are not one vulnerability — they are three <em>entries in an inventory</em>. Each shows a dangerous function, its safe replacement, and (in the tell) the exact string you grep to find it. Train your eye on the sink name.</p>
+
+          <h3>Python — <code>subprocess</code> with <code>shell=True</code></h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">backup.py</span><span class="lang">python</span></div>
+              <pre><code>import subprocess
+
+def archive(name):        # name from an API request
+    # shell=True parses the whole string with /bin/sh
+    subprocess.run(f"tar czf /backups/{name}.tgz /data",
+                   shell=True)</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">backup.py</span><span class="lang">python</span></div>
+              <pre><code>import subprocess
+
+def archive(name):
+    # argument vector, no shell — name is one opaque arg
+    subprocess.run(["tar", "czf",
+                    f"/backups/{name}.tgz", "/data"],
+                   shell=False)</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> grep for <code>shell=True</code> and <code>subprocess.</code>. The dangerous flag is the whole story — a string command plus <code>shell=True</code> means <code>/bin/sh</code> re-parses the input, so <code>name</code> = <code>x; rm -rf /</code> runs a second command. The list form with <code>shell=False</code> passes each element as one argument, never as syntax.</div>
+
+          <h3>Node.js — <code>child_process.exec</code></h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">convert.js</span><span class="lang">javascript</span></div>
+              <pre><code>const { exec } = require("child_process");
+
+app.post("/convert", (req, res) =&gt; {
+  const file = req.body.file;
+  // exec spawns a shell and interpolates the string
+  exec(`convert ${file} out.png`, (e) =&gt; res.end());
+});</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">convert.js</span><span class="lang">javascript</span></div>
+              <pre><code>const { execFile } = require("child_process");
+
+app.post("/convert", (req, res) =&gt; {
+  const file = req.body.file;
+  // execFile takes an arg array; no shell is involved
+  execFile("convert", [file, "out.png"], (e) =&gt; res.end());
+});</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> grep for <code>child_process</code>, <code>\.exec\(</code>, and backticks inside the call. In Node the sink family is <code>exec</code>/<code>execSync</code> (shell) versus <code>execFile</code>/<code>spawn</code> (no shell). Seeing <code>exec(</code> with a template literal is a five-second red flag; the fix swaps to the array-argument sibling.</div>
+
+          <h3>Java — reflective / expression sinks</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">Report.java</span><span class="lang">java</span></div>
+              <pre><code>// value comes from an HTTP parameter
+String expr = request.getParameter("filter");
+ExpressionParser p = new SpelExpressionParser();
+// SpEL evaluates arbitrary code
+Object out = p.parseExpression(expr).getValue(ctx);</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">Report.java</span><span class="lang">java</span></div>
+              <pre><code>String key = request.getParameter("filter");
+// map input to a fixed set of safe, named filters
+Filter f = ALLOWED.get(key);
+if (f == null) throw new BadRequestException("bad filter");
+Object out = f.apply(ctx);</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> grep for <code>parseExpression</code>, <code>ScriptEngine</code>, <code>Runtime.getRuntime</code>, and <code>ProcessBuilder</code>. Expression-language and scripting evaluators are code sinks in disguise. When input drives one, the only safe pattern is an <em>allow-list</em> that resolves the string to a pre-approved behavior, never dynamic evaluation.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>The method has three moves: build the inventory, run it as one grep, then encode the survivors as tool rules so they never come back.</p>
+
+          <h4>1. Inventory the sinks, then grep them in one pass</h4>
+          <p><a href="https://github.com/BurntSushi/ripgrep" target="_blank" rel="noopener">ripgrep</a> is the tool of choice — fast, gitignore-aware, and PCRE-capable. Group sinks by class and alternate them in one pattern so a single command produces the full worklist:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># cross-language dangerous-function sweep, line-numbered, code files only
+rg -n --pcre2 -g '*.{py,js,ts,java,go,rb,php}' \
+  '\b(eval|exec|system|popen|Runtime\.getRuntime|ProcessBuilder|' \
+  'pickle\.loads|yaml\.load|Marshal\.load|deserialize|' \
+  'child_process\.\w+|subprocess\.\w+|os\.system|' \
+  'innerHTML|dangerouslySetInnerHTML|render_template_string)\s*[\(=]'</code></pre>
+          </div>
+          <p>Save your inventory as a checked-in script (e.g. <code>tools/sinks.sh</code>) so every reviewer runs the same sweep. Tune it per stack: a Django shop adds <code>.extra(</code> and <code>.raw(</code>; a React shop weights <code>dangerouslySetInnerHTML</code>.</p>
+
+          <h4>2. Know the dangerous shapes by class</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Sink class</th><th>Grep for</th><th>Turns into</th></tr></thead>
+              <tbody>
+                <tr><td>Code execution</td><td><code>eval</code>, <code>exec</code>, <code>Function(</code>, <code>parseExpression</code></td><td class="diff-advanced">RCE</td></tr>
+                <tr><td>Shell/command</td><td><code>system</code>, <code>popen</code>, <code>child_process</code>, <code>shell=True</code></td><td class="diff-advanced">Command injection</td></tr>
+                <tr><td>Deserialization</td><td><code>pickle.loads</code>, <code>yaml.load</code>, <code>readObject</code>, <code>Marshal.load</code></td><td class="diff-advanced">RCE / gadget chains</td></tr>
+                <tr><td>Markup sinks</td><td><code>innerHTML</code>, <code>dangerouslySetInnerHTML</code>, <code>render_template_string</code></td><td class="diff-core">XSS / SSTI</td></tr>
+                <tr><td>Filesystem</td><td><code>open(</code>, <code>readFile</code>, <code>sendFile</code>, <code>File(</code></td><td class="diff-core">Path traversal</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Promote survivors to Semgrep rules</h4>
+          <p>Grep finds text; <a href="semgrep.html">Semgrep</a> understands syntax, so it drops obvious false positives and can follow data with taint mode. Start broad with the community registry, then add your own rule for each confirmed pattern:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code>semgrep --config auto --config ./rules/ --error --json .</code></pre>
+          </div>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">rules/py-shell-true.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: subprocess-shell-true
+    languages: [python]
+    severity: ERROR
+    message: &gt;
+      subprocess called with shell=True routes the command through
+      /bin/sh. Use an argument list and shell=False.
+    patterns:
+      - pattern: subprocess.$FN(..., shell=True, ...)
+      - pattern-not: subprocess.$FN("...", shell=True)   # constant literal</code></pre>
+          </div>
+          <p>The grep is the fast first pass; the Semgrep rule is the durable one that fires on every future PR. Encode each confirmed sink once and the bug cannot silently return.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <p>"Fixing" a hunting workflow means making it high-signal and permanent, so real bugs surface and noise does not bury them.</p>
+          <ul>
+            <li><strong>Inventory by class, not by name.</strong> Keep a living list of sink families (code, shell, deserialize, markup, file, query) with the exact strings for your stack. Reuse it on every review instead of remembering it each time.</li>
+            <li><strong>Grep to find, taint to confirm.</strong> Use ripgrep to build the worklist, then walk each hit backwards to a source. Only a source-reaches-sink flow is a finding. See <a href="taint-mapping.html">Taint Mapping</a>.</li>
+            <li><strong>Promote confirmed patterns to rules.</strong> Every true positive becomes a Semgrep (or <a href="codeql.html">CodeQL</a>) rule in CI. The review that found it once now guards the repo forever.</li>
+            <li><strong>Defense in depth.</strong> Pair custom rules with the community ruleset (<code>--config auto</code>) so you catch the well-known sinks you forgot to inventory, and fail the build on <code>ERROR</code> severity.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">Grepping for the vulnerable string instead of the sink</div>
+            A tempting "fix" is to grep for scary <em>inputs</em> — <code>rg "; rm"</code> or <code>rg "&lt;script&gt;"</code>. This finds nothing real: attackers supply those strings at runtime, not in your source. Hunt for the <strong>sink function</strong> and the <strong>flow into it</strong>, never for a sample payload. Likewise, do not delete a Semgrep rule just because it is noisy — narrow it with <code>pattern-not</code> or taint mode. A muted rule is a reopened door.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Hunting is a method, not a single weakness, but it maps onto concrete classes. Its foundation is knowing your dangerous functions — the CWE catalog lists them as the sinks behind <a href="https://cwe.mitre.org/data/definitions/78.html" target="_blank" rel="noopener">CWE-78 (OS Command Injection)</a>, <a href="https://cwe.mitre.org/data/definitions/94.html" target="_blank" rel="noopener">CWE-94 (Code Injection)</a>, and <a href="https://cwe.mitre.org/data/definitions/502.html" target="_blank" rel="noopener">CWE-502 (Deserialization of Untrusted Data)</a>. OWASP folds these under <strong>A03:2021 – Injection</strong>, consistently one of the most prevalent categories in the Top 10.</p>
+          <ul>
+            <li>MITRE's annually published <strong>CWE Top 25</strong> is, in effect, a ready-made sink inventory: the most dangerous software weaknesses ranked by real-world prevalence and impact. Reviewers use it to prioritize which sink families to grep first.</li>
+            <li>Semgrep's community registry ships thousands of rules that are exactly the "inventory as code" idea at scale — pattern searches for known-dangerous functions across dozens of languages, runnable in seconds against any repo.</li>
+            <li>The 2017 <strong>Equifax</strong> breach traced to an unpatched deserialization flaw (CVE-2017-5638) in Apache Struts — a <code>readObject</code>-class sink reached by untrusted input. A sink inventory that flags deserialization entry points is precisely the review move that surfaces this class before it ships.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why start a review by grepping for sink functions rather than reading the code top to bottom?</summary>
+            <div class="answer">Because damage happens at a small, finite set of sinks. Inventorying those functions turns a whole codebase into a short worklist of the only places a serious bug can live. You then spend your reading budget on the risky lines instead of on boilerplate. It scales: the same inventory works on a 2,000-line service and a 2-million-line monolith.</div>
+          </details>
+          <details class="quiz">
+            <summary>A grep for <code>subprocess.run</code> returns 30 hits. Are they all bugs?</summary>
+            <div class="answer">No — a hit is a candidate, not a finding. Many will pass hard-coded, constant commands and are harmless. The bug exists only where an untrusted <em>source</em> flows into the call (especially with <code>shell=True</code>). Walk each hit backwards to see if request data, a file, or a message reaches it. The grep narrows 30,000 lines to 30; the taint walk narrows 30 hits to the real few.</div>
+          </details>
+          <details class="quiz">
+            <summary>You have a working ripgrep inventory. Why bother also writing Semgrep rules?</summary>
+            <div class="answer">Grep matches text, so it produces false positives (a comment, a variable named <code>exec</code>) and cannot follow data flow. Semgrep matches syntax and supports taint mode, cutting noise and tracing source→sink. More importantly, a rule in CI runs on every future PR automatically, so a class of bug you found once can never silently reappear. Grep is the fast manual pass; Semgrep is the durable automated one.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>A dangerous-function inventory exists for this stack, grouped by sink class (code, shell, deserialize, markup, file, query).</span></li>
+            <li><span>The inventory is a checked-in script (e.g. <code>tools/sinks.sh</code>) so every reviewer runs the same sweep.</span></li>
+            <li><span>Each grep hit was walked backwards to check whether an untrusted source actually reaches the sink.</span></li>
+            <li><span>Shell/command sinks were checked for <code>shell=True</code>, <code>exec(</code>, and string interpolation into the command.</span></li>
+            <li><span>Deserialization sinks (<code>pickle.loads</code>, <code>yaml.load</code>, <code>readObject</code>) were flagged and traced.</span></li>
+            <li><span>Confirmed patterns were promoted to Semgrep or CodeQL rules that run in CI.</span></li>
+            <li><span>The community ruleset (<code>semgrep --config auto</code>) runs alongside custom rules and fails the build on <code>ERROR</code>.</span></li>
+            <li><span>No rule was muted for noise without first narrowing it with <code>pattern-not</code> or taint mode.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Serious bugs concentrate at a finite set of <strong>dangerous functions</strong>; list them and you have listed where to look.</li>
+            <li>Hunting turns a codebase into a short worklist: <strong>grep the sink, read the hits, ignore the rest.</strong></li>
+            <li>A grep hit is a <strong>candidate</strong> — confirm it with a source → sink taint walk before calling it a bug.</li>
+            <li>Grep to find fast; promote every confirmed pattern to a <strong>Semgrep/CodeQL rule in CI</strong> so it never returns.</li>
+            <li>Hunt for the <strong>sink and the flow</strong>, never for a sample attack payload — attackers supply those at runtime.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/top25/archive/2023/2023_top25_list.html" target="_blank" rel="noopener">CWE Top 25</a> · <a href="https://owasp.org/Top10/A03_2021-Injection/" target="_blank" rel="noopener">OWASP A03:2021 – Injection</a> · <a href="https://semgrep.dev/docs/writing-rules/rule-syntax" target="_blank" rel="noopener">Semgrep rule syntax</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Injection_Prevention_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Injection Prevention Cheat Sheet</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

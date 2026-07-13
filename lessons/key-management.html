@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Key Management, Nonce &amp; IV Reuse — Sentinel</title>
+  <meta name="description" content="How keys are generated, stored, and rotated — and why reusing a nonce or IV quietly collapses the confidentiality your cipher promised." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f2545b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="key-management">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Key Management, Nonce &amp; IV Reuse</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>A cipher is only as strong as the way you feed it.</strong> You can pick a flawless algorithm — AES-GCM, the gold standard — and still lose all confidentiality by reusing one number, or hand an attacker the whole system by baking the key into the binary. Crypto rarely breaks at the math; it breaks at the <em>seams</em>: where keys are born, where they live, how they rotate, and the one-time values you must never repeat. This lesson teaches you to see those seams in a diff.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Every symmetric cipher takes two inputs beyond your data: a <strong>key</strong> (the long-lived secret) and, for any modern mode, a per-message value called a <strong>nonce</strong> ("number used once") or, in older modes, an <strong>IV</strong> (initialization vector). The key can and should stay the same across many messages. The nonce must <em>never</em> repeat under the same key. That is not a style preference — it is a mathematical precondition the security proof depends on.</p>
+          <p>Here is why. Stream ciphers and counter-based modes (CTR, GCM) work by generating a keystream from <code>(key, nonce)</code> and XOR-ing it with your plaintext: <code>ciphertext = plaintext XOR keystream</code>. If you encrypt two different messages with the <em>same</em> key and nonce, you produce the <em>same</em> keystream. An attacker who captures both ciphertexts computes:</p>
+          <div class="code" data-lang="text">
+            <div class="code-bar"><span class="lang">text</span></div>
+            <pre><code>C1 XOR C2 = (P1 XOR KS) XOR (P2 XOR KS) = P1 XOR P2</code></pre>
+          </div>
+          <p>The keystream cancels out. The attacker now holds the XOR of two plaintexts and can often peel both apart with frequency analysis or a single known message. No key was cracked — the confidentiality simply evaporated. For <strong>AES-GCM</strong> it is worse than a leak: reusing a nonce also exposes the internal authentication subkey <code>H</code>, letting an attacker <em>forge</em> valid ciphertexts. One repeated nonce breaks both confidentiality <em>and</em> integrity for every message under that key. Cryptographers call it the "forbidden attack" for a reason.</p>
+          <div class="callout warn">
+            <div class="callout-title">Where nonces get reused in real code</div>
+            Almost never on purpose. They repeat when someone hardcodes a constant IV, resets a counter to zero on restart, derives the nonce from a low-entropy value (a timestamp in seconds, a sequential ID), or — most insidiously — copies the same random nonce across process instances that all share one key. The GCM nonce is only 96 bits, and random nonces start colliding after roughly 2<sup>32</sup> messages per key.
+          </div>
+          <p>The second seam is the <strong>key</strong> itself. A key is only a secret if it lives somewhere the attacker cannot read. A key hardcoded in source is readable by everyone with repo access, everyone in the CI logs, and anyone who unzips the shipped artifact. This is the trust-boundary lens again: the key crosses from "secret" to "public" the moment it lands in code or a config file that travels with the code. See <a href="secrets-exposure.html">Secrets Exposure</a> and <a href="trust-boundaries.html">Trust Boundaries</a>.</p>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>Three seams, three tells. Train your eye on the shape of each.</p>
+
+          <h3>Python — a static nonce with AES-GCM</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">seal.py</span><span class="lang">python</span></div>
+              <pre><code>from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+NONCE = b"000000000000"   # constant, reused every call
+
+def seal(key, plaintext):
+    aead = AESGCM(key)
+    # same key + same nonce for every message = catastrophe
+    return aead.encrypt(NONCE, plaintext, None)</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">seal.py</span><span class="lang">python</span></div>
+              <pre><code>import os
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+def seal(key, plaintext):
+    aead = AESGCM(key)
+    nonce = os.urandom(12)          # fresh 96-bit nonce per message
+    ct = aead.encrypt(nonce, plaintext, None)
+    return nonce + ct               # store/transmit the nonce alongside</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a nonce or IV that is a module constant, a literal, or anything that is not freshly generated <em>inside</em> the encrypt call. Grep for the encrypt call, then look upward: if the nonce argument is not <code>os.urandom(...)</code> (or a strict monotonic counter that never resets), it is a bug. A random nonce must travel <em>with</em> the ciphertext — it is not secret, only unique.</div>
+
+          <h3>Java — the key hardcoded in source</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">Crypto.java</span><span class="lang">java</span></div>
+              <pre><code>// key ships inside the jar — readable by anyone
+private static final byte[] KEY =
+    "s3cr3t-app-key-!".getBytes(StandardCharsets.UTF_8);
+
+SecretKeySpec k = new SecretKeySpec(KEY, "AES");</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">Crypto.java</span><span class="lang">java</span></div>
+              <pre><code>// key material fetched at runtime from a managed store
+byte[] key = kms.decrypt(System.getenv("WRAPPED_DEK"));
+try {
+    SecretKeySpec k = new SecretKeySpec(key, "AES");
+    // ... use k ...
+} finally {
+    Arrays.fill(key, (byte) 0);   // wipe from memory when done
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> any byte array, hex string, or Base64 blob assigned to a variable named <code>key</code>, <code>secret</code>, <code>iv</code>, or passed straight into <code>SecretKeySpec</code> / <code>new SecretKey(...)</code>. Key material as a literal in source is never correct — it belongs in a KMS, HSM, or secret manager and is fetched at runtime. See <a href="secrets-exposure.html">Secrets Exposure</a> and <a href="pipeline-secrets.html">Pipeline Secrets</a>.</div>
+
+          <h3>Go — a counter nonce that resets on restart</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">box.go</span><span class="lang">go</span></div>
+              <pre><code>var counter uint64 // in-memory, resets to 0 every boot
+
+func Seal(gcm cipher.AEAD, pt []byte) []byte {
+    var nonce [12]byte
+    binary.BigEndian.PutUint64(nonce[4:], counter)
+    counter++                      // repeats after any restart
+    return gcm.Seal(nil, nonce[:], pt, nil)
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">box.go</span><span class="lang">go</span></div>
+              <pre><code>func Seal(gcm cipher.AEAD, pt []byte) ([]byte, error) {
+    nonce := make([]byte, gcm.NonceSize())
+    if _, err := rand.Read(nonce); err != nil { // crypto/rand
+        return nil, err
+    }
+    return append(nonce, gcm.Seal(nil, nonce, pt, nil)...), nil
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a nonce built from a counter, timestamp, or PID that does not survive across process lifetimes. A counter is only safe if it is <em>persistent and strictly monotonic per key</em> — which almost nothing gets right. Default to <code>crypto/rand</code>. And confirm the import is <code>crypto/rand</code>, not <code>math/rand</code>; the latter is predictable and a bug in its own right. See <a href="rng-weaknesses.html">RNG Weaknesses</a>.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Key and nonce bugs are a <strong>sink hunt</strong> just like injection: enumerate every place encryption happens, then check the two arguments that matter — where the key comes from, and how the nonce is chosen.</p>
+
+          <h4>1. Inventory the crypto sinks</h4>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># encrypt calls, key specs, and suspicious nonce/iv assignments
+rg -n "AESGCM|GCM|\.encrypt\(|Seal\(|SecretKeySpec|Cipher\.getInstance|new IvParameterSpec|nonce\s*=|iv\s*=" \
+   --type-add 'code:*.{py,js,ts,java,go,rb,cs}' -tcode</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Constant / literal nonce or IV</td><td><code>NONCE = b"0000..."</code>, <code>new IvParameterSpec(new byte[16])</code></td><td class="diff-advanced">Catastrophic — nonce reuse</td></tr>
+                <tr><td>Hardcoded key material</td><td>literal bytes into <code>SecretKeySpec</code></td><td class="diff-advanced">Secret exposed to everyone with repo access</td></tr>
+                <tr><td>Counter/timestamp nonce</td><td><code>PutUint64(nonce, counter)</code></td><td class="diff-core">Safe only if persistent + monotonic per key</td></tr>
+                <tr><td>Fresh random per message</td><td><code>os.urandom(12)</code>, <code>crypto/rand</code></td><td class="diff-intro">Correct</td></tr>
+                <tr><td>No key rotation path</td><td>one key, forever, no version tag</td><td class="diff-core">Rotation impossible when it leaks</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the tell as a Semgrep rule</h4>
+          <p>Turn "the nonce is a constant" into a rule that fires on every PR. This catches a non-random nonce passed to Python AES-GCM:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">static-nonce.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: aesgcm-static-nonce
+    languages: [python]
+    severity: ERROR
+    message: &gt;
+      Nonce passed to AESGCM.encrypt is not freshly generated.
+      Reusing a nonce under one key breaks GCM. Use os.urandom(12).
+    patterns:
+      - pattern: $A.encrypt($NONCE, ...)
+      - metavariable-pattern:
+          metavariable: $NONCE
+          patterns:
+            - pattern-not: os.urandom(...)
+            - pattern-either:
+                - pattern: b"..."
+                - pattern: $CONST      # a bare name = likely a constant</code></pre>
+          </div>
+          <p>See <a href="semgrep.html">Writing Semgrep Rules</a> to promote this to taint mode and to add matching rules for Java <code>IvParameterSpec</code> and Go <code>gcm.Seal</code>. For key material specifically, a secret scanner (<code>gitleaks</code>, <code>trufflehog</code>) catches high-entropy literals the crypto rule misses.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Generate nonces fresh, from a CSPRNG.</strong> A 96-bit random nonce per message (<code>os.urandom(12)</code>, <code>crypto/rand</code>, <code>SecureRandom</code>) is the default answer. Store or transmit it next to the ciphertext — it is not secret, only unique. If you truly encrypt at high volume under one key, switch to a nonce-misuse-resistant mode like <strong>AES-GCM-SIV</strong> or <strong>XChaCha20-Poly1305</strong> (192-bit nonce), which tolerate accidental repeats far better.</li>
+            <li><strong>Keep keys out of code entirely.</strong> Load key material at runtime from a KMS (AWS KMS, GCP KMS, Azure Key Vault), an HSM, or a secret manager. Favor <strong>envelope encryption</strong>: the KMS holds a root key that only wraps/unwraps short-lived data keys, so the plaintext key exists in memory briefly and never on disk.</li>
+            <li><strong>Design for rotation from day one.</strong> Tag every ciphertext with a key <em>version</em> or <em>key id</em> so you can introduce a new key, decrypt old data with the old one, and retire it — without a flag day. A system that cannot rotate its keys cannot recover from a leak.</li>
+            <li><strong>Separate keys by purpose and scope the blast radius.</strong> Different keys for different data classes and environments (never share a prod key into staging). Grant each service decrypt rights only to the keys it needs. See <a href="security-principles.html">Least Privilege</a>.</li>
+            <li><strong>Zeroize after use</strong> where the language allows (<code>Arrays.fill</code>, <code>sodium_memzero</code>), and never write keys to logs, error messages, or crash dumps.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">Broken "fix": deriving the nonce by hashing the plaintext</div>
+            A tempting shortcut is to set the nonce to <code>hash(plaintext)</code> "so it's always unique." It is not a fix — it is <em>deterministic</em> encryption. Identical plaintexts now produce identical nonces <em>and</em> identical ciphertexts, leaking equality of messages, and for GCM it reintroduces nonce reuse the instant any plaintext repeats. Likewise, encrypting the nonce, or using a per-<em>startup</em> random nonce reused for every message in that run, both collapse to reuse. Uniqueness must be guaranteed <em>per message</em>, not per plaintext and not per boot.
+          </div>
+          <p>Encryption without integrity is its own trap — always use authenticated encryption (AEAD), and beware manual MAC composition. See <a href="weak-crypto.html">Weak Crypto</a> and <a href="protocol-misuse.html">Protocol Misuse</a>.</p>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Nonce/IV reuse is catalogued as <a href="https://cwe.mitre.org/data/definitions/323.html" target="_blank" rel="noopener">CWE-323: Reusing a Nonce, Key Pair in Encryption</a>, and the broader family of storage, rotation, and generation mistakes sits under <a href="https://cwe.mitre.org/data/definitions/320.html" target="_blank" rel="noopener">CWE-320: Key Management Errors</a>. Both map to OWASP's <strong>A02:2021 – Cryptographic Failures</strong> (the category renamed from the old "Sensitive Data Exposure" precisely to point at causes like these rather than symptoms).</p>
+          <ul>
+            <li>The <strong>2010 Sony PlayStation 3 (ECDSA) break</strong> is the canonical randomness-reuse disaster: Sony signed code with a <em>fixed</em> per-signature nonce (<code>k</code>) instead of a fresh random one. Because ECDSA leaks the private key outright when two signatures share a nonce, researchers recovered Sony's master signing key and could sign arbitrary code. Same math, same lesson: a value that must be used once was used twice.</li>
+            <li><strong>Nonce reuse in WPA2 (the 2017 KRACK attacks)</strong> forced key reinstallation that reset the packet nonce counter, letting attackers replay and decrypt Wi-Fi traffic — a protocol-level instance of the same flaw.</li>
+            <li>Hardcoded keys and default keys shipped in firmware and mobile apps are so common they underpin a whole class of scanner findings; because the key is identical across every install, one extraction breaks every device at once.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why is reusing an AES-GCM nonce worse than reusing a CBC IV?</summary>
+            <div class="answer">A repeated IV in CBC leaks whether two plaintexts start with the same block — bad, but bounded. In GCM, the same <code>(key, nonce)</code> pair produces the same keystream (so <code>C1 XOR C2 = P1 XOR P2</code>, leaking plaintext relationships) <em>and</em> exposes the GHASH authentication subkey <code>H</code>, which lets an attacker forge valid authentication tags. So GCM nonce reuse breaks confidentiality <em>and</em> integrity at once — the "forbidden attack."</div>
+          </details>
+          <details class="quiz">
+            <summary>A reviewer says "the nonce is random per process start, so it's unique." Are they right?</summary>
+            <div class="answer">No. "Unique per process start" means every message encrypted during that run shares one nonce — textbook reuse. Uniqueness must hold <em>per message</em> under a given key. Generate a fresh nonce inside each encrypt call (<code>os.urandom(12)</code> / <code>crypto/rand</code>), or use a persistent strictly-monotonic counter, or switch to a nonce-misuse-resistant mode like AES-GCM-SIV.</div>
+          </details>
+          <details class="quiz">
+            <summary>Is the nonce secret? Where should it be stored?</summary>
+            <div class="answer">The nonce is <em>not</em> secret — only unique. It is normally prepended or appended to the ciphertext and transmitted/stored in the clear, because the receiver needs it to decrypt. The key is the secret; the nonce is a public one-time label. Confusing the two leads people to "protect" the nonce while leaving key generation and rotation unaddressed.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why does a hardcoded key defeat the point of encryption even if the algorithm is perfect?</summary>
+            <div class="answer">Encryption moves the secret from "the data" to "the key." If the key lives in source, it is readable by everyone with repo access, everyone reading CI logs, and anyone who unpacks the shipped artifact — the secret has simply moved to another public place. And because every install shares the same embedded key, a single extraction compromises every deployment, with no way to rotate. Keys must be generated and stored outside the code, in a KMS/HSM/secret manager.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every nonce/IV is freshly generated per message from a CSPRNG (<code>os.urandom</code>, <code>crypto/rand</code>, <code>SecureRandom</code>) — no constants, literals, or module-level nonces.</span></li>
+            <li><span>Any counter-based nonce is proven persistent and strictly monotonic per key, and cannot reset on restart.</span></li>
+            <li><span>No key material appears as a literal, hex, or Base64 blob in source, config, or committed files.</span></li>
+            <li><span>Keys are loaded at runtime from a KMS, HSM, or secret manager; envelope encryption is used for data keys where possible.</span></li>
+            <li><span>Ciphertexts carry a key id / version so keys can be rotated and retired without a flag day.</span></li>
+            <li><span>Keys are scoped by purpose and environment — no prod key reused in staging, least-privilege decrypt grants.</span></li>
+            <li><span>Nonces travel with the ciphertext (public), while keys never appear in logs, errors, or crash dumps and are zeroized after use.</span></li>
+            <li><span>Authenticated encryption (AEAD) is used, or a nonce-misuse-resistant mode (AES-GCM-SIV, XChaCha20-Poly1305) for high message volumes.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Crypto fails at the seams, not the math: <strong>key generation, storage, rotation, and nonce uniqueness</strong> are where real systems break.</li>
+            <li>A nonce must be <strong>unique per message per key</strong> — reuse under GCM leaks plaintext relationships <em>and</em> enables forgery. The nonce is unique, not secret.</li>
+            <li><strong>Keys never belong in code.</strong> Fetch them at runtime from a KMS/HSM/secret manager, and design for versioned rotation from the start.</li>
+            <li>In review, walk every encrypt sink and check two arguments: where the key came from, and whether the nonce is freshly random. Encode the tell as a <strong>Semgrep rule</strong> so it cannot silently return.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/323.html" target="_blank" rel="noopener">CWE-323</a> · <a href="https://cwe.mitre.org/data/definitions/320.html" target="_blank" rel="noopener">CWE-320</a> · <a href="https://owasp.org/Top10/A02_2021-Cryptographic_Failures/" target="_blank" rel="noopener">OWASP A02:2021</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Key_Management_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Key Management Cheat Sheet</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Cryptographic_Storage_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Cryptographic Storage Cheat Sheet</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Third-Party Actions, SHA Pinning &amp; OIDC — Sentinel</title>
+  <meta name="description" content="Every uses: line runs someone else's code with your secrets. Pin actions by commit SHA and replace stored cloud keys with OIDC federation." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23a78bfa' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="third-party-actions">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Third-Party Actions, SHA Pinning &amp; OIDC</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Every <code>uses:</code> line in a workflow is a decision to run someone else's code on your runner, with your repository token and your secrets in reach.</strong> A marketplace action is a dependency you execute — not a library you merely link. If its author (or anyone who compromises them) can change what runs behind a tag you already trust, they inherit your CI. Two defenses do most of the work: pin actions to an exact commit SHA so the code can't change under you, and hand out short-lived, federated credentials via OIDC instead of storing long-lived cloud keys a leak can drain.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>A GitHub Actions job runs a sequence of steps on a runner. Some steps are your shell script; others are <code>uses: owner/action@ref</code>, which tells the runner to fetch that repository at <code>ref</code> and execute its entrypoint — JavaScript, a Docker image, or a bundle of composite steps. That code runs <em>in your job</em>. It shares the workspace, the environment, the <code>GITHUB_TOKEN</code>, and any secrets you pass in. There is no sandbox between a third-party action and the rest of your step's world by default.</p>
+          <p>Now look at how you name the code you trust:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="lang">yaml</span></div>
+            <pre><code>- uses: some-org/deploy-action@v3        # a tag — mutable
+- uses: some-org/deploy-action@main      # a branch — mutable
+- uses: some-org/deploy-action@e3b0c4…   # a commit SHA — immutable</code></pre>
+          </div>
+          <p>A tag like <code>@v3</code> is just a label that points at a commit. The author can move it to a new commit at any time — that is how they ship <code>v3.1</code>. But "the author can move it" also means "anyone who compromises the author can move it," and it means the code you reviewed last month is not necessarily the code that runs today. A branch (<code>@main</code>) is worse: it changes on every push. A <strong>commit SHA</strong> is a cryptographic hash of the exact tree; it cannot be repointed. Pin to the SHA and the bytes you execute are frozen until <em>you</em> choose to bump them.</p>
+          <div class="callout note">
+            <div class="callout-title">The trust boundary sits at <code>uses:</code></div>
+            The action's author is on the other side of a trust boundary from you, and so is every account and token that can push to their repo or move their tags. Pinning by SHA does not make the author trustworthy — it makes their code <em>stable</em>, so a compromise of their account after you pin cannot silently reach into your pipeline. See <a href="trust-boundaries.html">Trust Boundaries</a> and <a href="actions-injection.html">Actions Script Injection</a>.
+          </div>
+          <p>The second half of the lesson is about what that untrusted code can <em>reach</em>. Classic pipelines store a cloud deploy key as a secret — <code>AWS_SECRET_ACCESS_KEY</code>, a service-account JSON — and expose it to the job. That secret is long-lived and portable: if any step (yours or a dependency's) leaks it to a log or exfiltrates it, an attacker can use it from their own laptop for months. <strong>OIDC</strong> removes the stored key entirely. GitHub mints a short-lived, cryptographically-signed token describing <em>this exact workflow run</em> (repo, ref, environment). Your cloud verifies that token against a trust policy you control and hands back a credential that lives for minutes and only works for this job. Nothing durable sits in a secret to steal.</p>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>These bugs live in <code>.github/workflows/*.yml</code> and in <code>action.yml</code> files. The tell is always the same shape: a mutable reference to code you don't control, or a durable credential where a short-lived one would do.</p>
+
+          <h3>Pin the action to a commit SHA</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">release.yml</span><span class="lang">yaml</span></div>
+              <pre><code>steps:
+  - uses: actions/checkout@v4
+  - uses: tj-actions/changed-files@v44   # tag → author can move it
+  - uses: some-org/publish@main          # branch → changes every push</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">release.yml</span><span class="lang">yaml</span></div>
+              <pre><code>steps:
+  # pin to full 40-char SHA; comment records the human-readable version
+  - uses: actions/checkout@11bd719… # v4.2.2
+  - uses: tj-actions/changed-files@4cd184a… # v44.5.7
+  - uses: some-org/publish@9f2c1de… # v2.1.0</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> any <code>uses:</code> whose ref after the <code>@</code> is a tag (<code>@v4</code>), a branch (<code>@main</code>), or a short SHA. Only a <strong>full 40-hex-character commit SHA</strong> is immutable. Keep the version in a trailing comment so humans and Dependabot can still read and bump it.</div>
+
+          <h3>Replace stored cloud keys with OIDC</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">deploy.yml</span><span class="lang">yaml</span></div>
+              <pre><code>jobs:
+  deploy:
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          # long-lived keys stored as secrets — portable if leaked
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">deploy.yml</span><span class="lang">yaml</span></div>
+              <pre><code>permissions:
+  id-token: write        # allow this job to request an OIDC token
+  contents: read
+jobs:
+  deploy:
+    steps:
+      - uses: aws-actions/configure-aws-credentials@abab…  # pinned
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/ci-deploy
+          aws-region: us-east-1   # no stored keys; short-lived creds</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a workflow that feeds <code>secrets.*_ACCESS_KEY</code> / service-account JSON into a cloud login step. Swap it for <code>role-to-assume</code> (or workload-identity federation) plus <code>permissions: id-token: write</code>. Then check the cloud side: the IAM trust policy must scope the <code>sub</code> claim to your repo and ref, not <code>repo:*</code>. See <a href="pipeline-secrets.html">Pipeline Secrets</a>.</div>
+
+          <h3>Scope the token; don't pass the world into an action</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">ci.yml</span><span class="lang">yaml</span></div>
+              <pre><code># no permissions block → GITHUB_TOKEN defaults to broad write
+jobs:
+  build:
+    steps:
+      - uses: checkout@v4
+      - uses: random/formatter-action@v1
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}   # handed to 3rd-party code</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">ci.yml</span><span class="lang">yaml</span></div>
+              <pre><code>permissions:
+  contents: read            # least privilege for the whole workflow
+jobs:
+  build:
+    steps:
+      - uses: actions/checkout@11bd719…   # v4.2.2, pinned
+      - uses: random/formatter-action@7c9e0…   # pinned, reviewed
+      # secret only injected in the step that truly needs it</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a missing top-level <code>permissions:</code> block (the token then defaults to broad scopes) and secrets passed as <code>env:</code>/<code>with:</code> into an action that has no business seeing them. Set <code>permissions: contents: read</code> at the top and grant more only per-job. See <a href="github-token.html">GITHUB_TOKEN Least Privilege</a>.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Workflow security review is a small, high-leverage audit: the whole attack surface lives in a handful of YAML files. Enumerate every external <code>uses:</code>, then classify each ref.</p>
+
+          <h4>1. Inventory the actions</h4>
+          <p>List every non-pinned action reference across the repo. This flags any <code>@</code> ref that is not a 40-character hex SHA:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># every `uses:` whose ref is NOT a full 40-hex SHA (tags, branches, short SHAs)
+rg -n --no-heading "uses:\s*\S+@(?![0-9a-f]{40}\b)\S+" .github/workflows .github/actions
+
+# and any long-lived cloud keys still living in workflows
+rg -n "AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|GOOGLE_APPLICATION_CREDENTIALS|AZURE_CLIENT_SECRET" .github/</code></pre>
+          </div>
+
+          <h4>2. Classify each reference</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Ref shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Full commit SHA + version comment</td><td><code>@11bd719… # v4.2.2</code></td><td class="diff-intro">Good — immutable</td></tr>
+                <tr><td>Version tag</td><td><code>@v4</code>, <code>@v4.2.2</code></td><td class="diff-core">Mutable — pin it</td></tr>
+                <tr><td>Branch</td><td><code>@main</code>, <code>@master</code></td><td class="diff-advanced">Dangerous — changes on every push</td></tr>
+                <tr><td>Short SHA</td><td><code>@11bd71</code></td><td class="diff-core">Ambiguous / spoofable — use full 40 hex</td></tr>
+                <tr><td>Stored cloud key</td><td><code>secrets.AWS_SECRET_ACCESS_KEY</code></td><td class="diff-advanced">Prefer OIDC federation</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Enforce it with a scanner</h4>
+          <p>Make the policy self-enforcing so a mutable ref cannot merge. <strong>zizmor</strong> audits workflows for exactly this class; run it in CI and fail on findings:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">audit.sh</span><span class="lang">bash</span></div>
+            <pre><code># zizmor flags unpinned actions (`unpinned-uses`), overbroad
+# permissions, dangerous triggers, and template-injection sinks
+zizmor .github/workflows/ --persona=pedantic --min-severity=low</code></pre>
+          </div>
+          <p>Or encode the tell as a Semgrep rule that fires on any <code>uses:</code> whose ref is not a 40-hex SHA:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">pin-actions.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: actions-not-pinned-to-sha
+    languages: [yaml]
+    severity: ERROR
+    message: &gt;
+      Third-party action is pinned to a mutable tag or branch. Pin to a
+      full 40-character commit SHA so the executed code cannot change.
+    patterns:
+      - pattern-regex: 'uses:\s*[^@\s]+/[^@\s]+@(?![0-9a-f]{40}(\s|$))\S+'</code></pre>
+          </div>
+          <p>For runtime defense, <strong>StepSecurity Harden-Runner</strong> can run as an early step to monitor egress and block outbound connections a compromised action would need to exfiltrate secrets — useful evidence and a real containment layer. See <a href="semgrep.html">Writing Semgrep Rules</a>.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Pin every third-party action to a full commit SHA.</strong> Resolve the tag once (<code>git ls-remote https://github.com/owner/action v4.2.2</code>), record the SHA, and keep the version in a trailing comment. This freezes the exact bytes you reviewed.</li>
+            <li><strong>Let Dependabot bump the SHAs.</strong> Pinning is not "never update." Enable Dependabot for the <code>github-actions</code> ecosystem; it opens PRs that move the SHA <em>and</em> the comment forward, so updates are reviewed diffs instead of silent tag moves.</li>
+            <li><strong>Prefer OIDC over stored credentials.</strong> For any cloud deploy, replace long-lived keys with a federated role. On the cloud side, scope the trust policy's <code>sub</code> claim tightly — to <code>repo:my-org/my-repo:ref:refs/heads/main</code> or a specific environment, never a wildcard.</li>
+            <li><strong>Set least-privilege <code>permissions:</code>.</strong> Default the workflow to <code>contents: read</code> and grant more only on the jobs that need it. A compromised action can only wield the token you gave the job. See <a href="github-token.html">GITHUB_TOKEN Least Privilege</a>.</li>
+            <li><strong>Verify provenance where you can.</strong> Actions and artifacts that ship SLSA provenance or Sigstore signatures let you check <em>who built this and how</em> before trusting it. See <a href="slsa-attestation.html">SLSA Provenance</a> and <a href="signing.html">Artifact Signing</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">Pinning to a tag is not pinning</div>
+            The single most common broken "fix" is treating <code>@v4.2.2</code> as immutable. It is not — a full version tag is still a movable label the author (or an attacker with their credentials) can repoint to a new commit. Only a full 40-character commit SHA is content-addressed and cannot change. Short SHAs are also unsafe: they can collide or be prefix-spoofed, and GitHub may resolve them ambiguously. Pin the whole hash.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Running untrusted third-party code is catalogued as <a href="https://cwe.mitre.org/data/definitions/1357.html" target="_blank" rel="noopener">CWE-1357: Reliance on Insufficiently Trustworthy Component</a>, and the broader dependency risk maps to OWASP's <strong>A06:2021 – Vulnerable and Outdated Components</strong>. The related mechanisms of code injection (<a href="https://cwe.mitre.org/data/definitions/94.html" target="_blank" rel="noopener">CWE-94</a>) and hidden functionality appear when the trusted component turns malicious.</p>
+          <ul>
+            <li>In <strong>March 2025</strong>, the widely-used <code>tj-actions/changed-files</code> action was compromised: an attacker retroactively updated many of its version tags to point at a malicious commit that dumped the runner's memory — including secrets — into the build logs (<a href="https://nvd.nist.gov/vuln/detail/CVE-2025-30066" target="_blank" rel="noopener">CVE-2025-30066</a>). Because thousands of workflows referenced it by <em>tag</em>, they pulled the malicious code automatically. Repositories that had pinned to a commit SHA were unaffected — the moved tags could not reach them.</li>
+            <li>That incident traced back to a compromise of <code>reviewdog</code> actions days earlier (<a href="https://nvd.nist.gov/vuln/detail/CVE-2025-30154" target="_blank" rel="noopener">CVE-2025-30154</a>), showing how one poisoned action becomes a stepping stone to the next — a textbook supply-chain cascade.</li>
+            <li>The lasting lesson is structural, not about one action: the marketplace has hundreds of thousands of actions, most maintained by individuals, and a <code>uses:</code> by tag inherits whatever that account pushes next. SHA pinning plus OIDC shrinks both the "what runs" and the "what it can steal" halves of the risk.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>You pinned an action to <code>@v3.4.1</code>. Are you protected if the author's account is later compromised?</summary>
+            <div class="answer">No. A version tag — even a fully-qualified one like <code>v3.4.1</code> — is a mutable pointer the author can move to any commit. An attacker with the author's credentials can repoint it to malicious code, and your next run pulls it. Only a full 40-character commit SHA is immutable, because it is a hash of the exact tree. That is precisely how the March 2025 <code>tj-actions/changed-files</code> compromise reached victims: it moved the tags.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why is OIDC safer than storing a cloud access key as a repository secret?</summary>
+            <div class="answer">A stored key is long-lived and portable: if any step leaks it, an attacker uses it from anywhere until you notice and rotate. OIDC stores no durable credential. GitHub mints a short-lived token describing the specific run (repo, ref, environment); the cloud verifies it against a trust policy you scope and returns a credential valid for minutes and only for that job. There is no standing secret to exfiltrate, and the trust policy limits which workflow can assume the role.</div>
+          </details>
+          <details class="quiz">
+            <summary>Does SHA pinning mean you should never update your actions?</summary>
+            <div class="answer">No — that would leave known vulnerabilities in place. Pinning changes updates from <em>silent</em> to <em>reviewed</em>. Enable Dependabot for the <code>github-actions</code> ecosystem; it opens PRs that advance both the pinned SHA and its version comment, so every bump is a diff a human approves rather than a tag that moved without anyone looking.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every third-party <code>uses:</code> is pinned to a full 40-character commit SHA, not a tag, branch, or short SHA.</span></li>
+            <li><span>Each pinned SHA carries a trailing comment with the human-readable version for auditability and Dependabot.</span></li>
+            <li><span>Dependabot is enabled for the <code>github-actions</code> ecosystem so pins are updated via reviewed PRs.</span></li>
+            <li><span>Cloud deploys use OIDC federation (<code>role-to-assume</code> / workload identity) instead of stored long-lived keys.</span></li>
+            <li><span>The OIDC trust policy scopes the <code>sub</code> claim to the specific repo, ref, or environment — no wildcards.</span></li>
+            <li><span>A top-level <code>permissions:</code> block defaults the workflow to <code>contents: read</code>, widened only per job.</span></li>
+            <li><span>Secrets are injected only into the steps that need them, never handed wholesale to third-party actions.</span></li>
+            <li><span>A workflow scanner (zizmor / Semgrep) enforces pinning and least privilege in CI and fails the build on violations.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Every <code>uses:</code> runs someone else's code in your job, with your token and secrets in reach — it is a dependency you execute, across a trust boundary.</li>
+            <li>Tags and branches are mutable pointers; only a <strong>full commit SHA</strong> freezes the exact code you reviewed. Pinning to a tag is not pinning.</li>
+            <li>Replace stored cloud keys with <strong>OIDC</strong> so credentials are short-lived, run-scoped, and impossible to exfiltrate as a standing secret.</li>
+            <li>Pin, then update deliberately with <strong>Dependabot</strong>; scope <code>permissions:</code> to least privilege; enforce it all with a workflow scanner.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/1357.html" target="_blank" rel="noopener">CWE-1357</a> · <a href="https://owasp.org/Top10/A06_2021-Vulnerable_and_Outdated_Components/" target="_blank" rel="noopener">OWASP A06:2021</a> · <a href="https://docs.github.com/en/actions/security-guides/security-hardening-for-github-actions" target="_blank" rel="noopener">GitHub: Security hardening for Actions</a> · <a href="https://docs.github.com/en/actions/deployment/security-hardening-your-deployments/about-security-hardening-with-openid-connect" target="_blank" rel="noopener">GitHub: OIDC hardening</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

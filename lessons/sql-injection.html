@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SQL &amp; NoSQL Injection — Sentinel</title>
+  <meta name="description" content="How untrusted input reaches a query interpreter, how to spot it in a source review, and how parameterization stops it." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f2545b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="sql-injection">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>SQL &amp; NoSQL Injection</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Injection is the original sin of web security:</strong> data supplied by a user crosses a trust boundary and is interpreted as <em>code</em> by a query engine. When that engine is a database, the result is data theft, authentication bypass, and sometimes full server compromise. The fix is almost always the same one idea — keep the query's <em>structure</em> and its <em>data</em> in separate channels — but you have to be able to see the bug before you can fix it.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>A SQL query is a small program. When you build that program by pasting strings together, any string you paste in can contain SQL syntax — and the database has no way to know which characters you <em>meant</em> as data and which the attacker <em>added</em> as code. That ambiguity is the whole vulnerability.</p>
+          <p>Consider a login lookup built like this, with <code>email</code> coming straight from the request:</p>
+          <div class="code" data-lang="sql">
+            <div class="code-bar"><span class="lang">sql</span></div>
+            <pre><code>SELECT * FROM users WHERE email = '<span>alice@example.com</span>' AND active = 1</code></pre>
+          </div>
+          <p>Now the attacker sends the email <code>' OR '1'='1' -- </code>. String concatenation turns the query into:</p>
+          <div class="code" data-lang="sql">
+            <div class="code-bar"><span class="lang">sql</span></div>
+            <pre><code>SELECT * FROM users WHERE email = '' OR '1'='1' -- ' AND active = 1</code></pre>
+          </div>
+          <p>The <code>OR '1'='1'</code> makes the <code>WHERE</code> clause always true, and <code>--</code> comments out the rest. The query now returns every user, and the application logs the attacker in as the first row. The same mechanism supports reading arbitrary tables (via <code>UNION SELECT</code>), extracting data one bit at a time when there is no visible output (<em>blind</em> injection), and, on some engines, writing files or running commands.</p>
+          <div class="callout note">
+            <div class="callout-title">The trust boundary is the point</div>
+            The bug is not "the database is dangerous." It is that untrusted input (a <strong>source</strong>) reached a query interpreter (a <strong>sink</strong>) without ever being separated from the query's code. Hold that source → sink picture; it is the lens for the entire vulnerability catalog. See <a href="trust-boundaries.html">Trust Boundaries</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The bug looks slightly different in every language, but the tell is identical: <strong>user input concatenated or interpolated into a query string.</strong> Train your eye on the shape.</p>
+
+          <h3>Python (psycopg / sqlite3)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">users.py</span><span class="lang">python</span></div>
+              <pre><code>def find_user(conn, email):
+    # email comes from request.args — untrusted
+    q = f"SELECT id, name FROM users WHERE email = '{email}'"
+    return conn.execute(q).fetchone()</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">users.py</span><span class="lang">python</span></div>
+              <pre><code>def find_user(conn, email):
+    # value is bound separately; it can never change the query
+    q = "SELECT id, name FROM users WHERE email = ?"
+    return conn.execute(q, (email,)).fetchone()</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> an <code>f"..."</code> / <code>.format()</code> / <code>%</code> / <code>+</code> that puts a variable <em>inside</em> a SQL string. The fix uses a placeholder (<code>?</code> or <code>%s</code>) and passes the value as a separate argument. If you see the variable touching the SQL text, keep reading.</p></div>
+
+          <h3>Node.js (mysql2 / pg)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">orders.js</span><span class="lang">javascript</span></div>
+              <pre><code>app.get("/orders", (req, res) =&gt; {
+  const status = req.query.status;
+  db.query(`SELECT * FROM orders WHERE status = '${status}'`,
+    (e, rows) =&gt; res.json(rows));
+});</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">orders.js</span><span class="lang">javascript</span></div>
+              <pre><code>app.get("/orders", (req, res) =&gt; {
+  const status = req.query.status;
+  db.query("SELECT * FROM orders WHERE status = ?", [status],
+    (e, rows) =&gt; res.json(rows));
+});</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a template literal (backticks with <code>${'{...}'}</code>) inside <code>db.query(...)</code>. Backticks in a query call are a five-second red flag during review.</p></div>
+
+          <h3>NoSQL is not immune (MongoDB operator injection)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">auth.js</span><span class="lang">javascript</span></div>
+              <pre><code>// body is parsed JSON: { "user": "...", "pass": "..." }
+const u = await User.findOne({
+  username: req.body.user,
+  password: req.body.pass   // attacker sends { "$ne": null }
+});</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">auth.js</span><span class="lang">javascript</span></div>
+              <pre><code>const user = String(req.body.user);
+const pass = String(req.body.pass);   // coerce away operator objects
+const u = await User.findOne({ username: user });
+if (u &amp;&amp; await bcrypt.compare(pass, u.hash)) { /* ok */ }</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a request value passed <em>as an object</em> straight into a query filter. If <code>req.body.pass</code> can be <code>{"$ne": null}</code>, the filter matches any user. Coerce types, and never compare passwords inside the query — compare a hash in application code. See <a href="password-storage.html">Password Storage</a>.</p></div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Injection review is a <strong>sink hunt</strong>: enumerate every place a query is executed, then walk backwards to see whether untrusted data reaches it as text. See <a href="taint-mapping.html">Taint Mapping</a> for the general technique.</p>
+
+          <h4>1. Inventory the sinks</h4>
+          <p>Grep for the query entry points in your stack, then read each hit:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># raw execution APIs across common stacks
+rg -n "execute\(|executemany\(|\.query\(|\.raw\(|cursor\.execute|createQuery|Statement" --type-add 'code:*.{py,js,ts,java,go,rb,php}' -tcode</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <p>Most true positives share one of these shapes reaching a sink:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Interpolation into SQL</td><td><code>f"... {x}"</code>, <code>`... ${'{x}'}`</code>, <code>"... " + x</code></td><td class="diff-advanced">Almost always a bug</td></tr>
+                <tr><td>Placeholder + bound args</td><td><code>execute(q, (x,))</code></td><td class="diff-intro">Safe</td></tr>
+                <tr><td>ORM with raw fragment</td><td><code>.where("age &gt; " + n)</code>, <code>text("... " + n)</code></td><td class="diff-core">Check carefully</td></tr>
+                <tr><td>Dynamic identifier</td><td>table/column name from input</td><td class="diff-core">Needs an allow-list (can't be parameterized)</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the pattern as a Semgrep rule</h4>
+          <p>Turn the tell into a rule so it fires on every future PR. This one catches f-string interpolation into a Python DB call:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">sqli-fstring.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: python-sqli-fstring
+    languages: [python]
+    severity: ERROR
+    message: &gt;
+      f-string interpolated into a SQL execute() call. Use a
+      parameterized query with placeholders instead.
+    patterns:
+      - pattern: $CUR.execute(f"...{$X}...", ...)
+      - pattern-not: $CUR.execute(f"...", ...)   # constant f-string, no vars</code></pre>
+          </div>
+          <p>See <a href="semgrep.html">Writing Semgrep Rules</a> to extend this into taint mode, which follows a request parameter all the way to the sink and cuts false positives dramatically.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Parameterize everything.</strong> Placeholders (<code>?</code>, <code>%s</code>, <code>:name</code>) send data on a separate channel; the database treats it as a value, never as syntax. This is the fix in &gt;95% of cases.</li>
+            <li><strong>Use the ORM as intended.</strong> Query builders and ORMs parameterize automatically — <em>until</em> you drop to a raw fragment (<code>text()</code>, <code>.raw()</code>, string <code>.where()</code>). Those escape hatches are where ORM-based apps get injected.</li>
+            <li><strong>Identifiers need allow-lists.</strong> You cannot bind a table or column name as a parameter. If a sort column or table comes from input, map it through a fixed allow-list of known-good values — never concatenate it.</li>
+            <li><strong>Defense in depth.</strong> Give the app's database account the least privilege it needs (no <code>DROP</code>, no reading other schemas). It will not stop injection, but it caps the blast radius. See <a href="security-principles.html">Least Privilege</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We escape quotes" is not a fix</div>
+            Manual escaping and blocklists (stripping <code>'</code>, blocking the word <code>UNION</code>) are bypassed endlessly by encoding tricks, alternate syntax, and second-order injection (data stored now, used in a query later). Parameterization removes the ambiguity entirely; escaping only tries to paper over it.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>SQL injection is catalogued as <a href="https://cwe.mitre.org/data/definitions/89.html" target="_blank" rel="noopener">CWE-89</a> and sits under OWASP's <strong>A03:2021 – Injection</strong>. Despite being understood for over two decades, it remains common because the vulnerable pattern (string-built queries) is the <em>convenient</em> pattern in most languages.</p>
+          <ul>
+            <li>The 2008 <strong>Heartland Payment Systems</strong> breach — one of the largest card-data thefts of its era — began with SQL injection against a web application before the attackers pivoted deeper into the network.</li>
+            <li>The 2015 <strong>TalkTalk</strong> breach in the UK, which exposed the personal data of over 150,000 customers, was carried out with SQL injection against public-facing pages.</li>
+            <li>Automated tooling such as <code>sqlmap</code> makes exploitation of a single unparameterized parameter nearly turnkey — which is exactly why one missed sink is worth finding.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why does parameterization stop injection when manual quote-escaping does not?</summary>
+            <div class="answer">Parameterization sends the query text and the data over <em>separate channels</em>: the database compiles the query structure first, then binds values that can never be reinterpreted as syntax. Escaping keeps everything in one string and tries to neutralize dangerous characters, which fails against alternate encodings, numeric contexts, and second-order injection. It removes symptoms; parameterization removes the ambiguity.</div>
+          </details>
+          <details class="quiz">
+            <summary>An endpoint sorts results by a column name taken from <code>?sort=</code>. Can you fix it with a bound parameter?</summary>
+            <div class="answer">No. Placeholders bind <em>values</em>, not identifiers like table or column names. The correct fix is an allow-list: map the incoming string to one of a fixed set of known column names (e.g. a dictionary <code>{"date": "created_at", "name": "full_name"}</code>) and reject anything else.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your app uses an ORM. Does that mean it is safe from SQL injection?</summary>
+            <div class="answer">Mostly, but not automatically. ORMs parameterize their generated queries, so idiomatic use is safe. Injection creeps back in through raw-SQL escape hatches (<code>text()</code>, <code>.raw()</code>, string-built <code>.where()</code> fragments) and through dynamic identifiers. During review, grep for those escape hatches specifically.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every query-execution sink (<code>execute</code>, <code>.query</code>, <code>.raw</code>, <code>createQuery</code>) has been inventoried.</span></li>
+            <li><span>No user input is concatenated or interpolated into query text anywhere (no <code>f""</code>, template literals, <code>+</code>, or <code>%</code> touching SQL).</span></li>
+            <li><span>All value parameters use placeholders with separately-bound arguments.</span></li>
+            <li><span>Dynamic table/column/sort identifiers are resolved through a fixed allow-list, not concatenation.</span></li>
+            <li><span>ORM raw-SQL escape hatches (<code>text()</code>, <code>.raw()</code>, string <code>.where()</code>) are individually reviewed.</span></li>
+            <li><span>NoSQL filters coerce request values to expected types so operator objects (<code>{"$ne": …}</code>) cannot be injected.</span></li>
+            <li><span>The database account runs with least privilege to cap the blast radius of any missed sink.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Injection happens when untrusted <strong>data</strong> is interpreted as query <strong>code</strong> — a source reaching a sink without separation.</li>
+            <li>The universal tell in review is <strong>user input inside a query string</strong>; the universal fix is <strong>parameterization</strong>.</li>
+            <li>Identifiers and NoSQL operators need <strong>allow-lists and type coercion</strong>, not placeholders.</li>
+            <li>Encode the pattern as a <strong>Semgrep rule</strong> so the bug cannot silently return.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/89.html" target="_blank" rel="noopener">CWE-89</a> · <a href="https://owasp.org/Top10/A03_2021-Injection/" target="_blank" rel="noopener">OWASP A03:2021</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP SQLi Prevention Cheat Sheet</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

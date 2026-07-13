@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Code Scanning with CodeQL &amp; GHAS — Sentinel</title>
+  <meta name="description" content="How CodeQL treats code as data, how to run it in Actions, and how to read and triage the code-scanning alerts it produces." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23a78bfa' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="code-scanning-codeql">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Code Scanning with CodeQL &amp; GHAS</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Code scanning is a robot reviewer that never gets tired.</strong> GitHub Advanced Security (GHAS) runs a static analyzer — usually <strong>CodeQL</strong> — over your repository on every push and pull request, then posts findings as <em>code-scanning alerts</em>. CodeQL's trick is to compile your code into a queryable database and hunt for dangerous data flows the way you'd query a SQL table. Turning it on is a two-line settings change; getting <em>value</em> from it means understanding what it models and learning to triage what it reports.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Most linters match text patterns. CodeQL does something deeper: it treats your program as <strong>data</strong>. During a build it constructs a relational database that captures the code's structure — every function, expression, variable, and, crucially, how values flow between them. Analysis is then just running queries against that database.</p>
+          <p>The queries that matter most are <strong>taint-tracking</strong> queries. They encode the same source → sink idea that runs through the whole vulnerability catalog: a <em>source</em> is untrusted input (an HTTP parameter, a file, an environment variable); a <em>sink</em> is a dangerous operation (a SQL execute, a shell call, a file path). CodeQL asks: <em>is there any path through the program by which a value from a source reaches a sink without passing through a sanitizer?</em> If yes, that path becomes an alert. Because it reasons over data flow rather than a single line, it can connect a source in one file to a sink three functions away — something grep can never do. See <a href="taint-mapping.html">Taint Mapping</a> for the concept and <a href="codeql.html">Writing CodeQL Queries</a> for how the queries are written.</p>
+          <p>Two build models exist. For interpreted languages (Python, JavaScript/TypeScript, Ruby) CodeQL reads the source directly — no build needed. For compiled languages (Java, C/C++, C#, Go, Kotlin, Swift) it must <em>observe an actual build</em> to know what really compiled; it either autobuilds or watches your build commands. Miss the build step and it analyzes nothing.</p>
+          <p>Results are emitted as <strong>SARIF</strong> (Static Analysis Results Interchange Format), an OASIS-standard JSON format. GitHub ingests SARIF and renders it as alerts in the <em>Security</em> tab — which means any SARIF-producing tool, not just CodeQL, can feed the same interface.</p>
+          <div class="callout note">
+            <div class="callout-title">Two ways to turn it on</div>
+            <strong>Default setup</strong> is point-and-click: GitHub picks the languages and query suite and manages a workflow for you. <strong>Advanced setup</strong> commits a real <code>codeql.yml</code> workflow you control — needed when you have a custom build, want extra query packs, or must tune paths. Start with default; move to advanced when it can't express what you need.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>For a scanning lesson the "bug" is usually a <em>misconfigured pipeline</em> that reports green while checking nothing. Train your eye on the workflow, not just the app code.</p>
+
+          <h3>The workflow that silently scans nothing</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">.github/workflows/codeql.yml</span><span class="lang">yaml</span></div>
+              <pre><code>permissions:
+  contents: read           # missing security-events: write
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: github/codeql-action/init@v3
+        with:
+          languages: javascript
+      - uses: github/codeql-action/analyze@v3
+        continue-on-error: true   # failures hidden, no upload check</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">.github/workflows/codeql.yml</span><span class="lang">yaml</span></div>
+              <pre><code>permissions:
+  contents: read
+  security-events: write   # required to upload alerts
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: github/codeql-action/init@v3
+        with:
+          languages: javascript
+          queries: security-extended
+      - uses: github/codeql-action/analyze@v3</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> no <code>security-events: write</code> means the <code>analyze</code> step cannot upload SARIF — you get no alerts and often no error. <code>continue-on-error: true</code> on the analyze step buries genuine failures. And with no <code>queries:</code> you get only the default suite; <code>security-extended</code> turns on the higher-recall security queries.</div>
+
+          <h3>Compiled language with no build observed</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">codeql.yml (Java)</span><span class="lang">yaml</span></div>
+              <pre><code>- uses: github/codeql-action/init@v3
+  with:
+    languages: java
+# jumps straight to analyze — nothing was compiled,
+# so CodeQL builds an empty database
+- uses: github/codeql-action/analyze@v3</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">codeql.yml (Java)</span><span class="lang">yaml</span></div>
+              <pre><code>- uses: github/codeql-action/init@v3
+  with:
+    languages: java
+    build-mode: manual
+- run: mvn -B clean package -DskipTests   # real build
+- uses: github/codeql-action/analyze@v3</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a compiled language (java, c-cpp, csharp, go) with no build step and no <code>build-mode: autobuild</code>. Check the job log for <em>"No source code was seen during the build"</em> — that warning means the scan analyzed nothing even though the check went green.</div>
+
+          <h3>What CodeQL actually catches (and why the fix clears it)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Flagged</span><span class="file">files.js</span><span class="lang">javascript</span></div>
+              <pre><code>app.get("/download", (req, res) =&gt; {
+  // req.query.name is a source; path.join reaching
+  // fs is the sink — CodeQL traces the flow
+  const f = path.join("/data", req.query.name);
+  res.sendFile(f);   // alert: uncontrolled path
+});</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Clear</span><span class="file">files.js</span><span class="lang">javascript</span></div>
+              <pre><code>app.get("/download", (req, res) =&gt; {
+  const name = path.basename(req.query.name);   // sanitizer
+  const f = path.join("/data", name);
+  if (!f.startsWith("/data/")) return res.sendStatus(400);
+  res.sendFile(f);
+});</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> CodeQL reports the full path — source line, sink line, and the steps between. The fix inserts a <em>sanitizer</em> (<code>path.basename</code> plus a prefix check) that CodeQL recognizes as breaking the flow, so the alert closes on the next scan. See <a href="path-traversal.html">Path Traversal</a>.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Reviewing code scanning has two halves: confirm it is <strong>actually running</strong>, and confirm you can <strong>reproduce and query</strong> it locally when you need to dig.</p>
+
+          <h4>1. Inventory the scanning config</h4>
+          <p>Grep the repo for the workflow and the load-bearing lines that make it real:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># is there a CodeQL/SARIF-uploading workflow, and does it have the write scope?
+rg -n "codeql-action|upload-sarif|security-events|build-mode|queries:" .github/workflows/</code></pre>
+          </div>
+          <p>No hit for <code>security-events</code>, or a <code>continue-on-error</code> on the analyze step, or a compiled language with no build — each means alerts may never reach the Security tab. Also confirm the workflow triggers on both <code>push</code> to the default branch and <code>pull_request</code>; PR-only scanning misses drift on main, push-only misses pre-merge review.</p>
+
+          <h4>2. Reproduce it with the CodeQL CLI</h4>
+          <p>To investigate an alert (or a suspected false negative) offline, build the database and run the same suite the CI uses:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># build a database, then analyze with the standard security pack
+codeql database create db --language=javascript --source-root=.
+codeql database analyze db \
+  codeql/javascript-queries:codeql-suites/javascript-security-extended.qls \
+  --format=sarif-latest --output=results.sarif</code></pre>
+          </div>
+          <p>Open <code>results.sarif</code> to see the exact source, sink, and data-flow path for each result — the same content GitHub renders. From here you can add custom queries or tune the suite; see <a href="codeql.html">Writing CodeQL Queries</a>. For how SAST fits alongside SCA, secret scanning, and DAST, see <a href="testing-landscape.html">The Testing Landscape</a>.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Grant the scope, upload the SARIF.</strong> The workflow needs <code>security-events: write</code>; the <code>analyze</code> step must run without <code>continue-on-error</code> so a broken scan fails loudly instead of reporting green.</li>
+            <li><strong>Make sure a build is observed.</strong> For compiled languages, either let <code>autobuild</code> run or add explicit build commands after <code>init</code>. Watch for the "No source code was seen" warning — it is the number-one cause of a scanner that finds nothing.</li>
+            <li><strong>Run the right queries on the right events.</strong> Add <code>queries: security-extended</code> for higher recall, and trigger on push to the default branch <em>and</em> pull requests so nothing merges unscanned.</li>
+            <li><strong>Gate merges, but keep it usable.</strong> Make code scanning a required status check via <a href="branch-protection.html">branch protection</a> so new high-severity alerts block the PR — while routing existing debt to a backlog so you don't halt all work on day one.</li>
+            <li><strong>Defense in depth.</strong> SAST is one layer. Pair it with <a href="dependabot.html">Dependabot</a> (dependencies), <a href="secret-scanning.html">secret scanning</a> (credentials), and human review. CodeQL will not find business-logic flaws or leaked secrets.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"CodeQL is green, so we're secure" is not a fix</div>
+            A passing scan means <em>these queries found no matching data flows</em> — not that the code is safe. Static analysis has false negatives: it misses flaws it has no query for, flows through reflection or dynamic dispatch, and anything in code that never compiled. Treating a green check as proof of security, or bulk-dismissing alerts as "won't fix" to clear the dashboard, converts a useful tool into decorative theater. Triage each alert on its merits — see <a href="triage.html">Triage &amp; False Positives</a>.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Code scanning has no single CWE — CodeQL's query packs span dozens of weakness classes (injection, path traversal, deserialization, SSRF, and more), and each <em>alert</em> carries its own CWE mapping. There is likewise no OWASP Top 10 category for "not running a scanner," though failing to do so contributes to <strong>A06:2021 – Vulnerable and Outdated Components</strong> and the broader theme of insufficient verification.</p>
+          <ul>
+            <li>CodeQL grew out of <strong>Semmle</strong>, a code-analysis company GitHub acquired in 2019; the engine and its open-source query packs are maintained in the open on GitHub.</li>
+            <li>The findings interface is built on <strong>SARIF</strong>, an OASIS standard — so Semgrep, Trivy, and other tools can upload results to the same Security tab via the <code>upload-sarif</code> action, giving you one triage surface for many scanners.</li>
+            <li>After the 2021 <strong>Log4Shell</strong> disclosure, the CodeQL community shipped queries to detect vulnerable logging-call patterns — a concrete example of a query pack absorbing a new weakness class so every repo that runs the suite gets coverage.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why does CodeQL need to observe a build for Java but not for Python?</summary>
+            <div class="answer">Python is interpreted — CodeQL can read the source directly and build its database from the files as they are. Java is compiled; what actually runs depends on the build (which sources are included, what annotation processors and generated code do). To model the real program, CodeQL must watch a genuine compile. Skip the build and it produces an empty database and finds nothing, even while the check goes green.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your CodeQL workflow passes on every PR but the Security tab shows zero alerts, ever. Where do you look first?</summary>
+            <div class="answer">Two usual suspects. First, permissions: without <code>security-events: write</code> the <code>analyze</code> step can't upload SARIF, so nothing appears. Second, the build: for a compiled language, check the log for "No source code was seen during the build" — the database is empty. A <code>continue-on-error: true</code> on analyze can hide both by swallowing the failure.</div>
+          </details>
+          <details class="quiz">
+            <summary>A high-severity alert is a genuine false positive. Is dismissing it the same as ignoring the tool?</summary>
+            <div class="answer">No — dismissing with a reason (<em>false positive</em> or <em>used in tests</em>) is legitimate triage and keeps the signal clean. The anti-pattern is bulk-dismissing real alerts as "won't fix" to clear the dashboard, or assuming a green scan proves safety. Triage each alert on its merits and record why; a dismissed alert should be an argued decision, not a shortcut.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>A code-scanning workflow (default or advanced setup) exists and covers every language in the repo.</span></li>
+            <li><span>The workflow grants <code>security-events: write</code> and the <code>analyze</code> step uploads SARIF without <code>continue-on-error</code>.</span></li>
+            <li><span>Compiled languages observe a real build (autobuild or explicit commands); no "No source code was seen" warning in the log.</span></li>
+            <li><span>Scanning triggers on both push to the default branch and pull requests, and runs the <code>security-extended</code> query suite where recall matters.</span></li>
+            <li><span>New high-severity alerts are a required status check via branch protection, with existing debt tracked separately.</span></li>
+            <li><span>Alerts are triaged on their merits, not bulk-dismissed; each dismissal carries a recorded reason.</span></li>
+            <li><span>Code scanning is paired with dependency and secret scanning — SAST is treated as one layer, not the whole review.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>CodeQL models code <strong>as data</strong> and runs <strong>taint-tracking</strong> queries — source → sink, across files, beyond what grep can see.</li>
+            <li>Turning it on is easy; the common failure is a workflow that <strong>reports green while scanning nothing</strong> — missing <code>security-events: write</code> or an unobserved build.</li>
+            <li>Findings are <strong>SARIF</strong>, an open standard, so one Security tab can triage many scanners.</li>
+            <li>A green scan is <strong>absence of matched flows, not proof of safety</strong>; triage every alert and pair SAST with other layers.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://docs.github.com/en/code-security/code-scanning" target="_blank" rel="noopener">GitHub code scanning docs</a> · <a href="https://codeql.github.com/docs/" target="_blank" rel="noopener">CodeQL documentation</a> · <a href="https://sarifweb.azurewebsites.net/" target="_blank" rel="noopener">SARIF (OASIS standard)</a> · <a href="https://owasp.org/www-community/Source_Code_Analysis_Tools" target="_blank" rel="noopener">OWASP: Source Code Analysis Tools</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

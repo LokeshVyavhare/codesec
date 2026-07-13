@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Debug Interfaces (JTAG/UART/SWD) &amp; Hardcoded Keys — Sentinel</title>
+  <meta name="description" content="Physical debug ports left enabled are a superhighway into a device; that plus hardcoded keys is the embedded story." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f472b6' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="debug-interfaces">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Debug Interfaces (JTAG/UART/SWD) &amp; Hardcoded Keys</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>A debug port is root access soldered to the board.</strong> JTAG, SWD, and a serial UART console exist so engineers can halt the CPU, dump memory, and reflash firmware. Ship them enabled and anyone holding the device gets the same power — no exploit required. Pair that open port with a key hardcoded in the binary, and one recovered device compromises the entire fleet. On embedded, the trust boundary is physical, and it is the one developers forget.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>On a normal server, the attacker is on the network and the CPU is out of reach. On a physical device the attacker <em>holds the silicon</em>. That flips the whole threat model: pads, test points, and headers on the PCB are now part of your attack surface. See <a href="trust-boundaries.html">Trust Boundaries</a> — here the boundary is the enclosure, not a socket.</p>
+          <p>Three interfaces matter most:</p>
+          <ul>
+            <li><strong>JTAG</strong> — a chip-level debug bus (TCK/TMS/TDI/TDO). It lets a debugger halt the core, read and write any register or memory address, set breakpoints, and read out or reprogram flash. Full, unauthenticated control of the processor.</li>
+            <li><strong>SWD</strong> (Serial Wire Debug) — ARM's two-pin version of the same thing (SWDIO/SWCLK). Fewer wires, identical power: halt, peek, poke, reflash.</li>
+            <li><strong>UART</strong> — an asynchronous serial line (TX/RX). It usually carries a boot log and, far too often, an interactive shell. A U-Boot prompt or a root login on the console is a login with no lock on the door.</li>
+          </ul>
+          <p>The attack is not clever. Find the header (silkscreen labels, four suspiciously square vias, a logic analyzer to spot the boot chatter), connect an adapter, and start talking. A cheap FT232 reaches a UART; an OpenOCD-driven probe reaches JTAG/SWD. Within minutes an attacker can dump the entire firmware image, which is where the <em>second</em> half of this lesson lives.</p>
+          <p>Because now they have your binary. Every secret compiled into it — an AES key, an API token, a TLS private key, a hidden maintenance password — is now readable with <code>strings</code> and a hex editor. This is <a href="https://cwe.mitre.org/data/definitions/798.html" target="_blank" rel="noopener">CWE-798</a>, the use of hard-coded credentials, and it is a <em>class break</em>: the key is identical on every unit, so extracting it from one device breaks all of them. Open debug port is the <strong>source</strong>; the hardcoded secret in flash is the <strong>sink</strong>.</p>
+          <div class="callout note">
+            <div class="callout-title">"Nobody has physical access" is a design assumption, not a fact</div>
+            Routers sit in coffee shops, meters bolt to walls, medical devices go home with patients, and a competitor can buy your product on a shelf. If a device leaves your building, assume an attacker will open it, probe it, and read its flash. Design for that reader.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>You will not see JTAG in an application diff — you see it in <strong>board bring-up code, linker configs, and boot scripts</strong>. Train your eye on the register writes and build flags that decide whether the port stays open.</p>
+
+          <h3>1. Leaving the debug port fused open (STM32 option bytes)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">bringup.c</span><span class="lang">c</span></div>
+              <pre><code>void system_init(void) {
+    clock_config();
+    // SWD/JTAG left fully enabled in every build.
+    // RDP (readout protection) never set -&gt; flash dumps freely.
+    gpio_init();
+    app_main();
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">bringup.c</span><span class="lang">c</span></div>
+              <pre><code>void system_init(void) {
+    clock_config();
+#ifdef PRODUCTION
+    // Disable JTAG/SWD pins; enable readout protection.
+    disable_debug_pins();       // remap SWJ off
+    set_flash_readout_level();  // RDP level 2, one-way
+#endif
+    gpio_init();
+    app_main();
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> no build-time distinction between engineering and production firmware, and no code that touches debug-enable or readout-protection registers (<code>DBGMCU</code>, <code>FLASH_OPTR</code>, RDP, <code>SWJ</code> remap). If nothing ever locks the port, the port is open. Grep the bring-up path for a production guard.</div>
+
+          <h3>2. A root console on UART with no gate</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">inittab</span><span class="lang">config</span></div>
+              <pre><code># Serial console spawns an unauthenticated root shell.
+ttyS0::respawn:/bin/sh
+# Bootloader also drops to a prompt on any keypress.
+# setenv bootdelay 3   (U-Boot, interruptible)</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">inittab</span><span class="lang">config</span></div>
+              <pre><code># Console requires login; production images ship no shell on it.
+ttyS0::respawn:/sbin/getty -L ttyS0 115200 vt100
+# U-Boot: no interactive prompt, no boot delay.
+# setenv bootdelay 0 ; setenv bootcmd 'run secure_boot'
+# CONFIG_BOOTDELAY=-2  (disable key-interrupt)</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>::respawn:/bin/sh</code> (or <code>askfirst</code>) on a tty, a non-zero <code>bootdelay</code>, or a bootloader built without <code>CONFIG_AUTOBOOT_KEYED</code> / with an interruptible prompt. A shell or U-Boot prompt on the serial line is unauthenticated root. See <a href="secure-boot.html">Secure Boot</a> for locking the chain above it.</div>
+
+          <h3>3. Hardcoded key / backdoor account</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">crypto.c</span><span class="lang">c</span></div>
+              <pre><code>// Same key in every unit; recoverable from any flash dump.
+static const uint8_t AES_KEY[16] = {
+    0xDE,0xAD,0xBE,0xEF,0x00,0x11,0x22,0x33,
+    0x44,0x55,0x66,0x77,0x88,0x99,0xAA,0xBB };
+
+int check_admin(const char *pw) {
+    return strcmp(pw, "S3rvice!Mode") == 0;  // vendor backdoor
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">crypto.c</span><span class="lang">c</span></div>
+              <pre><code>// Per-device key derived from a hardware secret in secure storage.
+int load_device_key(uint8_t out[16]) {
+    return kdf_from_fuse(DEVICE_UID, out); // unique per unit
+}
+
+int check_admin(const char *pw) {
+    // Verify against a per-device salted hash, no static secret.
+    return verify_argon2(pw, admin_hash_from_secure_store());
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> byte-array literals named <code>KEY</code>/<code>SECRET</code>/<code>IV</code>, a <code>strcmp</code> against a literal password, or PEM text embedded in a <code>.c</code>/<code>.h</code>. Any constant secret in firmware is a fleet-wide key — see <a href="secrets-exposure.html">Secrets Exposure</a> and <a href="key-management.html">Key Management</a>.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Two hunts run in parallel: find the <strong>ports</strong> that stay open, and find the <strong>secrets</strong> baked into the image.</p>
+
+          <h4>1. Inventory debug-enable and secret sinks</h4>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># Debug / console / readout-protection touchpoints
+rg -n "DBGMCU|SWJ|JTAG|RDP|readout|bootdelay|respawn:/bin/sh|CONFIG_AUTOBOOT|getty" \
+   --type-add 'fw:*.{c,h,cfg,cmake,dts,dtsi}' -tfw -g '*inittab*' -g '*.conf'
+# Hardcoded secrets in source
+rg -n "BEGIN (RSA |EC )?PRIVATE KEY|(aes|hmac|api)_?key\s*\[|password\s*=\s*\"" -i</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>No production guard on debug pins</td><td>no <code>#ifdef PRODUCTION</code>, RDP never set</td><td class="diff-advanced">Port ships open</td></tr>
+                <tr><td>Shell/prompt on UART</td><td><code>::respawn:/bin/sh</code>, <code>bootdelay 3</code></td><td class="diff-advanced">Unauthenticated root</td></tr>
+                <tr><td>Constant key or password</td><td><code>static const key[]</code>, <code>strcmp(pw,"…")</code></td><td class="diff-advanced">Class break (CWE-798)</td></tr>
+                <tr><td>Debug enabled behind a flag</td><td><code>#ifdef DEBUG</code> toggling SWD</td><td class="diff-core">Verify the flag is off in release</td></tr>
+                <tr><td>Key in secure element / fuse</td><td><code>kdf_from_fuse(uid,…)</code></td><td class="diff-intro">Per-device, safe</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Scan the built binary, not just the source</h4>
+          <p>Secrets and open consoles show up in the artifact even when the source hides them. Confirm on the real image an attacker would dump:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">audit-fw.sh</span><span class="lang">bash</span></div>
+            <pre><code># Pull the image with OpenOCD (if the port is open, so can an attacker):
+openocd -f interface/stlink.cfg -f target/stm32f4x.cfg \
+  -c "init; reset halt; dump_image fw.bin 0x08000000 0x100000; exit"
+
+# Then triage the dump for baked-in secrets and shells:
+strings -n 8 fw.bin | rg -i "BEGIN .*PRIVATE KEY|password|/bin/sh|admin|token"
+# entropy sweep to spot embedded keys/certs the strings pass misses:
+binwalk -E fw.bin</code></pre>
+          </div>
+          <p>The fact that <code>dump_image</code> succeeded is itself the primary finding: readout protection is off. Feed the recovered image into <a href="firmware-extraction.html">Firmware Extraction</a> for deeper analysis.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Lock the port in production.</strong> Disable JTAG/SWD or set the MCU's highest readout-protection level (e.g. STM32 RDP level 2, ESP32 eFuse disable, NXP one-time-programmable debug lock) as a one-way step in the manufacturing image. Keep a separate, signed engineering build for the bench.</li>
+            <li><strong>No shell on the console.</strong> Ship production images without an interactive shell on UART, set the bootloader delay to zero, and disable the key-to-interrupt boot path. Keep the boot log if you must, but nothing that accepts input.</li>
+            <li><strong>Every secret is per-device.</strong> Derive keys from a hardware unique ID plus a secure element or eFuse so no two units share a secret. Verify passwords against per-device salted hashes. See <a href="key-management.html">Key Management</a> and <a href="password-storage.html">Password Storage</a>.</li>
+            <li><strong>Defense in depth.</strong> Encrypt flash at rest, chain it to <a href="secure-boot.html">Secure Boot</a> so a dumped-then-modified image will not run, and rate-limit or authenticate any remaining maintenance interface.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We removed the header, so JTAG is gone"</div>
+            Depopulating the connector hides nothing. The test pads and vias are still on the PCB, and an attacker with a multimeter and a soldering iron finds them in minutes. Obscurity — unlabeled pads, a custom pinout, a firmware flag you <em>could</em> flip — is not protection. The only real fix is disabling the debug logic in silicon (fuse/RDP) and making every secret unique per unit. A single global "service mode" password is a backdoor no matter how it is hidden.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>This lesson maps to two CWEs: <a href="https://cwe.mitre.org/data/definitions/1191.html" target="_blank" rel="noopener">CWE-1191</a> (on-chip debug/test interface with improper access control) and <a href="https://cwe.mitre.org/data/definitions/798.html" target="_blank" rel="noopener">CWE-798</a> (use of hard-coded credentials). There is no OWASP Top 10 entry; the relevant guidance is OWASP's IoT and Firmware Security Testing projects.</p>
+          <ul>
+            <li>Router and IoT teardowns routinely find a labeled 4-pin UART header that drops straight to a root shell or an interruptible U-Boot prompt — one of the first things hardware hackers check, and a staple of the DEF CON hardware-hacking villages.</li>
+            <li>Hard-coded credentials have driven large IoT botnets: the Mirai family spread by logging into devices with a built-in list of default and vendor-embedded username/password pairs — a class break at internet scale.</li>
+            <li>Full flash read-out over an open JTAG/SWD port is a standard research step: with readout protection unset, tools like OpenOCD dump the entire image, exposing firmware and any embedded keys for offline analysis.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why is an open JTAG port so much worse than, say, an open network port?</summary>
+            <div class="answer">JTAG is debug access at the silicon level: it can halt the CPU, read and write arbitrary memory and registers, and reprogram flash — with no authentication, because it was built for engineers on the bench. An open network port at least speaks an application protocol you can lock down. JTAG bypasses the software entirely, so no application-layer control can stop it. The defense has to happen in hardware: disable the debug logic or set readout protection.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why is one hardcoded key in firmware described as a "class break"?</summary>
+            <div class="answer">The same binary ships to every device, so the key is identical across the whole fleet. An attacker who buys one unit, opens it, and dumps flash recovers the key once and can then decrypt, impersonate, or unlock <em>every</em> device. Per-device keys derived from a hardware secret contain the damage to a single unit; a global constant makes one extraction break all of them.</div>
+          </details>
+          <details class="quiz">
+            <summary>A vendor says they secured the device by removing the debug connector from the production board. Convinced?</summary>
+            <div class="answer">No. The connector is just a convenience; the JTAG/SWD/UART signals are still present on test pads and vias, reachable with a probe and some soldering. Hiding or unlabeling the interface is security by obscurity. Real mitigation disables the debug logic in silicon (fuse or readout-protection level) so the port answers nothing even when physically located.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Production firmware disables JTAG/SWD or sets the MCU's highest readout-protection level as a one-way step.</span></li>
+            <li><span>There is a distinct, signed engineering build; debug is never enabled in the release image.</span></li>
+            <li><span>No interactive shell is spawned on any UART/serial console (<code>::respawn:/bin/sh</code>, <code>askfirst</code>) in production.</span></li>
+            <li><span>Bootloader delay is zero and the key-to-interrupt boot prompt is disabled.</span></li>
+            <li><span>No byte-array keys, embedded PEM blocks, or <code>strcmp</code> password literals exist in source or the built binary.</span></li>
+            <li><span>All keys and credentials are per-device, derived from a hardware secret (fuse/secure element), not global constants.</span></li>
+            <li><span>A <code>strings</code>/entropy sweep of the shipped image was run and turned up no secrets or shells.</span></li>
+            <li><span>Flash is encrypted at rest and chained to Secure Boot so a modified dump will not run.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>On embedded, the trust boundary is <strong>physical</strong>: pads and headers are attack surface, and a debug port is unauthenticated root in hardware.</li>
+            <li>The two tells are a <strong>debug interface left enabled</strong> (no RDP/fuse, a shell or U-Boot prompt on UART) and a <strong>secret baked into the image</strong>.</li>
+            <li>A hardcoded key is a <strong>class break</strong> — extract it from one device, own the fleet; per-device derived keys contain the blast radius.</li>
+            <li>Obscurity is not a fix: removing a header or hiding a flag protects nothing. Lock the port <em>in silicon</em> and audit the built binary, not just the source.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/1191.html" target="_blank" rel="noopener">CWE-1191</a> · <a href="https://cwe.mitre.org/data/definitions/798.html" target="_blank" rel="noopener">CWE-798</a> · <a href="https://owasp.org/www-project-firmware-security-testing-methodology/" target="_blank" rel="noopener">OWASP Firmware Security Testing Methodology</a> · <a href="https://openocd.org/doc/html/index.html" target="_blank" rel="noopener">OpenOCD User's Guide</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

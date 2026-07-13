@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Threat Modeling with STRIDE &amp; Data-Flow Diagrams — Sentinel</title>
+  <meta name="description" content="A repeatable way to predict where the bugs will be before you read a line of code, using STRIDE over a data-flow diagram." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%235b9dff' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="stride-threat-modeling">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Threat Modeling with STRIDE &amp; Data-Flow Diagrams</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Threat modeling is how you find the bugs before you read the code.</strong> You draw the system as a data-flow diagram, mark the trust boundaries, then walk each element asking one question per STRIDE letter: how could this be spoofed, tampered, repudiated, disclosed, denied, or elevated? The output is not a diagram — it is a ranked list of concrete review questions that tells you exactly where to point your limited attention.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Every vulnerability lives somewhere specific: a place where untrusted data enters, a place where a secret is stored, a place where one component trusts another. Threat modeling makes those places visible on paper so you can reason about them <em>before</em> you have 50,000 lines of code in front of you. It has two moving parts: a <strong>data-flow diagram (DFD)</strong> and the <strong>STRIDE</strong> checklist.</p>
+
+          <h3>Step 1 — Draw the data-flow diagram</h3>
+          <p>A DFD has exactly four shapes plus one line. Learn them and you can model almost anything:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Element</th><th>Meaning</th><th>Example</th></tr></thead>
+              <tbody>
+                <tr><td><strong>External entity</strong></td><td>An actor you do not control</td><td>Browser, mobile app, third-party API</td></tr>
+                <tr><td><strong>Process</strong></td><td>Code that transforms data</td><td>Web server, auth service, worker</td></tr>
+                <tr><td><strong>Data store</strong></td><td>Where data rests</td><td>Database, S3 bucket, cache, log file</td></tr>
+                <tr><td><strong>Data flow</strong></td><td>Data moving between the above</td><td>HTTP request, SQL query, message</td></tr>
+                <tr><td><strong>Trust boundary</strong></td><td>A dotted line where the level of trust changes</td><td>Internet ↔ server, app ↔ database</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>The <strong>trust boundary</strong> is the load-bearing part. Data that crosses one goes from &ldquo;an attacker can control this&rdquo; to &ldquo;my code assumes this is safe&rdquo; — and that gap is where bugs concentrate. This is the same source → sink lens from <a href="trust-boundaries.html">Trust Boundaries</a>, drawn at the level of the whole system instead of one function.</p>
+
+          <h3>Step 2 — Apply STRIDE to each element</h3>
+          <p>STRIDE is six threat categories, and each is simply the negation of a security property you want to hold:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Letter</th><th>Threat</th><th>Violates</th><th>Plain-English question</th></tr></thead>
+              <tbody>
+                <tr><td><strong>S</strong></td><td>Spoofing</td><td>Authentication</td><td>Can someone pretend to be another user or service?</td></tr>
+                <tr><td><strong>T</strong></td><td>Tampering</td><td>Integrity</td><td>Can data be modified in transit or at rest?</td></tr>
+                <tr><td><strong>R</strong></td><td>Repudiation</td><td>Non-repudiation</td><td>Can someone deny an action with no evidence to counter them?</td></tr>
+                <tr><td><strong>I</strong></td><td>Information disclosure</td><td>Confidentiality</td><td>Can data leak to someone who should not see it?</td></tr>
+                <tr><td><strong>D</strong></td><td>Denial of service</td><td>Availability</td><td>Can it be made unavailable or exhausted?</td></tr>
+                <tr><td><strong>E</strong></td><td>Elevation of privilege</td><td>Authorization</td><td>Can a low-privilege actor gain higher privilege?</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="callout note">
+            <div class="callout-title">Not every letter fits every element</div>
+            A useful shortcut: external entities are mostly exposed to <strong>S</strong> and <strong>R</strong>; data flows to <strong>T, I, D</strong>; processes to all six; data stores to <strong>T, I, R, D</strong>. You do not have to force all six onto everything — but you <em>do</em> have to consciously ask and record the answer, even if it is &ldquo;not applicable, because…&rdquo;.
+          </div>
+          <p>Walk every element, ask the questions, and write down each plausible threat plus its mitigation (or the fact that there is none). That list — not the picture — is the deliverable.</p>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>A threat model is an artifact you review like any other. The &ldquo;bug&rdquo; here is a <em>gap in the model</em>: a missing boundary, a vague threat, or an unmitigated flow. Train your eye on the shape of a weak model versus a strong one.</p>
+
+          <h3>The DFD itself: a hidden trust boundary</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">model.mmd</span><span class="lang">mermaid</span></div>
+              <pre><code>flowchart LR
+  Browser --&gt; API
+  API --&gt; DB[(Postgres)]
+  API --&gt; Cache[(Redis)]
+  %% no boundaries drawn -&gt; everything looks equally trusted</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">model.mmd</span><span class="lang">mermaid</span></div>
+              <pre><code>flowchart LR
+  subgraph Internet
+    Browser
+  end
+  subgraph VPC[&quot;Server trust zone&quot;]
+    API --&gt; DB[(Postgres)]
+    API --&gt; Cache[(Redis)]
+  end
+  Browser --&gt;|HTTPS, untrusted| API
+  %% the Internet--&gt;API flow is the boundary crossing to scrutinize</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a DFD with <em>no dotted boundaries</em>. If every element sits in one undifferentiated blob, no one has decided where trust changes — so no one has decided which flows need authentication and validation. A model without at least one boundary is not a threat model yet.</div>
+
+          <h3>A threat entry: vague vs. actionable</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">threats.yml</span><span class="lang">yaml</span></div>
+              <pre><code>- element: API
+  threat: &quot;data could be tampered with&quot;
+  mitigation: &quot;use best practices&quot;
+  status: open</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">threats.yml</span><span class="lang">yaml</span></div>
+              <pre><code>- element: &quot;Browser -&gt; API /orders flow&quot;
+  stride: T          # Tampering, crosses Internet boundary
+  threat: &quot;Client sets is_admin or price fields in JSON body&quot;
+  review_question: &quot;Does the handler re-derive price/role server-side,
+                    ignoring client-supplied values?&quot;
+  mitigation: &quot;server-side authoritative fields; schema allow-list&quot;
+  status: open</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> threats phrased as nouns (&ldquo;tampering&rdquo;) with mitigations like &ldquo;best practices&rdquo; or &ldquo;use HTTPS.&rdquo; A real threat names <em>who</em> does <em>what</em> to <em>which element</em>, and produces a <code>review_question</code> a reviewer can answer by reading one function. Grep your model for the word &ldquo;best practices&rdquo; — every hit is an un-thought-through row.</div>
+
+          <h3>Threat-model-as-code (pytm)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">tm.py</span><span class="lang">python</span></div>
+              <pre><code>login = Dataflow(user, api, &quot;POST /login&quot;)
+# no protocol/auth attributes set -&gt; tool cannot reason,
+# and the boundary crossing is invisible to STRIDE generation</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">tm.py</span><span class="lang">python</span></div>
+              <pre><code>login = Dataflow(user, api, &quot;POST /login&quot;)
+login.protocol = &quot;HTTPS&quot;
+login.isEncrypted = True
+login.crosses(internet_boundary)   # make the boundary explicit
+login.authenticatedWith = False    # attacker-controlled -&gt; S,T,I flagged</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> data flows declared without protocol, encryption, or boundary attributes. Whether your model is a drawing or code, an unannotated flow crossing a boundary is exactly the row STRIDE exists to catch — the tool (and the reviewer) can only reason about what you wrote down.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Threat modeling drives the review; it is not something you grep <em>for</em>. But you build the DFD from the code, and you keep the model honest by checking it against the real entry points. Two mechanical steps make that fast.</p>
+
+          <h4>1. Inventory the sources (external entities and inbound flows)</h4>
+          <p>Every route, listener, queue consumer, and CLI arg is a flow crossing into your trust zone. Enumerate them, then confirm each one appears in the DFD:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># entry points that should each be a boundary-crossing flow in the DFD
+rg -n "@app\.(get|post|put|delete)|@RequestMapping|http\.HandleFunc|addEventListener\('message'|\.on\('message'|createServer|consume\(" \
+  --type-add 'src:*.{py,js,ts,java,go,rb}' -tsrc</code></pre>
+          </div>
+          <p>Any hit that is not represented in the model is a blind spot — an attack surface no one has STRIDE-reviewed. See <a href="scoping.html">Scoping &amp; Threat-Model-First Reviews</a> for turning this inventory into a time-boxed plan.</p>
+
+          <h4>2. Generate threats from the model with a tool</h4>
+          <p>You can keep the model as code and let a tool emit the STRIDE checklist. <strong>pytm</strong> (OWASP) turns the DFD above into a threat report and DFD image:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">run.sh</span><span class="lang">bash</span></div>
+            <pre><code># render the diagram and the auto-derived STRIDE threat list
+python tm.py --dfd   | dot -Tpng -o dfd.png
+python tm.py --report docs/template.md &gt; threats.md</code></pre>
+          </div>
+          <p>For a GUI workflow, <strong>OWASP Threat Dragon</strong> lets you draw the DFD and attaches STRIDE threats per element, storing the model as JSON in the repo so it reviews like code. Either way, the tool proposes threats; <em>you</em> decide which are real and write the review question. See <a href="security-principles.html">Defense in Depth &amp; Least Privilege</a> for judging whether a proposed mitigation is a real boundary.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <p>&ldquo;Fixing&rdquo; a threat model means closing the gap between the model and reality, and turning each open threat into a decision. The secure pattern:</p>
+          <ul>
+            <li><strong>One boundary, then the flows across it.</strong> Draw at least one trust boundary and focus first on every flow that crosses it. Those crossings are where authentication and input validation must live.</li>
+            <li><strong>Per-element STRIDE, recorded.</strong> For each element, walk the applicable letters and write the threat <em>and</em> its disposition: mitigated (how), accepted (why), or open (owner + date). An unrecorded &ldquo;we thought about it&rdquo; is worthless in six months.</li>
+            <li><strong>Every threat becomes a review question.</strong> Convert &ldquo;spoofing of the admin API&rdquo; into &ldquo;does <code>/admin/*</code> check a session <em>and</em> a role on the server?&rdquo; That question is what a reviewer actually answers against the code.</li>
+            <li><strong>Defense in depth.</strong> Prefer mitigations that hold even if one control fails — authenticate <em>and</em> authorize, validate at the boundary <em>and</em> at the sink. See <a href="security-principles.html">security principles</a>.</li>
+            <li><strong>Keep it in the repo.</strong> Store the model next to the code and update it when the design changes, so the DFD does not silently drift out of date.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">A pretty diagram is not a threat model</div>
+            The most common broken &ldquo;fix&rdquo; is producing a nice architecture drawing, holding a one-hour meeting, and shipping. If there are no <strong>trust boundaries</strong>, no <strong>per-element STRIDE</strong>, and no <strong>tracked list of threats with owners</strong>, you have a diagram, not a threat model. The value is entirely in the enumerated, dispositioned threat list — not the picture.
+          </div>
+          <div class="callout warn">
+            <div class="callout-title">Don't threat-model everything to death</div>
+            You cannot model the entire system in infinite detail. Scope to what changed and what is high-risk (auth, payments, anything touching a trust boundary). A shallow model of the whole system plus a deep one of the risky flows beats a perfect model you never finish.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>STRIDE was created at Microsoft in 1999 and became the backbone of the Microsoft Security Development Lifecycle (SDL); the DFD-plus-STRIDE method is now the most widely taught structured approach to threat modeling. Because it is a <em>methodology</em> rather than a single weakness, it has no CWE of its own — instead, a good model surfaces the specific weaknesses (broken access control, injection, SSRF, weak crypto) that <em>do</em> have CWEs, before they ship.</p>
+          <ul>
+            <li>OWASP treats threat modeling as a foundational activity: the <a href="https://owasp.org/www-community/Threat_Modeling" target="_blank" rel="noopener">OWASP Threat Modeling</a> community page and the <a href="https://cheatsheetseries.owasp.org/cheatsheets/Threat_Modeling_Cheat_Sheet.html" target="_blank" rel="noopener">Threat Modeling Cheat Sheet</a> both recommend STRIDE-over-DFD for design review.</li>
+            <li>The 2020 <strong>Threat Modeling Manifesto</strong>, authored by a group of practitioners, distilled the practice to four questions: <em>What are we working on? What can go wrong? What are we going to do about it? Did we do a good enough job?</em> STRIDE-over-DFD is one concrete way to answer question two.</li>
+            <li>Many high-impact breaches trace back to a boundary no one modeled — an internal service reachable from the internet, an admin endpoint with no server-side authorization, a webhook that trusted its caller. None of these need a novel exploit; they need someone to have drawn the boundary and asked the STRIDE question.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why is the trust boundary the most important part of a DFD?</summary>
+            <div class="answer">Because it marks where the level of trust changes — where data goes from attacker-controlled to assumed-safe. Every flow that crosses a boundary is a place that needs authentication, authorization, and input validation. Elements that never cross a boundary rarely originate a serious bug on their own. If you draw no boundaries, you have not identified <em>where</em> to defend, so STRIDE has nothing concrete to bite on.</div>
+          </details>
+          <details class="quiz">
+            <summary>Which STRIDE letter corresponds to a low-privilege user reaching an admin-only function, and what property does it violate?</summary>
+            <div class="answer"><strong>E — Elevation of privilege</strong>, which violates <strong>authorization</strong>. The review question it generates is concrete: does every privileged endpoint verify the caller's <em>role</em> on the server, not just that they are logged in? (Confusing authentication with authorization is exactly how these bugs ship — spoofing/S is &ldquo;who are you,&rdquo; elevation/E is &ldquo;what are you allowed to do.&rdquo;)</div>
+          </details>
+          <details class="quiz">
+            <summary>Your team produced a clean architecture diagram and met for an hour. Is that a threat model?</summary>
+            <div class="answer">Not yet. A threat model needs trust boundaries drawn, STRIDE applied per element, and a recorded list of threats each marked mitigated, accepted, or open-with-an-owner. The diagram is the input; the enumerated, dispositioned threat list — turned into concrete review questions — is the actual output. Without that list, nothing is testable against the code.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>The DFD exists and shows external entities, processes, data stores, and flows — not just boxes and arrows.</span></li>
+            <li><span>At least one trust boundary is drawn, and every flow that crosses it is called out explicitly.</span></li>
+            <li><span>Every real entry point (route, listener, queue consumer, CLI) from the code inventory appears in the model.</span></li>
+            <li><span>Each element has been walked through the applicable STRIDE letters, with the answer recorded even when &ldquo;not applicable.&rdquo;</span></li>
+            <li><span>Every threat is dispositioned: mitigated (with how), accepted (with why), or open with an owner.</span></li>
+            <li><span>Each open threat has been rewritten as a concrete review question a reviewer can answer against one piece of code.</span></li>
+            <li><span>No mitigation reads &ldquo;best practices&rdquo; or &ldquo;use HTTPS&rdquo; without naming the specific control.</span></li>
+            <li><span>The model lives in the repo and is updated when the design changes.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Threat modeling predicts <strong>where</strong> bugs will be before you read code: draw a DFD, mark trust boundaries, apply STRIDE per element.</li>
+            <li>The <strong>trust boundary</strong> is the point — flows that cross it are where authentication, validation, and authorization must live.</li>
+            <li>STRIDE is just the six security properties negated: <strong>S</strong>poofing, <strong>T</strong>ampering, <strong>R</strong>epudiation, <strong>I</strong>nformation disclosure, <strong>D</strong>enial of service, <strong>E</strong>levation of privilege.</li>
+            <li>The deliverable is a <strong>dispositioned threat list turned into review questions</strong> — not a pretty diagram.</li>
+            <li>Scope it: a shallow whole-system model plus a deep model of the risky flows beats a perfect model you never finish.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://owasp.org/www-community/Threat_Modeling" target="_blank" rel="noopener">OWASP Threat Modeling</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Threat_Modeling_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Threat Modeling Cheat Sheet</a> · <a href="https://www.threatmodelingmanifesto.org/" target="_blank" rel="noopener">Threat Modeling Manifesto</a> · <a href="https://owasp.org/www-project-threat-dragon/" target="_blank" rel="noopener">OWASP Threat Dragon</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

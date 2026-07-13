@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Auto-Update Security &amp; Local Privilege — Sentinel</title>
+  <meta name="description" content="An insecure updater is remote code execution with a bow on it; how to review update integrity and local privilege." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23818cf8' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="desktop-update-privilege">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Auto-Update Security &amp; Local Privilege</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>An auto-updater is a program that downloads code and runs it — usually with high privilege, on a schedule, on every machine you shipped to.</strong> Get the integrity check wrong and you have built a botnet-delivery mechanism for whoever controls the network or the update server. Get the local privilege model wrong and any unprivileged user on the box becomes an administrator. This lesson teaches you to see both bugs in a code review and to fix them.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Strip an updater down and it does four things: it <em>asks</em> a server "is there a newer version?", it <em>downloads</em> a file, it <em>decides</em> whether to trust that file, and it <em>installs</em> it — often as SYSTEM (Windows), root (macOS/Linux), or through a privileged helper service. Every one of those steps crosses a trust boundary. See <a href="trust-boundaries.html">Trust Boundaries</a>.</p>
+          <p>The critical step is <strong>decides whether to trust</strong>. The downloaded bytes come from the network, which is attacker-controllable: a malicious Wi-Fi hotspot, a compromised CDN, a DNS hijack, or a breached update host can all substitute their own payload. If the only thing standing between those bytes and a privileged install is "we downloaded it over HTTPS," you do not have an integrity check — you have a hope.</p>
+          <div class="callout note">
+            <div class="callout-title">Transport security is not integrity</div>
+            TLS proves you are talking to <em>a</em> server with a valid certificate. It does not prove the <em>file</em> is the one your build system produced. A compromised update server serves malware over perfectly valid HTTPS. Integrity must be proven by a <strong>signature you verify against a key you pinned into the client</strong>, not by the connection.
+          </div>
+          <p>The correct model is <strong>code signing</strong> (see <a href="signing.html">Signing</a> and <a href="code-signing.html">Code Signing</a>): your build pipeline signs the update artifact with a private key held offline; the client ships with the matching public key baked in; before installing, the client verifies the signature over the downloaded bytes. An attacker who swaps the file cannot forge the signature without the private key. The server becomes untrusted plumbing — exactly what you want.</p>
+          <p>The second half of the lesson is <strong>local</strong>. Because installers run privileged, the moment where the updater writes files, launches a helper, or reads a config is a moment where a local low-privilege user may be able to interfere: swap the file after it was checked but before it runs (a <a href="race-conditions.html">TOCTOU race</a>), drop a malicious binary in a world-writable staging directory the SYSTEM service will execute, or hijack a DLL the installer loads by name. That is <strong>local privilege escalation (LPE)</strong>: turning "any user on this machine" into "administrator."</p>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>Three shapes cover most real updater bugs: no signature verification, a check-then-use race on a privileged path, and a world-writable staging directory. Train your eye on each.</p>
+
+          <h3>1. Download and run with no signature check (Electron / Node)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">updater.js</span><span class="lang">javascript</span></div>
+              <pre><code>const https = require("https");
+const { execFile } = require("child_process");
+
+// Trusts whatever the server returns. HTTPS is the ONLY check.
+async function update(url, dest) {
+  await download(url, dest);          // e.g. Setup.exe
+  execFile(dest, ["/S"]);            // runs it, elevated
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">updater.js</span><span class="lang">javascript</span></div>
+              <pre><code>const crypto = require("crypto");
+const fs = require("fs");
+
+// PUBLIC key is shipped inside the app binary, not fetched.
+const PUBKEY = fs.readFileSync(__dirname + "/pub.pem");
+
+async function update(url, sigUrl, dest) {
+  await download(url, dest);
+  const sig = await downloadBytes(sigUrl);
+  const bytes = fs.readFileSync(dest);
+  const ok = crypto.verify(null, bytes, PUBKEY, sig);   // Ed25519
+  if (!ok) { fs.unlinkSync(dest); throw new Error("bad signature"); }
+  execFile(dest, ["/S"]);
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a download immediately followed by <code>execFile</code>/<code>spawn</code>/<code>ShellExecute</code>/installer launch with <em>no</em> <code>verify</code>, <code>signature</code>, or hash comparison against a <em>pinned</em> key in between. A SHA-256 the server also serves is not integrity — the attacker serving the file serves the hash too. The trust anchor must be a public key inside the client.</div>
+
+          <h3>2. TOCTOU: verify, then a race window before use (C / Win32)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">install.c</span><span class="lang">c</span></div>
+              <pre><code>// staged at C:\ProgramData\App\stage\Setup.exe (world-writable)
+if (VerifySignature(path)) {          // TIME OF CHECK
+    // ... attacker overwrites path here ...
+    CreateProcess(path, ...);         // TIME OF USE
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">install.c</span><span class="lang">c</span></div>
+              <pre><code>// Stage in a dir only SYSTEM can write. Open ONE handle,
+// deny writers, verify and execute the SAME handle.
+HANDLE h = CreateFile(path, GENERIC_READ | GENERIC_EXECUTE,
+    FILE_SHARE_READ, NULL, OPEN_EXISTING,
+    FILE_ATTRIBUTE_NORMAL, NULL);     // no FILE_SHARE_WRITE
+if (VerifySignatureByHandle(h))       // check the bytes we hold
+    CreateProcessByHandle(h, ...);    // run those same bytes</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a path is verified and later re-opened by <em>name</em> for use, with the file living somewhere a non-admin can write (<code>C:\ProgramData\...</code>, <code>/tmp</code>, <code>%TEMP%</code>). The gap between check and use is the bug. Fix: stage in an admin-only directory and operate on a single locked handle so the bytes cannot change under you. See <a href="race-conditions.html">Race Conditions</a>.</div>
+
+          <h3>3. Privileged service executes from a world-writable path (systemd / Linux)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">app-updater.service</span><span class="lang">ini</span></div>
+              <pre><code>[Service]
+User=root
+# /opt/app/staging is 0777 so the GUI (any user) can drop updates
+ExecStart=/opt/app/staging/apply-update.sh</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">app-updater.service</span><span class="lang">ini</span></div>
+              <pre><code>[Service]
+User=root
+# 0755 root:root — only root can write what root will run
+ExecStart=/usr/lib/app/apply-update
+# helper re-verifies the signature before applying; drops privilege
+# for everything that does not strictly need root
+NoNewPrivileges=yes
+ProtectSystem=strict</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a root/SYSTEM service whose <code>ExecStart</code> (or a script it calls, or a directory it loads plugins/DLLs from) is writable by non-root. Check the permissions of every path a privileged process reads or executes. If a normal user can write it, a normal user can become root. See <a href="access-control.html">Access Control</a> and <a href="dll-hijacking.html">DLL Hijacking</a>.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>An updater review has two hunts: <strong>integrity</strong> (does trusted code verify the payload against a pinned key before running it?) and <strong>local privilege</strong> (can a low-privilege user influence what the privileged installer reads, writes, or runs?).</p>
+
+          <h4>1. Inventory the sinks</h4>
+          <p>Find where downloaded bytes turn into running code, and where privileged processes touch attacker-reachable paths:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># download-then-execute and elevation sinks
+rg -n "execFile|spawn|CreateProcess|ShellExecute|system\(|os/exec|runas|AuthorizationExecuteWithPrivileges|autoUpdater|electron-updater|Sparkle|WinSparkle" \
+   --type-add 'src:*.{js,ts,c,cpp,cs,go,swift,m,py}' -tsrc
+
+# world-writable / temp staging that a privileged step later trusts
+rg -n "ProgramData|/tmp/|%TEMP%|GetTempPath|mkdtemp|0777|FILE_SHARE_WRITE" -tsrc</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Download → run, no verify</td><td><code>download(url); execFile(dest)</code></td><td class="diff-advanced">Almost always RCE</td></tr>
+                <tr><td>Hash from same server</td><td>compare SHA the update host also serves</td><td class="diff-advanced">Not integrity</td></tr>
+                <tr><td>Signature vs. pinned key</td><td><code>crypto.verify(bytes, PUBKEY, sig)</code></td><td class="diff-intro">Correct anchor</td></tr>
+                <tr><td>Verify path, run path by name</td><td>check then <code>CreateProcess(path)</code></td><td class="diff-core">TOCTOU — check the staging ACL</td></tr>
+                <tr><td>Privileged exec of writable path</td><td>root service runs <code>/tmp/x.sh</code></td><td class="diff-advanced">Local priv-esc</td></tr>
+                <tr><td>Update URL over HTTP / not pinned</td><td><code>http://updates/...</code></td><td class="diff-core">Downgrade / MITM feed</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the pattern as a Semgrep rule</h4>
+          <p>Make "download then execute with no verification between" fail CI. This flags an <code>execFile</code> reached right after a download when no <code>verify</code> call appears in the function:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">updater-no-verify.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: updater-exec-without-signature-check
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: &gt;
+      Downloaded artifact is executed without a signature check
+      against a pinned public key. Verify before running.
+    patterns:
+      - pattern: |
+          await download(...)
+          ...
+          $EXEC(...)
+      - metavariable-pattern:
+          metavariable: $EXEC
+          patterns:
+            - pattern-either:
+                - pattern: execFile
+                - pattern: spawn
+      - pattern-not-inside: |
+          ...
+          crypto.verify(...)
+          ...</code></pre>
+          </div>
+          <p>Complement it with a filesystem check: audit ACLs on every staging directory and every <code>ExecStart</code>. On Windows, <code>icacls</code> the update folder and confirm no <code>(F)</code>/<code>(M)</code> for <code>Users</code> or <code>Everyone</code>; on Linux, confirm privileged units run only root-owned, non-world-writable paths. See <a href="semgrep.html">Writing Semgrep Rules</a>.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Verify a signature against a pinned key.</strong> Sign the artifact in the build pipeline with a private key held offline (ideally in an HSM); ship the public key <em>inside</em> the client. Verify over the exact downloaded bytes before any execution. Prefer frameworks that do this for you — Sparkle/WinSparkle (EdDSA), Electron's <code>autoUpdater</code> backed by OS code signing, TUF/The Update Framework for the feed. See <a href="code-signing.html">Code Signing</a>.</li>
+            <li><strong>Pin the transport, but do not rely on it.</strong> Fetch the feed and artifacts over HTTPS and reject downgrades to HTTP. Treat this as defense in depth on top of signatures, never as the integrity check itself.</li>
+            <li><strong>Stage where only the privileged account can write.</strong> Download and verify inside a directory whose ACL grants write only to SYSTEM/root. This closes the TOCTOU window because no unprivileged user can swap the file between check and use. Operate on a single locked handle where the platform allows.</li>
+            <li><strong>Keep the privileged surface tiny.</strong> If a helper service performs the install, give it one narrow, authenticated command ("apply <em>this verified</em> package"), not "run whatever path the client hands me." Drop privileges for everything that does not need root. See <a href="security-principles.html">Least Privilege</a>.</li>
+            <li><strong>Prevent rollback.</strong> Reject updates older than the installed version and require a monotonic version in the signed metadata, so an attacker cannot serve a correctly-signed <em>old</em> build with a known vulnerability.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We check the SHA-256, so we're fine" — no</div>
+            A hash only proves the file matches <em>a value you were told</em>. If that value comes from the same server (or same connection) that served the file, an attacker who controls the download controls the hash too. A hash is integrity <em>only</em> when the hash itself is delivered inside something you already trust — i.e. a signature you verify against a pinned key. Unpinned HTTPS + SHA is a common broken "fix." So is verifying the signature but then re-opening the file <em>by name</em> for the actual install (re-introducing the TOCTOU you just closed).
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Insecure updaters map to <a href="https://cwe.mitre.org/data/definitions/494.html" target="_blank" rel="noopener">CWE-494: Download of Code Without Integrity Check</a>, and the local-privilege half to <a href="https://cwe.mitre.org/data/definitions/269.html" target="_blank" rel="noopener">CWE-269: Improper Privilege Management</a> (with TOCTOU as <a href="https://cwe.mitre.org/data/definitions/367.html" target="_blank" rel="noopener">CWE-367</a>). There is no single OWASP Top 10 slot — this is desktop/native territory rather than web — though it overlaps OWASP's Software &amp; Data Integrity Failures theme.</p>
+          <ul>
+            <li>The <strong>Evilgrade</strong> toolkit (first released 2008 and maintained for years) exists solely to abuse updaters: when a client fetches its update feed over an unauthenticated channel, Evilgrade impersonates the server and delivers a signed-looking payload. It works against any product whose "integrity" was just the connection.</li>
+            <li><strong>NotPetya (2017)</strong> spread by compromising the update mechanism of Ukrainian accounting software (M.E.Doc): attackers pushed a malicious signed update through the vendor's own channel. It is a supply-chain-plus-updater reminder that even signing does not help if the signing key or build server is compromised — which is why you also protect the pipeline. See <a href="slsa-attestation.html">SLSA &amp; Attestation</a>.</li>
+            <li>Privileged updater/helper services are a recurring source of <strong>local privilege escalation</strong> CVEs across major desktop apps and browsers — typically a world-writable staging path or a DLL/helper loaded from an attacker-writable location. The pattern, not any one CVE number, is what to internalize.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>The updater downloads over HTTPS and checks the file's SHA-256 against a hash from the same API. Is that sufficient integrity?</summary>
+            <div class="answer">No. HTTPS authenticates the connection, not the artifact, and the SHA-256 comes from the very server that served the file — an attacker who controls the download (a breached CDN, a rogue update host, a MITM with a mis-issued cert) controls the hash too. Integrity requires a signature verified against a public key <em>pinned inside the client</em>, so the trust anchor is not the network or the server.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your updater verifies the installer's signature, then calls <code>CreateProcess</code> on the same path. The file lives in <code>C:\ProgramData\App\stage</code>. Why might this still be exploitable?</summary>
+            <div class="answer">It is a TOCTOU race (CWE-367). If <code>C:\ProgramData\App\stage</code> is writable by normal users, an attacker can overwrite the file in the window between the signature check (time of check) and <code>CreateProcess</code> (time of use), so a privileged process runs unverified bytes — local privilege escalation. Fix: stage in a directory only SYSTEM can write, and verify and execute a single locked handle rather than re-opening by name.</div>
+          </details>
+          <details class="quiz">
+            <summary>Signatures are verified correctly. Why still refuse updates older than the installed version?</summary>
+            <div class="answer">To stop a rollback (downgrade) attack. An old build was signed with the same key, so its signature is still valid — but it may contain a patched vulnerability. Without a monotonic-version check in the signed metadata, an attacker can serve a genuine older release and re-open a bug you already fixed. Anti-rollback is part of a complete integrity story, not just signature verification.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>The update artifact's signature is verified against a public key <strong>pinned inside the client</strong>, over the exact downloaded bytes, before any execution.</span></li>
+            <li><span>Verification is not merely a hash or TLS connection — the trust anchor is a key the attacker cannot serve.</span></li>
+            <li><span>The feed and artifacts are fetched over HTTPS with no silent downgrade to HTTP.</span></li>
+            <li><span>Signed metadata carries a monotonic version and the client rejects older builds (anti-rollback).</span></li>
+            <li><span>Staging directories are writable only by the privileged install account (verified via <code>icacls</code> / <code>ls -l</code>), closing the TOCTOU window.</span></li>
+            <li><span>The privileged helper/service exposes a narrow, authenticated command and does not run arbitrary client-supplied paths; it re-verifies before applying.</span></li>
+            <li><span>Every path a privileged process executes, loads (DLLs/plugins), or reads config from is owned by root/SYSTEM and not world-writable.</span></li>
+            <li><span>The build/signing pipeline and key are protected (offline/HSM key, restricted CI) so the channel itself cannot be weaponized.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>An updater downloads code and runs it privileged — treat it as a remote-code-execution surface, because that is exactly what a broken one is.</li>
+            <li>Integrity means a <strong>signature verified against a pinned key</strong>, not HTTPS and not a server-supplied hash.</li>
+            <li>The privileged install step is a local-privilege minefield: close TOCTOU windows with admin-only staging and locked handles, and never let a root process trust a world-writable path.</li>
+            <li>Round it out with transport pinning, anti-rollback, a tiny privileged surface, and a protected signing pipeline.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/494.html" target="_blank" rel="noopener">CWE-494</a> · <a href="https://cwe.mitre.org/data/definitions/269.html" target="_blank" rel="noopener">CWE-269</a> · <a href="https://cwe.mitre.org/data/definitions/367.html" target="_blank" rel="noopener">CWE-367 (TOCTOU)</a> · <a href="https://theupdateframework.io/" target="_blank" rel="noopener">The Update Framework (TUF)</a> · <a href="https://slsa.dev/" target="_blank" rel="noopener">SLSA</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Secure_Product_Design_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Secure Product Design</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

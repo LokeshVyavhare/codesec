@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Self-Hosted Runner &amp; Artifact-Poisoning Risks — Sentinel</title>
+  <meta name="description" content="Why self-hosted CI runners on public repos are dangerous, how to keep them ephemeral and isolated, and how to stop artifact and cache poisoning." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23a78bfa' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="self-hosted-runners">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Self-Hosted Runner &amp; Artifact-Poisoning Risks</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>A self-hosted runner runs your CI on <em>your</em> machine — and, on a public repo, anyone's pull request can run code on it.</strong> Unlike GitHub's disposable cloud VMs, a self-hosted runner persists between jobs: it keeps files, caches, credentials, and network access to whatever it can reach. That persistence is exactly what an attacker wants. Keep runners ephemeral, isolated from anything sensitive, and never let untrusted forks touch them.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>GitHub's hosted runners are fresh, throwaway VMs: a job starts on a clean machine and the machine is destroyed afterward. A <strong>self-hosted runner</strong> is a long-lived process you install on hardware you control — a VM, a container host, a bare-metal box in your office. You use them for speed, for special hardware (GPUs, ARM, big caches), or to reach internal networks. That last reason is also the danger: the runner sits <em>inside</em> your trust boundary.</p>
+          <p>Two properties make self-hosted runners a distinct risk class:</p>
+          <ul>
+            <li><strong>Persistence.</strong> The default runner is <em>not</em> reset between jobs. Anything one job writes to disk — a poisoned binary, an added <code>PATH</code> entry, a backdoored <code>~/.bashrc</code>, a modified toolchain — is still there when the next job runs. Job N poisons the environment; job N+1 (maybe a trusted release build) inherits it.</li>
+            <li><strong>Reach.</strong> The runner can talk to whatever its network lets it: the cloud metadata endpoint (<code>169.254.169.254</code>), internal services, other runners, secret stores. Code execution on the runner is code execution inside your perimeter.</li>
+          </ul>
+          <p>Now add the trigger. On a <strong>public repository</strong>, a fork's pull request runs workflows. If those workflows are routed to a self-hosted runner, a stranger's PR — build scripts, test code, a malicious <code>Makefile</code> — executes on your persistent, well-connected machine. GitHub warns against this in bold for exactly this reason. The <a href="pull-request-target.html">pull_request_target</a> trigger makes it worse: it runs with a read/write token and repo secrets in scope.</p>
+          <div class="callout danger">
+            <div class="callout-title">The core rule</div>
+            <strong>Do not use self-hosted runners with public repositories.</strong> A malicious fork PR = arbitrary code on your machine. If you must, the runner has to be single-use (destroyed after every job) and isolated so that compromise buys the attacker nothing. Everything below is how you get there.
+          </div>
+          <p>This is a textbook <a href="trust-boundaries.html">trust-boundary</a> failure: untrusted input (fork code) is a <strong>source</strong>; the shell on your runner is the <strong>sink</strong>; the persistent disk and network are the blast radius.</p>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>These bugs live in workflow YAML and runner configuration. Train your eye on <em>who can trigger the job</em>, <em>what the runner keeps between jobs</em>, and <em>what an artifact is trusted to be</em>.</p>
+
+          <h3>1. A self-hosted runner exposed to fork PRs</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">.github/workflows/ci.yml</span><span class="lang">yaml</span></div>
+              <pre><code>on: [pull_request]        # any fork can trigger this
+jobs:
+  build:
+    runs-on: self-hosted  # runs a stranger's PR on our box
+    steps:
+      - uses: actions/checkout@v4
+      - run: make test     # attacker controls the Makefile</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">.github/workflows/ci.yml</span><span class="lang">yaml</span></div>
+              <pre><code>on: [pull_request]
+jobs:
+  build:
+    runs-on: ubuntu-latest   # ephemeral GitHub-hosted VM
+    steps:
+      - uses: actions/checkout@v4
+      - run: make test
+# Self-hosted work happens only on push to a protected
+# branch, in a separate workflow, never from forks.</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>runs-on: self-hosted</code> (or a custom label) in a workflow whose <code>on:</code> includes <code>pull_request</code> or <code>pull_request_target</code>, in a <em>public</em> repo. Grep every workflow for the runner label and check its triggers. Fork PRs and self-hosted runners must never meet.</p></div>
+
+          <h3>2. A persistent runner that trusts leftover state</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">register-runner.sh</span><span class="lang">bash</span></div>
+              <pre><code># long-lived runner: state survives every job
+./config.sh --url "$REPO" --token "$TOK" \
+  --labels build
+./run.sh          # loops forever, reuses the same disk
+# job N can write ~/.npmrc, poison the tool cache,
+# and job N+1 will happily use it</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">register-runner.sh</span><span class="lang">bash</span></div>
+              <pre><code># ephemeral: one job, then the process exits and the
+# whole host/container is torn down and rebuilt
+./config.sh --url "$REPO" --token "$TOK" \
+  --labels build --ephemeral
+./run.sh          # exits after a single job
+# orchestrator (ARC / autoscaler) destroys the pod
+# and provisions a clean one for the next job</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>config.sh</code> without <code>--ephemeral</code>, or a runner service that loops (<code>run.sh</code> restarting in place). Ephemeral runners take exactly one job and die. If the same disk serves two jobs, poisoning is possible. Prefer <a href="https://github.com/actions/actions-runner-controller" target="_blank" rel="noopener">Actions Runner Controller (ARC)</a>, which gives one fresh pod per job.</p></div>
+
+          <h3>3. Trusting an artifact / cache across a trust boundary</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">deploy.yml</span><span class="lang">yaml</span></div>
+              <pre><code>jobs:
+  deploy:
+    runs-on: self-hosted
+    steps:
+      # artifact built by an untrusted PR job
+      - uses: actions/download-artifact@v4
+        with: { name: app-binary }
+      - run: ./app-binary --release   # run as-is, no checks</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">deploy.yml</span><span class="lang">yaml</span></div>
+              <pre><code>jobs:
+  deploy:
+    runs-on: self-hosted
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: app-binary }
+      # verify provenance + integrity before trusting it
+      - run: |
+          sha256sum -c app-binary.sha256
+          cosign verify-blob --certificate app-binary.cert \
+            --signature app-binary.sig app-binary
+      - run: ./app-binary --release</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>download-artifact</code> or a restored cache consumed by a privileged/deploy job without integrity or provenance checks — especially when a lower-trust job produced it. An artifact is just bytes an earlier job wrote; treat it as untrusted input until verified. See <a href="pipeline-secrets.html">Pipeline Secrets</a> and <a href="slsa-attestation.html">SLSA &amp; Attestation</a>.</p></div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>The review is a two-part sweep: which workflows target self-hosted runners, and which of those can be reached by untrusted code or trust across a boundary.</p>
+
+          <h4>1. Inventory the runner sinks</h4>
+          <p>Enumerate every workflow that uses a self-hosted runner, then read its triggers:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># self-hosted runner usage + the risky triggers, together
+rg -n "runs-on:.*self-hosted|labels:\s*\[?.*self-hosted|pull_request_target|download-artifact|actions/cache" .github/workflows/
+# non-ephemeral runner registration on the host side
+rg -n "config\.sh" --glob '!**/node_modules/**' | rg -v -- "--ephemeral"</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Self-hosted + fork trigger (public repo)</td><td><code>runs-on: self-hosted</code> under <code>on: pull_request</code></td><td class="diff-advanced">Critical — remove or gate</td></tr>
+                <tr><td>Non-ephemeral runner</td><td><code>config.sh</code> without <code>--ephemeral</code></td><td class="diff-advanced">State poisoning risk</td></tr>
+                <tr><td>Unverified artifact in a privileged job</td><td><code>download-artifact</code> → run/deploy</td><td class="diff-core">Verify provenance first</td></tr>
+                <tr><td>Cache shared across trust levels</td><td><code>actions/cache</code> key writable by PR jobs</td><td class="diff-core">Cache poisoning risk</td></tr>
+                <tr><td>Runner with cloud/admin credentials</td><td>runner IAM role, metadata reachable</td><td class="diff-advanced">Huge blast radius</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode it as a Semgrep rule</h4>
+          <p>Fire on every future PR that pairs a self-hosted runner with a fork-reachable trigger:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">selfhosted-fork.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: self-hosted-runner-on-fork-trigger
+    languages: [yaml]
+    severity: ERROR
+    message: &gt;
+      Self-hosted runner in a workflow triggered by pull_request /
+      pull_request_target. On a public repo a fork PR runs code on
+      your machine. Use an ephemeral, isolated runner or a hosted one.
+    patterns:
+      - pattern: |
+          on: [..., pull_request, ...]
+          ...
+          runs-on: self-hosted
+</code></pre>
+          </div>
+          <p>Also enforce it at the org level: GitHub lets you restrict which repositories a runner group serves, and code scanning ships a <code>self-hosted-runner</code> query family. See <a href="code-scanning-codeql.html">Code Scanning with CodeQL</a> and <a href="org-security.html">Organization Security</a>.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Keep untrusted code off self-hosted runners.</strong> For public repos, build fork PRs on GitHub-hosted runners. Reserve self-hosted runners for trusted events — pushes to protected branches, tags, or <code>workflow_dispatch</code> by maintainers.</li>
+            <li><strong>Make every runner ephemeral.</strong> Register with <code>--ephemeral</code> and provision one clean host/container per job. <a href="https://github.com/actions/actions-runner-controller" target="_blank" rel="noopener">ARC</a> on Kubernetes does this natively: a job gets a fresh pod, the pod is deleted afterward. No persistence, no cross-job poisoning.</li>
+            <li><strong>Isolate the runner.</strong> Run it as a low-privilege user in a dedicated network segment. No access to production, no standing cloud admin credentials, and block the metadata endpoint (<code>169.254.169.254</code>) so a compromised job cannot steal the instance role. Least privilege caps the blast radius. See <a href="security-principles.html">Security Principles</a>.</li>
+            <li><strong>Scope runner groups.</strong> At the org level, bind each runner group to a specific set of repos so a new or forked repo can't schedule jobs on your sensitive runners.</li>
+            <li><strong>Verify artifacts and caches.</strong> Treat any artifact or restored cache as untrusted until you check its integrity and provenance — checksums plus signatures (<a href="signing.html">Signing</a>, <a href="slsa-attestation.html">SLSA</a>). Never restore a cache written by a lower-trust job into a privileged one.</li>
+            <li><strong>Pin what runs.</strong> Combine with pinned <a href="third-party-actions.html">third-party actions</a> and a least-privilege <a href="github-token.html">GITHUB_TOKEN</a> so even trusted jobs on the runner have minimal power.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">Broken "fix": gating with <code>if:</code> on the same workflow</div>
+            Adding <code>if: github.event.pull_request.head.repo.fork == false</code> to a <em>step</em> does not save you — the job's checkout and earlier steps may already have run the fork's code, and <code>pull_request_target</code> checks out the PR head while holding secrets. Job-level and label-based restrictions are also bypassable if the runner is persistent: one earlier malicious job poisons the machine for the next legitimate one. The only robust fixes are <strong>don't route untrusted code to the runner at all</strong> and <strong>make the runner single-use and isolated</strong>. A conditional is a speed bump, not a boundary.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>The weakness class is <a href="https://cwe.mitre.org/data/definitions/668.html" target="_blank" rel="noopener">CWE-668: Exposure of Resource to Wrong Sphere</a> — a resource (your machine, its network, its persistent state) is exposed to a sphere (anonymous fork contributors) that should never reach it. There is no dedicated OWASP Top 10 entry, but it maps to <strong>OWASP CI/CD Top 10 — CICD-SEC-6 (Insufficient Credential Hygiene)</strong> and <strong>CICD-SEC-4 (Poisoned Pipeline Execution, "PPE")</strong>, the umbrella term security researchers use for exactly this attack.</p>
+          <ul>
+            <li><strong>Poisoned Pipeline Execution is a documented, recurring finding.</strong> Security firms (notably Cider/Palo Alto's CI/CD research) have repeatedly demonstrated taking over open-source projects' self-hosted runners via fork PRs, then pivoting to cloud credentials and release-signing keys. GitHub responded by adding the "requires approval for first-time contributors" default and the prominent security warning on self-hosted runners.</li>
+            <li><strong>Non-ephemeral runners enable cross-job poisoning.</strong> Because the default runner reuses its disk, a malicious job can drop binaries onto <code>PATH</code>, alter the tool cache, or leave a backdoor that a later trusted build inherits — a supply-chain foothold, not just a single compromised job.</li>
+            <li><strong>Cache and artifact poisoning are real primitives.</strong> Actions caches are scoped per branch/key; researchers have shown low-privilege jobs writing cache entries later restored by privileged jobs, turning a shared cache into a code-delivery channel. Treat restored caches like downloaded input.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why is a self-hosted runner riskier than a GitHub-hosted one for a public repo?</summary>
+            <div class="answer">Hosted runners are fresh, throwaway VMs destroyed after each job, with no standing access to your infrastructure. A self-hosted runner is a long-lived machine <em>inside</em> your network that keeps state between jobs and often has credentials or internal reach. On a public repo, a fork's pull request can run code on it — so a stranger gets code execution on a persistent, well-connected box. Persistence + reach + an untrusted trigger is the whole problem.</div>
+          </details>
+          <details class="quiz">
+            <summary>What does registering a runner with <code>--ephemeral</code> actually prevent?</summary>
+            <div class="answer">Cross-job state poisoning. An ephemeral runner accepts exactly one job and then exits, and its host/container is destroyed and rebuilt clean for the next job. That means a malicious job cannot leave behind poisoned binaries, altered caches, or backdoored dotfiles for a later trusted job to inherit. It does not, by itself, stop a single malicious job from abusing the network or credentials it can reach — you still need isolation and least privilege.</div>
+          </details>
+          <details class="quiz">
+            <summary>A deploy job downloads an artifact built by an earlier PR job and runs it. What's wrong?</summary>
+            <div class="answer">The artifact is untrusted input crossing a trust boundary. Whoever controlled the earlier job controlled the bytes in that artifact, so running it in a privileged deploy job hands them execution. Verify integrity and provenance first — checksums plus a signature you trust (cosign / SLSA attestation) — and never let a lower-trust job's output flow unverified into a higher-trust job.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>No workflow pairs <code>runs-on: self-hosted</code> with a fork-reachable trigger (<code>pull_request</code>, <code>pull_request_target</code>) on a public repo.</span></li>
+            <li><span>Every self-hosted runner is registered with <code>--ephemeral</code> (or managed by ARC/an autoscaler) so it takes one job and is destroyed.</span></li>
+            <li><span>Runners run as a low-privilege user, in an isolated network segment, with no standing production or cloud-admin credentials.</span></li>
+            <li><span>The cloud metadata endpoint (<code>169.254.169.254</code>) is blocked from runner jobs.</span></li>
+            <li><span>Runner groups are scoped to a specific allow-list of repositories at the org level.</span></li>
+            <li><span>Artifacts and restored caches consumed by privileged jobs have their integrity and provenance verified before use.</span></li>
+            <li><span>Caches are not shared from lower-trust (PR) jobs into higher-trust (release/deploy) jobs.</span></li>
+            <li><span>Runner jobs use a least-privilege <code>GITHUB_TOKEN</code> and pinned third-party actions.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>A self-hosted runner is a persistent, well-connected machine inside your trust boundary — on a public repo, fork PRs can run code on it.</li>
+            <li>The two amplifiers are <strong>persistence</strong> (state survives between jobs) and <strong>reach</strong> (network + credentials). Kill both: <strong>ephemeral + isolated</strong>.</li>
+            <li>Never route untrusted (fork) code to self-hosted runners; scope runner groups and block the metadata endpoint.</li>
+            <li>Artifacts and caches are untrusted input across a trust boundary — verify integrity and provenance before a privileged job trusts them.</li>
+            <li>Conditionals and label tricks are speed bumps, not boundaries; the real controls are architectural.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/668.html" target="_blank" rel="noopener">CWE-668</a> · <a href="https://docs.github.com/en/actions/hosting-your-own-runners/managing-self-hosted-runners/about-self-hosted-runners#self-hosted-runner-security" target="_blank" rel="noopener">GitHub — Self-hosted runner security</a> · <a href="https://owasp.org/www-project-top-10-ci-cd-security-risks/" target="_blank" rel="noopener">OWASP Top 10 CI/CD Security Risks</a> · <a href="https://github.com/actions/actions-runner-controller" target="_blank" rel="noopener">Actions Runner Controller (ARC)</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

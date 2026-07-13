@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Insecure Storage &amp; IPC/Intents — Sentinel</title>
+  <meta name="description" content="Where Android apps leak: world-readable storage and over-exposed components reachable by other apps, and how to review both." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23fb7185' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="android-storage-ipc">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Insecure Storage &amp; IPC/Intents</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>An Android app is not an island.</strong> It shares one device with hundreds of other apps, and the OS mediates between them. Two mistakes leak a surprising amount: writing sensitive data where any app can read it, and exposing an app component so any other app can invoke it. Both are quiet — no crash, no error — until another app on the phone reaches in and takes what it wants.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Android's security model rests on the <strong>app sandbox</strong>. Each installed app gets its own Linux UID and a private data directory (<code>/data/data/&lt;package&gt;/</code>) that only that UID can read. If your data stays inside the sandbox and your components stay private, other apps cannot touch them. Vulnerabilities are almost always a <em>hole punched in the sandbox</em> — a place where data or control crosses the app's trust boundary to code you do not own. See <a href="trust-boundaries.html">Trust Boundaries</a>.</p>
+
+          <h3>Hole 1: storage that leaves the sandbox</h3>
+          <p>Not every write lands in the private directory. Historically, <code>MODE_WORLD_READABLE</code> made a file readable by every app on the device. Anything written to <strong>external storage</strong> (<code>getExternalStorageDir()</code>, the SD card) is world-readable by design on older devices and reachable by any app holding the storage permission. And "private" storage is only private from <em>other apps</em> — on a rooted device or via a device backup, the bytes are plain to see. Storing a token, a password, or PII as cleartext in any of these places is <strong>CWE-312 / M9: Insecure Data Storage</strong>.</p>
+
+          <h3>Hole 2: components that anyone can start</h3>
+          <p>An app is built from four component types — <code>Activity</code>, <code>Service</code>, <code>BroadcastReceiver</code>, and <code>ContentProvider</code>. Each is declared in <code>AndroidManifest.xml</code>. A component is either <strong>private</strong> (only your app can invoke it) or <strong>exported</strong> (any app can send it an <code>Intent</code>). A component becomes exported when you set <code>android:exported="true"</code> — or, on older <code>targetSdk</code> levels, simply by declaring an <code>&lt;intent-filter&gt;</code>, which flips the default to exported. An exported component is an <strong>entry point into your app from untrusted code</strong>. That is the whole IPC attack surface: over-exposure (CWE-926) plus trusting the Intent that arrives (CWE-200 and friends).</p>
+
+          <div class="callout note">
+            <div class="callout-title">The Intent is untrusted input</div>
+            When another app sends you an Intent, every extra, action, and data URI in it is attacker-controlled — exactly like an HTTP request parameter. An exported component is your <strong>sink</strong>; the calling app is the <strong>source</strong>. If the component reads a file path, a URL, or a user id straight out of the Intent and acts on it, you have crossed a trust boundary without validation.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The bugs are visible in the manifest and in a handful of storage/IPC APIs. Train your eye on three shapes: world-accessible writes, exported components with no guard, and a <code>ContentProvider</code> that trusts its query.</p>
+
+          <h3>Storing a token in world-readable / external storage</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">TokenStore.kt</span><span class="lang">kotlin</span></div>
+              <pre><code>// World-readable prefs — any app can read the token
+val prefs = getSharedPreferences(
+    "auth", Context.MODE_WORLD_READABLE)
+prefs.edit().putString("jwt", token).apply()
+
+// ...or dumped as cleartext onto shared external storage
+val f = File(getExternalFilesDir(null), "session.txt")
+f.writeText(token)</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">TokenStore.kt</span><span class="lang">kotlin</span></div>
+              <pre><code>// Keep it in the sandbox AND encrypt at rest.
+val key = MasterKey.Builder(context)
+    .setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
+val prefs = EncryptedSharedPreferences.create(
+    context, "auth", key,
+    PrefKeyEncryptionScheme.AES256_SIV,
+    PrefValueEncryptionScheme.AES256_GCM)
+prefs.edit().putString("jwt", token).apply()</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>MODE_WORLD_READABLE</code>/<code>MODE_WORLD_WRITEABLE</code> (deprecated and throws on modern SDKs, but still seen in old code), or any secret written under <code>getExternalFilesDir</code>/<code>getExternalStorageDirectory</code>/<code>Downloads</code>. Secrets belong in the private dir and, if they are credentials or PII, inside <code>EncryptedSharedPreferences</code> or the Android Keystore. See <a href="secrets-exposure.html">Secrets Exposure</a>.</div>
+
+          <h3>An exported Activity that trusts its Intent</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">AndroidManifest.xml</span><span class="lang">xml</span></div>
+              <pre><code>&lt;!-- Any app can launch this and pass a file path --&gt;
+&lt;activity android:name=".ExportViewer"
+          android:exported="true"&gt;
+  &lt;intent-filter&gt;
+    &lt;action android:name="com.x.VIEW_FILE"/&gt;
+  &lt;/intent-filter&gt;
+&lt;/activity&gt;
+
+&lt;!-- ExportViewer.onCreate: --&gt;
+&lt;!-- val p = intent.getStringExtra("path")           --&gt;
+&lt;!-- textView.text = File(p).readText()  // path traversal --&gt;</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">AndroidManifest.xml</span><span class="lang">xml</span></div>
+              <pre><code>&lt;!-- Not reachable by other apps at all --&gt;
+&lt;activity android:name=".ExportViewer"
+          android:exported="false"/&gt;
+
+&lt;!-- If it MUST be exported, guard it and validate: --&gt;
+&lt;!-- android:permission="com.x.permission.VIEW"      --&gt;
+&lt;!-- and in code: resolve within the app's own dir   --&gt;
+&lt;!-- val f = File(filesDir, name).canonicalFile       --&gt;
+&lt;!-- require(f.path.startsWith(filesDir.path))         --&gt;</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>android:exported="true"</code> — grep the manifest for every one. For each, ask: does this <em>need</em> to be callable by other apps? If not, set it false. If yes, guard it with a custom <code>signature</code>-level permission and treat every Intent extra as hostile. A missing <code>android:exported</code> on a component with an <code>&lt;intent-filter&gt;</code> is exported-by-default on old targets — make it explicit. See <a href="path-traversal.html">Path Traversal</a>.</div>
+
+          <h3>A ContentProvider open to the world</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">AndroidManifest.xml</span><span class="lang">xml</span></div>
+              <pre><code>&lt;provider
+    android:name=".NotesProvider"
+    android:authorities="com.x.notes"
+    android:exported="true"/&gt;
+
+&lt;!-- query() builds SQL from the caller's selection: --&gt;
+&lt;!-- db.rawQuery("SELECT * FROM notes WHERE "         --&gt;
+&lt;!--   + selection, null)   // SQL injection over IPC --&gt;</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">AndroidManifest.xml</span><span class="lang">xml</span></div>
+              <pre><code>&lt;provider
+    android:name=".NotesProvider"
+    android:authorities="com.x.notes"
+    android:exported="false"
+    android:grantUriPermissions="true"/&gt;
+
+&lt;!-- If sharing is needed, pass selectionArgs, never  --&gt;
+&lt;!-- concatenated SQL, and hand out per-URI grants     --&gt;
+&lt;!-- via FLAG_GRANT_READ_URI_PERMISSION only.          --&gt;</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a <code>&lt;provider&gt;</code> with <code>exported="true"</code> and no <code>android:permission</code>, especially one whose <code>query()</code>/<code>openFile()</code> concatenates the caller's <code>selection</code> or <code>uri</code> into SQL or a file path. Exported providers are the classic Android data-leak: another app just queries <code>content://com.x.notes</code> and reads everything. See <a href="sql-injection.html">SQL Injection</a>.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Two inventories: the <strong>manifest surface</strong> (what is exposed) and the <strong>storage sinks</strong> (where data lands). Decompile the APK with <code>jadx</code> first if you only have a binary; the manifest and Smali/Java are all readable.</p>
+
+          <h4>1. Inventory the exposed components and storage sinks</h4>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># Every exported component + implicit exports (intent-filter, no exported attr)
+rg -n "android:exported=\"true\"|&lt;intent-filter" AndroidManifest.xml
+
+# Storage that leaves the sandbox or writes secrets in the clear
+rg -n "MODE_WORLD_READABLE|MODE_WORLD_WRITEABLE|getExternalStorage|getExternalFilesDir|openFileOutput|SharedPreferences|rawQuery|addJavascriptInterface" \
+   --type-add 'and:*.{java,kt,xml}' -tand</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>World-accessible write</td><td><code>MODE_WORLD_READABLE</code>, external storage for a secret</td><td class="diff-advanced">Almost always a bug</td></tr>
+                <tr><td>Exported + unguarded</td><td><code>exported="true"</code> with no <code>android:permission</code></td><td class="diff-core">Justify or close it</td></tr>
+                <tr><td>Implicit export</td><td><code>&lt;intent-filter&gt;</code> and no <code>android:exported</code></td><td class="diff-core">Exported on old targetSdk — make explicit</td></tr>
+                <tr><td>Intent extra → sensitive action</td><td>path/URL/id read from <code>getStringExtra</code></td><td class="diff-advanced">Validate as untrusted input</td></tr>
+                <tr><td>Encrypted, sandboxed store</td><td><code>EncryptedSharedPreferences</code>, Keystore</td><td class="diff-intro">Good</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode it as a Semgrep rule</h4>
+          <p>Turn the storage tell into a rule that fires on every PR:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">android-world-readable.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: android-world-readable-prefs
+    languages: [java, kotlin]
+    severity: ERROR
+    message: &gt;
+      World-readable/writeable storage exposes data to every app.
+      Use MODE_PRIVATE and EncryptedSharedPreferences for secrets.
+    patterns:
+      - pattern-either:
+          - pattern: $CTX.getSharedPreferences($NAME, Context.MODE_WORLD_READABLE)
+          - pattern: $CTX.getSharedPreferences($NAME, Context.MODE_WORLD_WRITEABLE)
+          - pattern: $CTX.openFileOutput($NAME, Context.MODE_WORLD_READABLE)</code></pre>
+          </div>
+          <p>For the manifest surface, run <strong>MobSF</strong> on the APK — its static analyzer enumerates exported components, dangerous permissions, and insecure storage flags automatically, which makes it a fast first pass before you read the code by hand. See <a href="android-reversing.html">Reversing Android Apps</a> and <a href="semgrep.html">Writing Semgrep Rules</a>.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Keep secrets in the sandbox, encrypted.</strong> Use <code>MODE_PRIVATE</code>, store credentials/PII in <code>EncryptedSharedPreferences</code> or keys in the <strong>Android Keystore</strong> (hardware-backed where available), and never write secrets to external storage or logs. This satisfies MASVS-STORAGE.</li>
+            <li><strong>Close components by default.</strong> Set <code>android:exported="false"</code> everywhere it is not deliberately shared. On modern <code>targetSdk</code> (31+) the attribute is mandatory when an <code>&lt;intent-filter&gt;</code> is present — make the choice explicit, not implicit.</li>
+            <li><strong>Guard the ones that must stay open.</strong> Protect an intentionally exported component with a custom <code>android:permission</code> at <code>signature</code> protection level, so only apps signed with your key can call it. Share files through a <code>FileProvider</code> with per-URI grants, never a raw path.</li>
+            <li><strong>Validate every Intent.</strong> Treat extras, actions, and data URIs as untrusted input: canonicalize file paths and confine them to your dir, use <code>selectionArgs</code> instead of concatenated SQL, and check the caller where identity matters (<code>getCallingPackage</code>). See <a href="trust-boundaries.html">Trust Boundaries</a>.</li>
+            <li><strong>Lock down backups.</strong> Set <code>android:allowBackup="false"</code> (or a restrictive backup rules file) so <code>adb backup</code> cannot pull the private data directory off the device.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">Broken "fix": home-rolled encryption or Base64 "obfuscation"</div>
+            Encoding a token with Base64, XOR, or a hardcoded AES key baked into the APK is <em>not</em> encryption — a reverser pulls the key out of the bytecode in minutes (that is what <a href="android-reversing.html">jadx and Frida</a> are for). It also does nothing about the real problem if the file is still world-readable. Use the platform Keystore so the key never lives in your code, and fix the storage location too. "It's encrypted" is meaningless if the key ships next to the ciphertext.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>These map to <a href="https://cwe.mitre.org/data/definitions/926.html" target="_blank" rel="noopener">CWE-926: Improper Export of Android Application Components</a> and <a href="https://cwe.mitre.org/data/definitions/200.html" target="_blank" rel="noopener">CWE-200: Exposure of Sensitive Information to an Unauthorized Actor</a>, and to OWASP Mobile Top 10 <strong>M9: Insecure Data Storage</strong> and <strong>M2: Inadequate Supply Chain / Insecure Data Storage</strong> in the mobile catalog. The authoritative control baseline is the OWASP <strong>MASVS</strong> (storage and platform-interaction requirements).</p>
+          <ul>
+            <li>Exported <code>ContentProvider</code> leaks are one of the most common findings in real Android assessments: an app exposes a provider without a permission, and any installed app queries it to read messages, tokens, or contacts. Google's own Play Store policy scanning and CWE data both flag improper export as a recurring class rather than a one-off.</li>
+            <li>Cleartext credentials in <code>SharedPreferences</code> and on external storage remain endemic. Because the write "works" and nothing crashes, it survives to production; the exposure only shows up when someone images the device, restores a backup, or runs on a rooted phone.</li>
+            <li>The pattern is prevalent enough that Android itself has been hardening the defaults over releases — deprecating <code>MODE_WORLD_READABLE</code>, requiring explicit <code>android:exported</code> on <code>targetSdk</code> 31+, and scoping external storage — precisely because developers kept getting it wrong.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>A component has an <code>&lt;intent-filter&gt;</code> but no <code>android:exported</code> attribute. Is it reachable by other apps?</summary>
+            <div class="answer">It depends on <code>targetSdk</code>, which is exactly why it is a bug to leave implicit. Before API 31, declaring an <code>&lt;intent-filter&gt;</code> makes a component exported by default — so yes, other apps can invoke it. On <code>targetSdk</code> 31+ the attribute is mandatory and the app will not install without it. In review, never rely on the default: set <code>android:exported</code> explicitly on every component so the intent is visible in the manifest.</div>
+          </details>
+          <details class="quiz">
+            <summary>The team stores the auth token in <code>SharedPreferences</code> with <code>MODE_PRIVATE</code>. Is that enough?</summary>
+            <div class="answer">It is the right location — private to the app sandbox, so other apps cannot read it. But <code>MODE_PRIVATE</code> stores the value in cleartext. On a rooted device, via a device backup, or through a later exploit, those bytes are readable. For a credential, add encryption at rest: <code>EncryptedSharedPreferences</code> or a key held in the Android Keystore, plus <code>allowBackup="false"</code>. Sandbox isolation and encryption are two different defenses; use both.</div>
+          </details>
+          <details class="quiz">
+            <summary>An exported Activity must stay exported for a partner app to launch it. How do you keep it safe?</summary>
+            <div class="answer">Two layers. First, restrict <em>who</em> can call it with a custom <code>android:permission</code> at <code>signature</code> protection level, so only apps signed with a matching key succeed (or check <code>getCallingPackage</code> for identity). Second, validate <em>what</em> arrives: treat every Intent extra as attacker-controlled — canonicalize any path and confine it to your own directory, bind SQL with <code>selectionArgs</code>, and reject unexpected values. Exposure control and input validation are independent; you need both.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every <code>android:exported="true"</code> in the manifest is justified; anything not deliberately shared is set to <code>false</code>.</span></li>
+            <li><span>No component relies on the implicit export default — <code>android:exported</code> is explicit wherever an <code>&lt;intent-filter&gt;</code> is present.</span></li>
+            <li><span>Intentionally exported components are guarded by a custom <code>signature</code>-level <code>android:permission</code> (or caller checks).</span></li>
+            <li><span>Exported components treat every Intent extra, action, and data URI as untrusted: paths canonicalized and confined, SQL bound with <code>selectionArgs</code>.</span></li>
+            <li><span>No secrets in world-readable storage, external storage, or logs; no <code>MODE_WORLD_READABLE</code>/<code>MODE_WORLD_WRITEABLE</code>.</span></li>
+            <li><span>Credentials and PII are encrypted at rest via <code>EncryptedSharedPreferences</code> or the Android Keystore — not home-rolled or Base64.</span></li>
+            <li><span><code>ContentProvider</code>s are not exported unless required, and share files via <code>FileProvider</code> with per-URI grants.</span></li>
+            <li><span><code>android:allowBackup</code> is set deliberately (usually <code>false</code>) so private data cannot be pulled via <code>adb backup</code>.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>The Android sandbox is the boundary; every vulnerability is a hole punched in it — data that leaves it, or a component that lets untrusted apps in.</li>
+            <li><strong>Storage:</strong> keep secrets inside the private dir <em>and</em> encrypt them; external/world-readable storage and cleartext credentials are the default leak.</li>
+            <li><strong>IPC:</strong> <code>exported="true"</code> is an entry point from untrusted code — close it by default, guard the rest with signature permissions, and validate every Intent.</li>
+            <li>An arriving Intent is untrusted input exactly like an HTTP request: canonicalize paths, bind SQL, check the caller.</li>
+            <li>Grep the manifest and storage sinks, confirm with MobSF/jadx, and encode the tells as Semgrep rules so they cannot silently return.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/926.html" target="_blank" rel="noopener">CWE-926</a> · <a href="https://cwe.mitre.org/data/definitions/200.html" target="_blank" rel="noopener">CWE-200</a> · <a href="https://owasp.org/www-project-mobile-top-10/" target="_blank" rel="noopener">OWASP Mobile Top 10</a> · <a href="https://mas.owasp.org/MASVS/" target="_blank" rel="noopener">OWASP MASVS</a> · <a href="https://developer.android.com/privacy-and-security/security-tips" target="_blank" rel="noopener">Android Security Tips</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Protocol Misuse: Padding Oracles &amp; MAC-then-Encrypt — Sentinel</title>
+  <meta name="description" content="Correct primitives, wrong composition: how padding oracles and MAC-ordering mistakes break confidentiality, and how to see and fix them in code." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23a3e635' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="protocol-misuse">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Protocol Misuse: Padding Oracles &amp; MAC-then-Encrypt</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>You can build an insecure system out of perfectly secure parts.</strong> AES is fine. HMAC is fine. SHA-256 is fine. But the order you <em>compose</em> them in — and whether you check the MAC <em>before</em> you touch the ciphertext — decides whether an attacker can decrypt your data byte by byte without ever knowing the key. This lesson is about composition mistakes: padding oracles and MAC-then-encrypt. The fix is a discipline: <strong>authenticate first, decrypt second, and prefer a single AEAD primitive that does both for you.</strong></p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Encryption alone gives you <em>confidentiality</em> — an eavesdropper can't read the plaintext. It does <strong>not</strong> give you <em>integrity</em> — it doesn't stop an attacker from <em>changing</em> the ciphertext. In a block cipher mode like CBC, flipping a bit in one ciphertext block flips the corresponding bit in the next decrypted block in a predictable way. So an attacker who can submit ciphertexts and watch how the server reacts holds a surprising amount of power.</p>
+          <p>The classic disaster is the <strong>padding oracle</strong>. CBC works on fixed-size blocks, so the last block is padded to a full block (PKCS#7: if 3 bytes are missing, append three <code>0x03</code> bytes). On decryption, the server strips the padding. If the padding is malformed, decryption fails. The vulnerability appears when the server <em>tells the attacker</em> which failure happened: a "bad padding" error (or a slower response, or a different HTTP status) is a one-bit oracle answering the question <em>"is this plaintext's padding valid?"</em></p>
+          <div class="callout note">
+            <div class="callout-title">The oracle is the whole attack</div>
+            An <strong>oracle</strong> is any observable difference in behavior that leaks a secret bit. Here the attacker doesn't need the key. By tampering with the previous ciphertext block and asking the oracle "is the padding valid now?", they recover the plaintext one byte at a time — roughly 128 requests per byte. This is a <a href="trust-boundaries.html">trust boundary</a> violation: attacker-controlled ciphertext (a <strong>source</strong>) reaches decryption logic (a <strong>sink</strong>) that reveals internal state through its error behavior.
+          </div>
+          <p>Why does the order of MAC and encryption matter? Consider <strong>MAC-then-encrypt</strong> (what old TLS and many home-grown schemes did): compute a MAC over the plaintext, then encrypt <em>plaintext + MAC</em> together. To verify integrity, the receiver must <em>first decrypt</em> — and decryption is exactly the step that can leak a padding oracle. The MAC never gets a chance to reject the forged ciphertext before the dangerous work happens.</p>
+          <p><strong>Encrypt-then-MAC</strong> inverts this: encrypt the plaintext, then MAC the <em>ciphertext</em>. The receiver checks the MAC over the raw ciphertext bytes <em>before decrypting anything</em>. A tampered ciphertext fails the MAC check and is discarded — the decryption code, padding removal included, never runs on attacker-controlled input. This single ordering choice eliminates the padding oracle and every other "chosen-ciphertext" trick, because forged ciphertexts are rejected up front.</p>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The tell is structural, not syntactic: look for <strong>decryption that happens before authentication</strong>, and for <strong>decryption with no authentication at all</strong>. Train your eye on the order of operations.</p>
+
+          <h3>Python — MAC-then-encrypt vs. encrypt-then-MAC</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">box.py</span><span class="lang">python</span></div>
+              <pre><code>def open_box(key_e, key_m, blob):
+    iv, ct = blob[:16], blob[16:]
+    # decrypt FIRST — padding is checked here
+    pt = aes_cbc_decrypt(key_e, iv, ct)   # raises on bad PKCS#7
+    msg, tag = pt[:-32], pt[-32:]
+    if not hmac_equal(hmac(key_m, msg), tag):
+        raise ValueError("bad mac")
+    return msg</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">box.py</span><span class="lang">python</span></div>
+              <pre><code>def open_box(key_e, key_m, blob):
+    iv, ct, tag = blob[:16], blob[16:-32], blob[-32:]
+    # authenticate the CIPHERTEXT first
+    if not hmac_equal(hmac(key_m, iv + ct), tag):
+        raise ValueError("bad mac")
+    # only now touch the ciphertext / padding
+    return aes_cbc_decrypt(key_e, iv, ct)</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> the decrypt call runs <em>above</em> the MAC check. Any error that can escape from <code>aes_cbc_decrypt</code> (bad padding, wrong length) becomes an oracle. In the fix, <code>hmac_equal</code> gates everything; a forged ciphertext never reaches the cipher. Note the MAC also covers the IV.</div>
+
+          <h3>Java — unauthenticated CBC (no MAC at all)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">Crypto.java</span><span class="lang">java</span></div>
+              <pre><code>// AES/CBC/PKCS5Padding — confidentiality only, no integrity
+Cipher c = Cipher.getInstance("AES/CBC/PKCS5Padding");
+c.init(Cipher.DECRYPT_MODE, key, new IvParameterSpec(iv));
+byte[] pt = c.doFinal(ct);   // BadPaddingException leaks
+return pt;</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">Crypto.java</span><span class="lang">java</span></div>
+              <pre><code>// AEAD: one primitive that authenticates AND decrypts
+Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+GCMParameterSpec spec = new GCMParameterSpec(128, nonce);
+c.init(Cipher.DECRYPT_MODE, key, spec);
+// doFinal throws AEADBadTagException BEFORE returning plaintext
+return c.doFinal(ct);</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>AES/CBC/PKCS5Padding</code> (or any <code>CBC</code>/<code>ECB</code>) on decrypt with no accompanying MAC verification is unauthenticated decryption. GCM verifies the tag inside <code>doFinal</code> and refuses to emit plaintext on failure — there is no padding to have an oracle over. See <a href="weak-crypto.html">Weak Cryptography</a>.</div>
+
+          <h3>Node.js — reach for AEAD by default</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">seal.js</span><span class="lang">javascript</span></div>
+              <pre><code>const d = crypto.createDecipheriv("aes-256-cbc", key, iv);
+let pt = d.update(ct);
+pt = Buffer.concat([pt, d.final()]);  // throws on bad pad
+return pt;                            // no tag was ever checked</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">seal.js</span><span class="lang">javascript</span></div>
+              <pre><code>const d = crypto.createDecipheriv("aes-256-gcm", key, nonce);
+d.setAAD(header);          // bind associated data
+d.setAuthTag(tag);         // 16-byte GCM tag
+let pt = d.update(ct);
+pt = Buffer.concat([pt, d.final()]); // throws if tag is wrong
+return pt;</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>createDecipheriv("aes-256-cbc", …)</code> with no <code>setAuthTag</code> anywhere. The presence of <code>setAuthTag</code>/<code>setAAD</code> and a <code>-gcm</code>/<code>-chacha20-poly1305</code> algorithm string is the signal of authenticated decryption done right.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>This is a <strong>composition review</strong>: find every decrypt sink, then check two things — is there a MAC/tag, and does it get verified <em>before</em> the decrypt runs? See <a href="reviewing-crypto.html">Reviewing Crypto</a> for the broader method.</p>
+
+          <h4>1. Inventory the decrypt sinks and the unauthenticated modes</h4>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># CBC/ECB usage + decrypt entry points across stacks
+rg -n "AES/CBC|AES/ECB|aes-\d+-cbc|createDecipheriv|Cipher\.getInstance|DECRYPT_MODE|aes_cbc_decrypt|PKCS5Padding|PKCS7" --type-add 'code:*.{py,js,ts,java,go,rb,php,cs}' -tcode</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>CBC/ECB decrypt, no MAC anywhere</td><td><code>aes-256-cbc</code> + no <code>setAuthTag</code></td><td class="diff-advanced">Unauthenticated — bug</td></tr>
+                <tr><td>Decrypt above MAC check</td><td><code>decrypt(...)</code> then <code>hmac(...)</code></td><td class="diff-advanced">MAC-then-encrypt — bug</td></tr>
+                <tr><td>MAC over plaintext, not ciphertext</td><td><code>hmac(msg)</code> not <code>hmac(iv+ct)</code></td><td class="diff-core">Wrong order — check carefully</td></tr>
+                <tr><td>Distinct errors for pad vs. mac</td><td><code>"bad padding"</code> ≠ <code>"bad mac"</code></td><td class="diff-core">Oracle — collapse the errors</td></tr>
+                <tr><td>AEAD, tag checked in <code>final()</code></td><td><code>aes-256-gcm</code> + <code>setAuthTag</code></td><td class="diff-intro">Safe</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the pattern as a Semgrep rule</h4>
+          <p>This flags unauthenticated CBC decryption in Node so it can't reappear on a future PR:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">cbc-no-aead.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: node-unauthenticated-cbc-decrypt
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: &gt;
+      CBC decryption without authentication enables padding-oracle
+      attacks. Use an AEAD cipher (aes-256-gcm) or verify a MAC over
+      the ciphertext BEFORE decrypting (encrypt-then-MAC).
+    patterns:
+      - pattern: crypto.createDecipheriv("$ALG", ...)
+      - metavariable-regex:
+          metavariable: $ALG
+          regex: .*-(cbc|ecb)$</code></pre>
+          </div>
+          <p>Extend this with <a href="semgrep.html">taint mode</a> to confirm the ciphertext arrives from a request, and pair it with a CodeQL query that checks whether a MAC-verify dominates the decrypt call on every path.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Default to AEAD.</strong> AES-GCM, ChaCha20-Poly1305, or AES-CCM authenticate and encrypt in one primitive. Decryption cannot emit plaintext unless the tag verifies, so there is no separate padding step to attack and nothing to get the order wrong. This is the fix in the vast majority of cases.</li>
+            <li><strong>If you must compose manually, use encrypt-then-MAC.</strong> MAC the ciphertext (and the IV, and any associated data), and verify that MAC <em>before</em> the cipher runs. Never decrypt attacker-controlled bytes you haven't authenticated.</li>
+            <li><strong>Compare tags in constant time.</strong> A byte-by-byte <code>==</code> on a MAC is itself a timing oracle. Use <code>hmac.compare_digest</code>, <code>crypto.timingSafeEqual</code>, or <code>MessageDigest.isEqual</code>. See <a href="constant-time.html">Constant-Time Comparison</a>.</li>
+            <li><strong>Return one opaque error.</strong> Bad padding, wrong length, and bad MAC must be indistinguishable to the caller — same message, same status, same timing. Any observable difference rebuilds the oracle.</li>
+            <li><strong>Separate and manage keys.</strong> Encryption and MAC keys must be independent, and nonces/IVs must never repeat under a key. See <a href="key-management.html">Key Management</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">Broken "fix": "we return a generic 500 on decrypt errors"</div>
+            Hiding the error <em>message</em> does not close the oracle if the two paths still differ in <strong>timing</strong>. Bad padding fails fast; a valid pad that then fails the MAC does more work and returns later. That few-millisecond gap is a perfectly usable oracle — this is exactly the class of flaw behind Lucky Thirteen. The real fix is architectural: authenticate before you decrypt (encrypt-then-MAC or AEAD) so tampered ciphertext is rejected on a single, constant path <em>before</em> any padding logic executes.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Protocol-misuse flaws map to <a href="https://cwe.mitre.org/data/definitions/347.html" target="_blank" rel="noopener">CWE-347: Improper Verification of Cryptographic Signature</a> and <a href="https://cwe.mitre.org/data/definitions/696.html" target="_blank" rel="noopener">CWE-696: Incorrect Behavior Order</a>, and sit under OWASP's <strong>A02:2021 – Cryptographic Failures</strong>. The primitives are sound; the <em>ordering and verification</em> are wrong.</p>
+          <ul>
+            <li><strong>Vaudenay's padding-oracle attack (2002)</strong> introduced the technique against CBC and showed that a single "bad padding" signal is enough to decrypt without the key.</li>
+            <li><strong>POODLE (2014)</strong> exploited SSL 3.0's CBC padding — which is not fully deterministic — to decrypt bytes such as session cookies, and effectively forced the retirement of SSL 3.0.</li>
+            <li><strong>Lucky Thirteen (2013)</strong> showed that even "constant-message" defenses leak through <em>timing</em> in TLS's MAC-then-encrypt CBC construction — a direct argument for encrypt-then-MAC and AEAD, which modern TLS 1.3 mandates.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why does encrypt-then-MAC prevent padding-oracle attacks when MAC-then-encrypt does not?</summary>
+            <div class="answer">Encrypt-then-MAC verifies the MAC over the raw ciphertext <em>before</em> decrypting. A tampered ciphertext fails that check and is discarded, so the padding-removal code never runs on attacker-controlled input and can't leak an oracle. MAC-then-encrypt must decrypt first to even reach the MAC, exposing padding behavior to the attacker on every forged ciphertext.</div>
+          </details>
+          <details class="quiz">
+            <summary>A reviewer says "we already return an identical error message for all decrypt failures, so there's no oracle." Are they right?</summary>
+            <div class="answer">Not necessarily. Identical messages close the <em>message</em> oracle but not the <em>timing</em> oracle. If a bad pad fails faster than a good pad that later fails the MAC, the response time distinguishes the two — this is Lucky Thirteen. The robust fix is to authenticate before decrypting so the code path is single and constant.</div>
+          </details>
+          <details class="quiz">
+            <summary>You see <code>AES/GCM/NoPadding</code> in a decrypt path. What should you still check?</summary>
+            <div class="answer">GCM authenticates, but you must confirm the auth tag is actually verified (the plaintext is only used <em>after</em> <code>doFinal</code> succeeds, and exceptions aren't swallowed), that the nonce is never reused under the same key, and that any associated data (headers, IDs) is bound via AAD. AEAD is safe only when the tag failure is respected and nonces are unique.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every decrypt sink (<code>createDecipheriv</code>, <code>Cipher.getInstance</code>, custom <code>*_decrypt</code>) has been inventoried.</span></li>
+            <li><span>CBC/ECB decryption is either replaced with AEAD or paired with a MAC that is verified <em>before</em> the cipher runs.</span></li>
+            <li><span>Manual constructions use encrypt-then-MAC, and the MAC covers the IV and any associated data — not just the plaintext.</span></li>
+            <li><span>MAC/tag comparison uses a constant-time function (<code>compare_digest</code>, <code>timingSafeEqual</code>, <code>isEqual</code>), never <code>==</code>.</span></li>
+            <li><span>Padding, length, and MAC failures return one indistinguishable error with no timing gap.</span></li>
+            <li><span>AEAD tag-verification failures are respected (plaintext used only after success; exceptions not swallowed).</span></li>
+            <li><span>Encryption and MAC keys are independent, and nonces/IVs never repeat under a key.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Secure primitives compose into insecure systems when the <strong>order</strong> is wrong: decryption before authentication is the root of padding oracles.</li>
+            <li>An <strong>oracle</strong> is any observable difference — message, status, or <strong>timing</strong> — that answers a yes/no question about a secret. Kill all three.</li>
+            <li>Prefer <strong>AEAD</strong> (AES-GCM, ChaCha20-Poly1305). If you must compose by hand, use <strong>encrypt-then-MAC</strong> and verify before you decrypt.</li>
+            <li>Compare tags in <strong>constant time</strong>, and never decrypt bytes you have not first authenticated.</li>
+            <li>Encode the "unauthenticated CBC decrypt" pattern as a Semgrep rule so the bug can't silently return.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/347.html" target="_blank" rel="noopener">CWE-347</a> · <a href="https://cwe.mitre.org/data/definitions/696.html" target="_blank" rel="noopener">CWE-696</a> · <a href="https://owasp.org/Top10/A02_2021-Cryptographic_Failures/" target="_blank" rel="noopener">OWASP A02:2021</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Cryptographic_Storage_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Cryptographic Storage Cheat Sheet</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Reversing Android Apps (jadx/apktool/Frida) — Sentinel</title>
+  <meta name="description" content="Pull an APK apart with static decompilation and dynamic instrumentation to see what the code hides — and why client-side secrets and checks never hold." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23fb7185' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="android-reversing">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Reversing Android Apps (jadx/apktool/Frida)</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>An APK is not a black box — it is a ZIP file you can read.</strong> Anyone who installs your app owns the binary, and with three free tools they can decompile it back to near-source, dump every string and endpoint, and rewrite its behaviour while it runs. This lesson teaches you to do that reversing yourself, so you can see the real weakness: <em>anything the client knows, the attacker knows too.</em> Any security control that lives only on the device is a suggestion, not a fence.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>An Android app ships as an <code>.apk</code> (or an <code>.aab</code> split into APKs). It is an ordinary ZIP archive. Rename it to <code>.zip</code> and unpack it and you get: <code>AndroidManifest.xml</code> (binary-encoded), <code>classes.dex</code> (the app's compiled Dalvik bytecode), <code>resources.arsc</code>, an <code>assets/</code> folder, and <code>lib/</code> with native <code>.so</code> libraries. Kotlin and Java both compile to that same DEX bytecode, and DEX keeps enough structure — method names, class names, string constants — to be turned back into readable code.</p>
+          <p>Three tools cover the workflow:</p>
+          <ul>
+            <li><strong>apktool</strong> decodes the binary manifest and resources back to text and disassembles DEX into <em>smali</em> (a readable assembly for Dalvik). It is the tool for editing and repackaging.</li>
+            <li><strong>jadx</strong> decompiles DEX straight to approximate Java (with a GUI, <code>jadx-gui</code>). This is what you read to understand logic and hunt for secrets.</li>
+            <li><strong>Frida</strong> is a dynamic instrumentation toolkit. It injects a JavaScript engine into the running process so you can hook any method, read or replace arguments and return values, and dump memory — <em>live</em>, without rebuilding the app.</li>
+          </ul>
+          <p>The static tools tell you what the code <em>says</em>. Frida lets you change what it <em>does</em>. A one-line hook that forces a Java method to return <code>true</code> defeats a boolean root check, a licence gate, or a certificate-pinning callback — because those checks execute on hardware the attacker fully controls.</p>
+          <div class="callout note">
+            <div class="callout-title">The trust boundary is the network edge, not the app</div>
+            The device is the attacker's territory. The only trust boundary you actually control is your server. Treat the client as a hostile, fully-observable environment: every string, key, and <code>if</code> in the binary is readable and rewritable. See <a href="trust-boundaries.html">Trust Boundaries</a>. Building security on the assumption that no one will look inside is <strong>security through obscurity</strong> — the exact anti-pattern this lesson trains you to spot.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>These are Kotlin/Java patterns that look fine in a diff but collapse the moment someone runs jadx. The tell is always the same shape: <strong>a secret or a security decision that lives inside the app.</strong></p>
+
+          <h3>1. A secret compiled into the app</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">ApiClient.kt</span><span class="lang">kotlin</span></div>
+              <pre><code>object ApiClient {
+    // "hidden" in BuildConfig / a constant — still plain text in the DEX
+    private const val API_KEY = "sk_live_9f2c...a71"
+    private const val HMAC_SECRET = "s3rver-signing-key"
+
+    fun sign(body: String): String =
+        hmacSha256(HMAC_SECRET, body)   // key ships to every phone
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">ApiClient.kt</span><span class="lang">kotlin</span></div>
+              <pre><code>object ApiClient {
+    // No long-lived secret on the device. The server holds it.
+    // The app authenticates the USER (OAuth/token), and the
+    // server signs privileged requests on the user's behalf.
+    suspend fun charge(order: Order): Result =
+        api.postAuthorized("/charge", order)   // bearer token, short-lived
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> any high-entropy string literal, <code>BuildConfig.*</code> constant, or <code>const val</code> that looks like a key, token, or password. jadx and <code>strings</code> both surface these in seconds. ProGuard/R8 renames identifiers but <em>does not encrypt string constants</em> — obfuscation is not the fix. The real fix is architectural: the secret never leaves the server. See <a href="secrets-exposure.html">Secrets Exposure</a> and <a href="key-management.html">Key Management</a>.</div>
+
+          <h3>2. A security decision made on the client</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">Feature.kt</span><span class="lang">kotlin</span></div>
+              <pre><code>fun openPremiumReport() {
+    // entitlement decided locally — one Frida hook flips it
+    if (user.isPremium) {
+        render(reportData)          // data already on the device
+    } else {
+        showUpgradeDialog()
+    }
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">Feature.kt</span><span class="lang">kotlin</span></div>
+              <pre><code>suspend fun openPremiumReport() {
+    // server authorizes AND is the only source of the paid data
+    when (val r = api.getPremiumReport()) {   // 403 if not entitled
+        is Ok  -&gt; render(r.data)
+        is Denied -&gt; showUpgradeDialog()
+    }
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> an <code>if</code> on a locally-held flag (<code>isPremium</code>, <code>isAdmin</code>, <code>isLicensed</code>) that guards access to data or behaviour <em>already present in the app</em>. Grep the decompiled source for boolean getters used as gates. If flipping the return value grants access, the check was the wrong control — the server must both authorize the request and be the sole holder of the protected data.</div>
+
+          <h3>3. A protection that Frida turns off</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">Security.kt</span><span class="lang">kotlin</span></div>
+              <pre><code>// treated AS the security control, not a signal
+fun startApp() {
+    if (RootCheck.isRooted() || Tamper.isRepackaged()) {
+        exitProcess(0)         // hook isRooted()-&gt;false and it's gone
+    }
+    loadEverything()
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">Security.kt</span><span class="lang">kotlin</span></div>
+              <pre><code>// device signal is REPORTED to the server, which decides
+suspend fun startApp() {
+    val verdict = PlayIntegrity.requestToken()  // verified server-side
+    val session = api.openSession(verdict)       // server may step-up/deny
+    loadEverything(session)                       // trust flows from server
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> root/emulator/tamper detection or TLS pinning whose <em>only</em> consumer is a local <code>if</code> — a boolean the client both produces and trusts. Frida hooks the method and returns the value you want. These checks raise the cost of casual tampering, so keep them as signals, but the authoritative decision (and attestation verification, e.g. Play Integrity) must happen on the server. See <a href="android-webview-pinning.html">TLS Pinning</a>.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>You review an APK the way an attacker attacks it: decompile, then hunt. You do not need the original source — the shipped binary <em>is</em> the source of truth, and reviewing your own build the way an outsider would is the entire point. See <a href="taint-mapping.html">Taint Mapping</a> for the source→sink discipline this borrows.</p>
+
+          <h4>1. Unpack and decompile</h4>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># resources + manifest + smali (editable)
+apktool d app-release.apk -o app_decoded
+
+# readable Java for reading logic and secrets
+jadx -d app_src app-release.apk      # or: jadx-gui app-release.apk
+
+# the manifest tells you the attack surface first
+cat app_decoded/AndroidManifest.xml   # exported activities/services, permissions, debuggable</code></pre>
+          </div>
+
+          <h4>2. Inventory the sinks — secrets and client-side gates</h4>
+          <p>Grep the decompiled tree for the shapes that never survive reversing:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># hardcoded secrets, keys, endpoints in decompiled sources
+rg -n "(?i)(api[_-]?key|secret|password|token|bearer|-----BEGIN|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{35})" app_src
+
+# client-side security decisions and bypass targets
+rg -n "isPremium|isAdmin|isLicensed|isRooted|isDebuggable|checkSignature|verifyPin|SSLPinning" app_src</code></pre>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape found in the DEX</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>High-entropy string literal</td><td><code>"sk_live_…"</code>, <code>AKIA…</code>, private key PEM</td><td class="diff-advanced">Leaked secret — rotate + move server-side</td></tr>
+                <tr><td>Local boolean gate</td><td><code>if (user.isPremium)</code></td><td class="diff-advanced">Bypassable — enforce on server</td></tr>
+                <tr><td>Self-produced/self-trusted check</td><td><code>if (isRooted()) exit()</code></td><td class="diff-core">Signal only — attest server-side</td></tr>
+                <tr><td>Server-authorized request</td><td><code>api.getPremiumReport()</code> → 403</td><td class="diff-intro">Correct</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Run a real scanner, then automate the tell</h4>
+          <p><strong>MobSF</strong> (Mobile Security Framework) does this whole static pass — manifest analysis, hardcoded-secret detection, and permission review — in one drop. Point it at the release artifact you actually ship:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">mobsf.sh</span><span class="lang">bash</span></div>
+            <pre><code># static scan via the MobSF REST API
+curl -s -F 'file=@app-release.apk' -H "Authorization: $MOBSF_KEY" \
+  http://localhost:8000/api/v1/upload
+# then trigger /api/v1/scan and read the "secrets"/"manifest" findings</code></pre>
+          </div>
+          <p>To confirm a suspected client-side gate <em>dynamically</em>, hook it with Frida and watch it fall over:</p>
+          <div class="code" data-lang="javascript">
+            <div class="code-bar"><span class="file">bypass.js</span><span class="lang">javascript</span></div>
+            <pre><code>Java.perform(function () {
+  var U = Java.use("com.app.User");
+  // force the getter true — if premium unlocks, the gate was the flaw
+  Object.defineProperty(U.isPremium, "value", { get: function () { return true; } });
+});
+// frida -U -f com.app -l bypass.js</code></pre>
+          </div>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Keep secrets off the device.</strong> Long-lived API keys, signing keys, and passwords have no safe home in an APK. Authenticate the <em>user</em> with short-lived tokens (OAuth/OIDC), and let the server perform any operation that needs a real secret. See <a href="secrets-exposure.html">Secrets Exposure</a>.</li>
+            <li><strong>Enforce every authorization decision server-side.</strong> The client may <em>request</em>; only the server may <em>grant</em>. Protected data should never reach a device that is not entitled to it — otherwise a decompiler is the only bypass needed.</li>
+            <li><strong>Treat device checks as telemetry.</strong> Root/tamper/emulator detection and pinning raise the cost of tampering. Report their results to the server (with hardware-backed attestation such as Play Integrity, verified server-side) and let the server decide. Never make the client the judge of its own integrity.</li>
+            <li><strong>Defense in depth.</strong> Enable R8/ProGuard to shrink and rename, remove <code>android:debuggable</code>, strip logging, and pin TLS — these slow an attacker down. They are speed bumps, not walls. See <a href="security-principles.html">Security Principles</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We obfuscated it / encrypted the string" is not a fix</div>
+            Obfuscation renames symbols; it does not hide behaviour or constants. An encrypted string still has to be <em>decrypted at runtime</em>, so the key and the plaintext both appear in memory — one Frida hook on the decrypt function dumps it. Native <code>.so</code> code, packers, and string encryption raise effort, never impossibility. If your security depends on the attacker not looking inside, it has already failed. This reliance is exactly <a href="https://cwe.mitre.org/data/definitions/656.html" target="_blank" rel="noopener">CWE-656</a>.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>The core weakness is <a href="https://cwe.mitre.org/data/definitions/656.html" target="_blank" rel="noopener">CWE-656: Reliance on Security Through Obscurity</a>, and it maps to the OWASP Mobile Top 10 category <strong>M7</strong> — in the 2024 list, <em>Insufficient Binary Protections</em> (the pre-2024 list framed the same territory as <em>Client Code Quality</em> / <em>Reverse Engineering</em>). Related storage leaks fall under <a href="secrets-exposure.html">secrets exposure</a>.</p>
+          <ul>
+            <li><strong>Hardcoded cloud credentials are endemic.</strong> Repeated large-scale studies (academic scans and industry reports from firms like CloudSEK and Symantec) have found <em>thousands</em> of Play Store apps shipping live AWS keys, Firebase URLs, and third-party API secrets extractable with nothing more than <code>strings</code> or jadx. The class, not any single CVE, is the story: it recurs because embedding a key is the convenient path.</li>
+            <li><strong>Frida bypasses are a commodity.</strong> Public, maintained scripts (e.g. the widely-shared universal SSL-unpinning and root-detection-bypass snippets on the Frida CodeShare gallery) defeat most client-side pinning and anti-tamper checks in one command — which is why those checks cannot be the authoritative control.</li>
+            <li><strong>Game and app licensing</strong> has been broken this way for years: local entitlement flags and offline licence validation are flipped with a smali edit and a repackage, or a runtime hook — the reason app stores and vendors moved verification server-side.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>An engineer moves an API key into <code>BuildConfig</code> and enables ProGuard, and says the key is now safe. Are they right?</summary>
+            <div class="answer">No. <code>BuildConfig</code> constants are compiled into the DEX as plain string values, and ProGuard/R8 renames identifiers but leaves string <em>constants</em> intact. jadx or <code>strings</code> recovers the key in seconds. The only real fix is to not ship the secret at all: hold it server-side and have the server perform the privileged operation.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your app calls <code>RootCheck.isRooted()</code> and exits if true. Why is this not sufficient, and what would make it useful?</summary>
+            <div class="answer">The check runs on hardware the attacker controls, and its result is consumed by a local <code>if</code>. A one-line Frida hook forces <code>isRooted()</code> to return <code>false</code> and the check is gone. It is useful only as a <em>signal</em>: attach hardware-backed attestation (Play Integrity), send the verdict to the server, and let the server decide whether to allow, step-up, or deny. The device must never be the judge of its own integrity.</div>
+          </details>
+          <details class="quiz">
+            <summary>A reviewer says "the premium data is behind an <code>if (user.isPremium)</code> check, so free users can't see it." What did they miss?</summary>
+            <div class="answer">The data is already on the device — the <code>if</code> only decides whether to render it. Flipping the boolean at runtime (or reading it straight from memory/resources) exposes it. Authorization must be enforced on the server, and the protected data must never be delivered to a client that is not entitled to it.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>The release APK was decompiled (jadx/apktool) and reviewed as an outsider would, not just read from source.</span></li>
+            <li><span>No API keys, signing keys, passwords, or private keys appear as string constants, in <code>BuildConfig</code>, resources, or <code>assets/</code>.</span></li>
+            <li><span>Every authorization decision (entitlement, role, licence) is enforced server-side; the client only requests.</span></li>
+            <li><span>Protected data is never delivered to an unentitled device — gating is not done with a local <code>if</code> over already-downloaded data.</span></li>
+            <li><span>Root/tamper/emulator detection and TLS pinning are treated as signals, with the authoritative check (attestation) verified on the server.</span></li>
+            <li><span><code>android:debuggable</code> is false, logging of sensitive data is stripped, and R8/ProGuard is enabled — understood as speed bumps, not security.</span></li>
+            <li><span>The manifest was reviewed for exported components and over-broad permissions that widen the reversing/attack surface.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>An APK is a readable ZIP; jadx, apktool, and Frida turn it back into source and let an attacker rewrite it live.</li>
+            <li><strong>Anything the client holds, the attacker holds</strong> — secrets in the binary are already leaked, and any local check can be flipped.</li>
+            <li>Security through obscurity (CWE-656) is the root anti-pattern: obfuscation and string encryption raise cost, never impossibility.</li>
+            <li>The fixes are architectural: keep secrets on the server, enforce authorization server-side, and treat device integrity checks as attested signals — not verdicts.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/656.html" target="_blank" rel="noopener">CWE-656</a> · <a href="https://owasp.org/www-project-mobile-top-10/2023-risks/m7-insufficient-binary-protection" target="_blank" rel="noopener">OWASP Mobile Top 10 — M7</a> · <a href="https://mas.owasp.org/MASVS/" target="_blank" rel="noopener">OWASP MASVS</a> · <a href="https://developer.android.com/google/play/integrity" target="_blank" rel="noopener">Play Integrity API</a> · <a href="https://frida.re/docs/android/" target="_blank" rel="noopener">Frida on Android</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

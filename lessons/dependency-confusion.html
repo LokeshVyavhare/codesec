@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Dependency Confusion &amp; Substitution — Sentinel</title>
+  <meta name="description" content="When your build prefers a public package over your private one of the same name, an attacker ships the code." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f59e0b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="dependency-confusion">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Dependency Confusion &amp; Substitution</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Your package manager resolves a name, not an owner.</strong> Ask for <code>acme-internal-utils</code> and it fetches whatever registry answers with the highest version. If that name exists only inside your company but an attacker publishes it to a <em>public</em> registry, the public copy can win — and its install script runs as you, in your build. You never typed a wrong name and you never changed a version. The name was the whole attack surface.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>A dependency is referenced by a <strong>name</strong> and a <strong>version constraint</strong>. When your build runs, the package manager turns that name into a concrete tarball by asking one or more registries "who has this, and at what version?" The crucial detail: for most default configurations, a bare name has no owner and no home registry baked in. It is just a string to look up.</p>
+          <p>Companies routinely build internal packages — <code>acme-auth</code>, <code>acme-billing-client</code> — and host them on a private registry. The build is configured to reach both the private registry (for internal names) and the public one (for open-source names). Now watch the ambiguity: when the client asks "who has <code>acme-auth</code>?", <em>both</em> registries may answer. Many clients then pick the <strong>highest version number</strong>, regardless of which registry it came from.</p>
+          <div class="callout note">
+            <div class="callout-title">The trust boundary is the name, not the network</div>
+            You think of the private registry as "inside" and the public one as "outside" — a <a href="trust-boundaries.html">trust boundary</a>. But the resolver flattens them into one namespace keyed by name. An attacker who registers <code>acme-auth</code> publicly at version <code>99.0.0</code> has placed untrusted code on the trusted side of that boundary, and the highest-version rule walks it right across.
+          </div>
+          <p>So the attack needs no phishing and no compromised credential. The attacker only has to <strong>learn an internal package name</strong> — often leaked in a public <code>package.json</code>, a stack trace, a Docker layer, or a job posting — and <strong>publish that same name publicly at an absurdly high version</strong>. The next time any developer or CI runner installs dependencies, the resolver may prefer the public impostor. Then the package's <code>postinstall</code> hook (npm), <code>setup.py</code> (pip), or build script runs with the privileges of the build: your source tree, your environment variables, your cloud credentials.</p>
+          <p>This is a <strong>substitution</strong> attack. It is the sibling of <a href="typosquatting.html">typosquatting</a> (which relies on a human fat-fingering a name) — here nobody makes a mistake. The resolver's own preference rule is the exploit.</p>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>Dependency confusion lives in configuration, not application logic. The vulnerable and fixed versions look almost identical — the difference is whether an internal name is <strong>pinned to a source</strong> or left floating in an open namespace.</p>
+
+          <h3>npm — an internal name with no scope or registry lock</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">package.json</span><span class="lang">json</span></div>
+              <pre><code>{
+  "name": "acme-web",
+  "dependencies": {
+    "acme-auth": "^2.1.0",
+    "express": "^4.19.0"
+  }
+}
+// .npmrc: registry=https://registry.npmjs.org/
+// acme-auth exists ONLY on the internal registry, but
+// npm will happily accept a public acme-auth@99.0.0.</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">package.json</span><span class="lang">json</span></div>
+              <pre><code>{
+  "name": "@acme/web",
+  "dependencies": {
+    "@acme/auth": "^2.1.0",
+    "express": "^4.19.0"
+  }
+}
+// .npmrc:
+// @acme:registry=https://npm.acme.internal/
+// registry=https://registry.npmjs.org/
+// The @acme scope is routed ONLY to the internal registry.</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> an unscoped dependency name (no leading <code>@org/</code>) that is not on the public registry, combined with an <code>.npmrc</code> that has no scope-to-registry mapping. Grep every <code>package.json</code> for internal-looking names and confirm each is either public open-source or a scope pinned in <code>.npmrc</code>. A bare internal name is an open door.</div>
+
+          <h3>pip — a private index that <em>adds</em> to PyPI instead of replacing it</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">pip.conf</span><span class="lang">ini</span></div>
+              <pre><code>[global]
+index-url = https://pypi.org/simple
+# extra-index-url MERGES the two indexes; pip picks the
+# highest version across BOTH. A public acme_billing@9.9.9
+# beats the internal acme_billing@1.4.0.
+extra-index-url = https://pypi.acme.internal/simple</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">pip.conf</span><span class="lang">ini</span></div>
+              <pre><code>[global]
+# Single trusted index that PROXIES public packages and
+# hosts internal ones under one namespace it controls.
+index-url = https://pypi.acme.internal/simple
+# No extra-index-url. Nothing outside this index is
+# reachable, so no public name can shadow an internal one.</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>extra-index-url</code> in any <code>pip.conf</code>, <code>requirements.txt</code>, or CI file. It is the single most common dependency-confusion misconfiguration in Python. pip does not prefer your private index; it merges both and takes the highest version. Route everything through one proxying index instead.</div>
+
+          <h3>CI — a runner that installs before it locks</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">ci.yml</span><span class="lang">yaml</span></div>
+              <pre><code>steps:
+  - run: npm install          # resolves fresh from the
+                              # network every run, no lockfile
+                              # enforcement, scripts enabled</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">ci.yml</span><span class="lang">yaml</span></div>
+              <pre><code>steps:
+  - run: npm ci --ignore-scripts   # installs the EXACT tree
+                                   # pinned in package-lock.json,
+                                   # fails if it drifts, no
+                                   # lifecycle scripts run</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>npm install</code> (not <code>npm ci</code>) or <code>pip install</code> without a hash-pinned lockfile in CI. Fresh resolution on every run means a newly-published public impostor is picked up automatically. A committed lockfile with integrity hashes turns the name lookup into a fixed-artifact fetch. See <a href="transitive-deps.html">Transitive Dependencies</a> for why the lockfile must cover the whole tree, not just direct deps.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>You are hunting for two things: <strong>internal names that live in an open namespace</strong>, and <strong>resolver configs that let a public registry answer for an internal name.</strong></p>
+
+          <h4>1. Inventory the resolution config</h4>
+          <p>The misconfigurations are textual and greppable. Enumerate every place a registry is declared or an install runs:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># registry/index config + unpinned installs across a repo
+rg -n "extra-index-url|--extra-index-url|registry\s*=|_authToken|npm install|pip install" \
+  --glob '**/{.npmrc,pip.conf,requirements*.txt,*.yml,*.yaml,Dockerfile,package.json}'</code></pre>
+          </div>
+          <p>For every hit, ask: is there a scoped/single-index mapping that pins internal names to the internal source? A bare <code>registry=</code> plus internal names, or any <code>extra-index-url</code>, is a finding.</p>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Unscoped internal name</td><td><code>"acme-auth"</code> in deps, not on PyPI/npm</td><td class="diff-advanced">Confusable — squattable</td></tr>
+                <tr><td>Merged Python indexes</td><td><code>extra-index-url = …internal</code></td><td class="diff-advanced">Highest version wins across both</td></tr>
+                <tr><td>Scope pinned to registry</td><td><code>@acme:registry=…internal</code></td><td class="diff-intro">Safe for that scope</td></tr>
+                <tr><td>Lockfile with integrity hashes</td><td><code>package-lock.json</code>, <code>poetry.lock</code></td><td class="diff-intro">Fetch is fixed to an artifact</td></tr>
+                <tr><td>Fresh install in CI</td><td><code>npm install</code>, <code>pip install</code> no lock</td><td class="diff-core">Re-resolves every run</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Prove which names are claimable</h4>
+          <p>Extract the internal names your builds reference and check whether the public registry already holds that name. If the public name is <em>unregistered</em>, an attacker can claim it — so can you, defensively. A minimal check for npm:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">check-claimable.sh</span><span class="lang">bash</span></div>
+            <pre><code># For each dependency name, 404 from the public registry
+# means the name is UNCLAIMED -> confusable.
+for name in $(jq -r '.dependencies | keys[]' package.json); do
+  code=$(curl -s -o /dev/null -w '%{http_code}' \
+    "https://registry.npmjs.org/$name")
+  [ "$code" = "404" ] &amp;&amp; echo "CLAIMABLE: $name"
+done</code></pre>
+          </div>
+          <p>Tools automate this: OWASP <code>dep-scan</code> and community scanners like <code>confused</code> read your manifests and report which names are missing from the public registry. Fold this into <a href="sca.html">Software Composition Analysis</a> so it runs on every change, not just once.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Namespace your internal packages.</strong> Use a registered scope (npm <code>@acme/*</code>), a group id you own (Maven <code>com.acme.*</code>), or a name prefix, and <strong>claim that namespace publicly</strong> so no one else can. A pinned scope means the impostor never shares your name.</li>
+            <li><strong>Route resolution through one controlled source.</strong> Put a repository manager (Artifactory, Nexus, GitHub Packages, Azure Artifacts, a private PyPI) in front of everything. It proxies public packages <em>and</em> hosts internal ones, so a single index answers every lookup. Delete <code>extra-index-url</code>; map every internal scope to the internal registry.</li>
+            <li><strong>Pin the whole tree.</strong> Commit a lockfile with integrity hashes and install with <code>npm ci</code> / <code>pip install --require-hashes</code> / <code>poetry install</code>. A hash-pinned fetch cannot be substituted even if the name is claimed. Cover <a href="transitive-deps.html">transitive deps</a> too — the impostor may hide two levels down.</li>
+            <li><strong>Disable install-time scripts in CI</strong> (<code>--ignore-scripts</code>). It shrinks the blast radius: even a substituted package can't run <code>postinstall</code> code on your runner.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We publish a placeholder at 0.0.1" is a fragile fix</div>
+            A popular stopgap is to defensively publish your internal name publicly at a low version so you own it. It closes the <em>name</em>, but it does <strong>not</strong> close the <em>version</em> race: the resolver still prefers the highest version, so an attacker publishing <code>1.0.0</code> over your placeholder <code>0.0.1</code> wins again unless the client is pinned to your source. Placeholder packages are a supplement to scope-pinning and a proxying registry — never a substitute. Also beware version-pinning alone (<code>"acme-auth": "2.1.0"</code>): an exact version still resolves against whichever registry has it, so it does not decide <em>which</em> registry wins.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Dependency confusion is a form of <a href="https://cwe.mitre.org/data/definitions/427.html" target="_blank" rel="noopener">CWE-427: Uncontrolled Search Path Element</a> — the package resolver's search order is the "search path," and an attacker plants an element earlier in it. In the OWASP Top 10 it maps to <strong>A06:2021 – Vulnerable and Outdated Components</strong>, the supply-chain category.</p>
+          <ul>
+            <li>The technique was named and demonstrated at scale by researcher <strong>Alex Birsan in 2021</strong>. By publishing packages matching internal names he found in public assets, his benign proof-of-concept code executed inside the build systems of dozens of major companies (including Apple, Microsoft, and PayPal) and earned six-figure bug bounties. It turned a theoretical namespace gap into an industry-wide wake-up call.</li>
+            <li>Registries and tooling responded: npm strongly encourages <strong>scoped packages</strong>, and repository managers added "internal-first" resolution and exclusion policies precisely to defeat this. The default resolvers, however, still favor the highest version — so the misconfiguration remains widespread in older projects.</li>
+            <li>The attack composes with <a href="typosquatting.html">typosquatting</a> and other supply-chain vectors: the same "publish a name and wait for a build to fetch it" playbook underlies much modern package-registry abuse. Tracking it belongs in your <a href="sca.html">SCA</a> pipeline.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why doesn't pinning an exact version (e.g. <code>acme-auth@2.1.0</code>) fix dependency confusion?</summary>
+            <div class="answer">Because a version constraint decides <em>which version</em>, not <em>which registry</em>. If both the internal and public registries can answer for the name <code>acme-auth</code>, pinning <code>2.1.0</code> only helps if that exact version exists on exactly one of them — and an attacker can publish a public <code>2.1.0</code> too. The real fix binds the <strong>name</strong> to a <strong>source</strong> (scope-to-registry mapping or a single proxying index), so the public registry is never consulted for that name.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your Python CI uses <code>index-url = pypi.org</code> and <code>extra-index-url = pypi.internal</code>. An internal package is at <code>1.4.0</code>. What can an attacker do?</summary>
+            <div class="answer">Publish a public package of the same name at a higher version, say <code>9.9.9</code>. pip <em>merges</em> both indexes and selects the highest version across them, so it downloads the attacker's package and runs its <code>setup.py</code> in your build. The fix is to remove <code>extra-index-url</code> and route everything through one internal index that both proxies PyPI and hosts internal packages.</div>
+          </details>
+          <details class="quiz">
+            <summary>How is dependency confusion different from typosquatting?</summary>
+            <div class="answer">Typosquatting needs a human to make a mistake — install <code>reqeusts</code> instead of <code>requests</code>. Dependency confusion needs no mistake: the developer types the correct internal name, and the <em>resolver's own preference rule</em> (highest version, public registry reachable) substitutes an impostor. One exploits fingers; the other exploits configuration.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every internal package uses a registered scope/namespace (<code>@org/</code>, owned Maven group id) that your org controls publicly.</span></li>
+            <li><span>Each internal scope is pinned to the internal registry in <code>.npmrc</code>/<code>settings.xml</code>, so public registries are never consulted for it.</span></li>
+            <li><span>No <code>extra-index-url</code> anywhere; Python resolution goes through a single proxying index.</span></li>
+            <li><span>A committed lockfile with integrity hashes exists, and CI installs with <code>npm ci</code> / <code>--require-hashes</code> (not fresh <code>install</code>).</span></li>
+            <li><span>Install-time lifecycle scripts are disabled in CI (<code>--ignore-scripts</code>) to cap blast radius.</span></li>
+            <li><span>Internal dependency names have been checked against public registries; any claimable name is scope-pinned or defensively held.</span></li>
+            <li><span>Transitive dependencies are covered by the lockfile, not just direct dependencies.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Package managers resolve a <strong>name</strong>, not an owner; a bare internal name in an open namespace is a claimable attack surface.</li>
+            <li>The exploit is the resolver's own rule — <strong>highest version, any reachable registry</strong> — so no typo or stolen credential is needed.</li>
+            <li>The durable fix binds <strong>names to sources</strong>: scoped packages pinned to an internal registry, or one proxying index, plus a hash-pinned lockfile.</li>
+            <li>Version-pinning and placeholder packages alone are <strong>not</strong> fixes; they don't decide which registry wins.</li>
+            <li>Fold a "claimable name" check into <a href="sca.html">SCA</a> so a new internal name can't quietly reopen the gap.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/427.html" target="_blank" rel="noopener">CWE-427</a> · <a href="https://owasp.org/Top10/A06_2021-Vulnerable_and_Outdated_Components/" target="_blank" rel="noopener">OWASP A06:2021</a> · <a href="https://docs.npmjs.com/cli/using-npm/scope" target="_blank" rel="noopener">npm scopes</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Software_Supply_Chain_Security_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Supply Chain Security Cheat Sheet</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

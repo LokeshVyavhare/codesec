@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Handbook — Sentinel</title>
+  <meta name="description" content="The full reference index of every source-code security lesson, searchable and filterable by domain, CWE, and OWASP." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f2545b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="assets/theme.css" />
+</head>
+<body data-page="handbook">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <main id="main" class="page">
+    <div class="section-head"><h2>The Handbook</h2><span class="muted" id="hb-count"></span></div>
+    <p class="muted" style="max-width:70ch">Every lesson in the course, as a reference you can search and filter. Press <kbd>/</kbd> anywhere for the quick command palette, or filter by domain below.</p>
+
+    <input class="input" id="hb-search" type="search" placeholder="Filter by title, keyword, CWE, OWASP…" aria-label="Filter lessons" style="margin:14px 0" />
+    <div class="filter-bar" id="hb-chips"></div>
+
+    <div id="hb-list"></div>
+    <div id="hb-empty" class="cmdk-empty hidden">No lessons match your filter.</div>
+  </main>
+
+  <script src="assets/curriculum.js"></script>
+  <script src="assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="assets/app.js"></script>
+  <script>
+  document.addEventListener("sentinel:ready", function () {
+    var S = window.Sentinel, C = S.C, el = S.el;
+    var all = S.LESSONS;
+    var activeDomain = (location.hash || "").slice(1) || "all";
+    var query = "";
+
+    document.getElementById("hb-count").textContent = all.length + " lessons · " + C.domains.length + " domains";
+
+    // chips
+    var chips = document.getElementById("hb-chips");
+    function chip(id, label, color) {
+      var c = el("span", { "class": "chip" + (activeDomain === id ? " active" : ""), style: color ? "--domain:" + color : "",
+        onclick: function () { activeDomain = id; if (id !== "all") location.hash = id; else history.replaceState(null, "", location.pathname); syncChips(); render(); } }, [label]);
+      c.setAttribute("data-id", id);
+      return c;
+    }
+    chips.appendChild(chip("all", "All domains"));
+    C.domains.forEach(function (d) { chips.appendChild(chip(d.id, "D" + d.n + " · " + d.title, d.color)); });
+    function syncChips() { [].slice.call(chips.children).forEach(function (c) { c.classList.toggle("active", c.getAttribute("data-id") === activeDomain); }); }
+
+    // search
+    var si = document.getElementById("hb-search");
+    si.addEventListener("input", function () { query = si.value.trim().toLowerCase(); render(); });
+
+    function matches(l) {
+      if (activeDomain !== "all" && l.domainId !== activeDomain) return false;
+      if (!query) return true;
+      var hay = (l.title + " " + l.summary + " " + (l.keywords || []).join(" ") + " " + (l.cwe || []).join(" ") + " " + (l.owasp || []).join(" ")).toLowerCase();
+      return hay.indexOf(query) >= 0;
+    }
+
+    var list = document.getElementById("hb-list");
+    function render() {
+      list.innerHTML = "";
+      var shown = 0;
+      C.domains.forEach(function (d) {
+        if (activeDomain !== "all" && d.id !== activeDomain) return;
+        var ls = all.filter(function (l) { return l.domainId === d.id && matches(l); });
+        if (!ls.length) return;
+        shown += ls.length;
+        var sec = el("section", { id: d.id, style: "margin:26px 0" }, [
+          el("div", { "class": "section-head", style: "margin:10px 0 12px" }, [
+            el("h2", { style: "font-size:1.2rem;color:" + d.color }, ["D" + d.n + " · " + d.title]),
+            el("span", { "class": "muted" }, [d.subtitle])
+          ])
+        ]);
+        ls.forEach(function (l) {
+          sec.appendChild(el("a", { href: S.href(l.slug), "class": "lesson-row" + (S.isDone(l.slug) ? " done" : "") }, [
+            el("span", { "class": "lr-dom", style: "background:" + d.color }),
+            el("span", { "class": "lr-body" }, [
+              el("span", { "class": "lr-t" }, [(S.isDone(l.slug) ? "✓ " : "") + l.title]),
+              el("span", { "class": "lr-s" }, [l.summary])
+            ]),
+            el("span", { "class": "lr-meta" }, [
+              el("span", { "class": "badge diff-" + l.difficulty }, [l.difficulty]),
+              el("span", { "class": "badge" }, [l.minutes + "m"])
+            ].concat((l.cwe || []).slice(0, 1).map(function (c) { return el("span", { "class": "badge cwe" }, [c]); })))
+          ]));
+        });
+        list.appendChild(sec);
+      });
+      document.getElementById("hb-empty").classList.toggle("hidden", shown > 0);
+    }
+
+    window.addEventListener("hashchange", function () { activeDomain = (location.hash || "").slice(1) || "all"; syncChips(); render(); });
+    render();
+  });
+  </script>
+</body>
+</html>

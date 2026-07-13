@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Webhooks &amp; Server-Side Fetch SSRF — Sentinel</title>
+  <meta name="description" content="Webhooks are user-controlled URLs and payloads on both ends: verify inbound signatures and constrain outbound fetches to stop forgery and SSRF." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%2322d3ee' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="webhooks-ssrf">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Webhooks &amp; Server-Side Fetch SSRF</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>A webhook is two trust problems wearing one name.</strong> Inbound, some external system POSTs to your endpoint — and anyone on the internet can POST the same shape, so you must <em>prove the sender</em>. Outbound, your server fetches a URL that a user configured — and that URL can point at your own cloud metadata service or internal admin panel, so you must <em>constrain the destination</em>. Get either wrong and you have request forgery: forged events on one side, <strong>SSRF</strong> on the other.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Webhooks invert the normal client/server flow. Instead of your app polling a provider, the provider calls <em>you</em>: "payment succeeded", "PR merged", "message delivered". Convenient — and it drags two attacker-controllable channels across your trust boundary.</p>
+
+          <p><strong>Inbound: the payload is attacker-shaped.</strong> Your webhook URL is not a secret. It ends up in logs, browser history, and provider dashboards. An attacker who learns it can POST a body that looks exactly like a real event — <code>{"type":"invoice.paid","amount":50000}</code> — and if you act on it without verifying the sender, you have granted an account, shipped an order, or credited a wallet on a forged event. The provider signs each request precisely so you can tell a real event from a forgery.</p>
+
+          <p><strong>Outbound: the destination is attacker-shaped.</strong> The mirror image is when <em>your</em> server is the caller. "Send events to this URL", "import from this feed", "fetch the image at this link" — all take a URL from the user and make your backend request it. From inside your network, that request can reach places the user never could:</p>
+          <div class="code" data-lang="text">
+            <div class="code-bar"><span class="lang">targets an attacker points a server-side fetch at</span></div>
+            <pre><code>http://169.254.169.254/latest/meta-data/iam/security-credentials/  # cloud metadata → creds
+http://localhost:6379/                                            # internal Redis
+http://10.0.0.12/admin                                            # internal-only admin panel
+file:///etc/passwd                                                # non-HTTP schemes
+http://burp.attacker.com/  → 302 →  http://169.254.169.254/       # redirect to bypass a naive check</code></pre>
+          </div>
+          <p>This is <strong>Server-Side Request Forgery (SSRF)</strong>: the attacker supplies data (a URL), it reaches a sink (an HTTP client) with the server's network position and identity, and the response — or merely the side effect — leaks back. It is the same source → sink story as injection, but the sink is a network client instead of a query engine.</p>
+          <div class="callout note">
+            <div class="callout-title">Two boundaries, one lesson</div>
+            Inbound, <em>you</em> are the sink and must authenticate the source. Outbound, <em>the network</em> is the sink and you must authorize the destination. A webhook feature usually has both. See <a href="trust-boundaries.html">Trust Boundaries</a> and the dedicated <a href="ssrf.html">SSRF</a> lesson for the outbound half in depth.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>Three pairs: verify the inbound signature, verify it <em>safely</em> and with replay protection, and constrain the outbound fetch.</p>
+
+          <h3>1. Inbound — verify the signature (Node / Express)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">stripehook.js</span><span class="lang">javascript</span></div>
+              <pre><code>app.post("/webhooks/pay", express.json(), (req, res) =&gt; {
+  const e = req.body;                 // trusted blindly
+  if (e.type === "invoice.paid") {
+    grantAccess(e.data.customer);     // acts on a forgeable body
+  }
+  res.sendStatus(200);
+});</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">stripehook.js</span><span class="lang">javascript</span></div>
+              <pre><code>// raw body needed: signatures cover exact bytes, not re-serialized JSON
+app.post("/webhooks/pay", express.raw({ type: "*/*" }), (req, res) =&gt; {
+  const sig = req.get("X-Signature") || "";
+  const mac = crypto.createHmac("sha256", process.env.WEBHOOK_SECRET)
+                    .update(req.body).digest("hex");
+  const ok = crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(mac));
+  if (!ok) return res.sendStatus(400);
+  const e = JSON.parse(req.body.toString("utf8"));
+  if (e.type === "invoice.paid") grantAccess(e.data.customer);
+  res.sendStatus(200);
+});</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a webhook handler that reads <code>req.body</code> and acts on it with <em>no HMAC/signature check</em> above it. Also flag handlers using <code>express.json()</code> where the provider signs the raw bytes — re-serialized JSON will not match the signature, so people are tempted to disable verification "because it never passes".</div>
+
+          <h3>2. Inbound — compare safely and block replay (Python / Flask)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">hook.py</span><span class="lang">python</span></div>
+              <pre><code>@app.post("/hook")
+def hook():
+    sig = request.headers.get("X-Sig", "")
+    mac = hmac.new(SECRET, request.data, "sha256").hexdigest()
+    if sig == mac:                  # == leaks timing; no timestamp
+        handle(request.get_json())  # same event replays forever
+    return "", 200</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">hook.py</span><span class="lang">python</span></div>
+              <pre><code>@app.post("/hook")
+def hook():
+    ts  = request.headers.get("X-Timestamp", "")
+    sig = request.headers.get("X-Sig", "")
+    if abs(time.time() - int(ts or 0)) &gt; 300:      # 5-min freshness window
+        abort(400)
+    signed = f"{ts}.".encode() + request.data       # bind ts into the MAC
+    mac = hmac.new(SECRET, signed, "sha256").hexdigest()
+    if not hmac.compare_digest(sig, mac):           # constant-time
+        abort(400)
+    if seen_before(sig):                            # idempotency / replay guard
+        return "", 200
+    handle(request.get_json())
+    return "", 200</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>==</code> / <code>===</code> comparing signatures (use <code>hmac.compare_digest</code> / <code>crypto.timingSafeEqual</code>), a signature that covers only the body with <em>no timestamp</em>, and a handler with no idempotency key — capture one valid request and it can be replayed indefinitely.</div>
+
+          <h3>3. Outbound — constrain the fetch (Python / requests)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">deliver.py</span><span class="lang">python</span></div>
+              <pre><code>def deliver(user_url, payload):
+    # user_url configured in the UI — fully attacker-controlled
+    return requests.post(user_url, json=payload, timeout=5)
+    # follows redirects, any scheme/host/port, reaches 169.254.169.254</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">deliver.py</span><span class="lang">python</span></div>
+              <pre><code>import ipaddress, socket
+from urllib.parse import urlparse
+
+def safe_target(user_url):
+    u = urlparse(user_url)
+    if u.scheme not in ("https",):            # https only, no file:// gopher:// etc.
+        raise ValueError("scheme")
+    host = u.hostname
+    # resolve and check EVERY address (pin it to defeat DNS rebinding)
+    addrs = {ai[4][0] for ai in socket.getaddrinfo(host, u.port or 443)}
+    for a in addrs:
+        ip = ipaddress.ip_address(a)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+            raise ValueError("internal address")
+    return host, addrs
+
+def deliver(user_url, payload):
+    host, addrs = safe_target(user_url)        # validate first
+    return requests.post(user_url, json=payload, timeout=5,
+                         allow_redirects=False) # never auto-follow to a new host</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a user-supplied variable flowing into <code>requests.get/post</code>, <code>httpx</code>, <code>fetch</code>, <code>urllib.urlopen</code>, <code>HttpClient</code>, <code>curl</code>, or an image/PDF/SVG loader — with no host allow-list and <code>allow_redirects</code> left at its permissive default. The link-local address <code>169.254.169.254</code> in test fixtures or blocklists is a giveaway that SSRF was on someone's mind.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Two hunts, because a webhook feature has two sinks. Inbound: find handlers that act on a body without a verified signature. Outbound: find HTTP clients fed a user-controlled URL. See <a href="taint-mapping.html">Taint Mapping</a> for walking source to sink.</p>
+
+          <h4>1. Inventory the sinks</h4>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># inbound: webhook routes — then check each for an HMAC verify above the handler
+rg -n "webhook|/hooks?/|X-.*Signature|X-Hub-Signature" --type-add 'code:*.{py,js,ts,go,rb,java}' -tcode
+
+# outbound: server-side HTTP clients that might take a user URL
+rg -n "requests\.(get|post)|httpx\.|urlopen|fetch\(|axios|HttpClient|OkHttp|net/http|URL\(" -tcode</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Handler acts on body, no verify</td><td><code>grant(req.body)</code> with no HMAC above</td><td class="diff-advanced">Forgeable — bug</td></tr>
+                <tr><td>Non-constant-time compare</td><td><code>sig === mac</code>, <code>sig == mac</code></td><td class="diff-core">Timing leak — fix</td></tr>
+                <tr><td>Signature without timestamp / nonce</td><td>MAC over body only</td><td class="diff-core">Replayable</td></tr>
+                <tr><td>User URL → HTTP client</td><td><code>requests.get(user_url)</code></td><td class="diff-advanced">SSRF — bug</td></tr>
+                <tr><td>Redirects followed</td><td><code>allow_redirects=True</code> (default)</td><td class="diff-core">Bypasses host checks</td></tr>
+                <tr><td>Validate then re-resolve</td><td>check host, then client re-does DNS</td><td class="diff-core">DNS-rebinding TOCTOU</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode it as a Semgrep rule</h4>
+          <p>This fires when a request-derived value reaches an outbound client — the SSRF taint shape:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">ssrf-user-url.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: python-ssrf-user-url
+    languages: [python]
+    severity: ERROR
+    message: &gt;
+      A request-controlled URL reaches an HTTP client. Validate the
+      resolved IP against an allow-list and disable redirects.
+    mode: taint
+    pattern-sources:
+      - pattern: flask.request.$ANY
+    pattern-sinks:
+      - pattern: requests.$M(...)
+      - pattern: httpx.$M(...)
+      - pattern: urllib.request.urlopen(...)</code></pre>
+          </div>
+          <p>See <a href="semgrep.html">Writing Semgrep Rules</a> to add sanitizers (your <code>safe_target</code> guard) so validated paths stop firing.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Inbound: verify before you trust.</strong> Compute the HMAC over the <em>raw bytes</em> the provider signed, compare with a constant-time function, and reject on mismatch before parsing or acting. Never disable verification to "make it work" — a re-serialization mismatch means you are signing the wrong bytes, not that verification is optional.</li>
+            <li><strong>Inbound: bind time and identity.</strong> Include a provider timestamp in the signed string and reject anything outside a few minutes. Store a short-lived record of processed event IDs so a captured request cannot be replayed. Make the side effect idempotent on the event ID.</li>
+            <li><strong>Outbound: allow-list the destination.</strong> Parse the URL, force <code>https</code>, resolve the host, and reject any resolved IP that is private, loopback, link-local (<code>169.254.0.0/16</code>, including the metadata IP), or reserved. Pin the connection to the vetted IP, and set <code>allow_redirects=False</code> so a <code>302</code> can't send you somewhere new. See <a href="ssrf.html">SSRF</a> for the full outbound playbook.</li>
+            <li><strong>Defense in depth.</strong> Egress-filter the service so it physically cannot reach the metadata endpoint or internal ranges; require IMDSv2 (session tokens) on AWS; run delivery from a network segment with nothing internal to reach. This bounds a missed check. See <a href="microservice-trust.html">Microservice Trust</a> and <a href="security-principles.html">Least Privilege</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">Blocking hostnames instead of resolved IPs is not a fix</div>
+            A blocklist of <code>localhost</code>/<code>169.254.169.254</code> is trivially bypassed: a DNS name that resolves to an internal IP, decimal/hex/IPv6-mapped encodings of the address, or <strong>DNS rebinding</strong> — the name passes your check as a public IP, then re-resolves to an internal one when the HTTP client connects a moment later. Validate the <em>resolved address</em>, then connect to <em>that same address</em>. Checking the string is theater.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Outbound webhook/fetch abuse is <a href="https://cwe.mitre.org/data/definitions/918.html" target="_blank" rel="noopener">CWE-918: Server-Side Request Forgery</a>, and it is its own OWASP Top 10 category, <strong>A10:2021 – SSRF</strong> — added precisely because URL-fetching features became ubiquitous. The inbound half maps to authentication/integrity failures (missing verification of a message's origin).</p>
+          <ul>
+            <li>The <strong>2019 Capital One breach</strong> — data on ~100 million people — chained an SSRF against a server-side fetch to reach the AWS instance metadata service (<code>169.254.169.254</code>), steal the instance role's temporary credentials, and read data from S3. It is the canonical example of why link-local blocking and IMDSv2 matter.</li>
+            <li>SSRF is a staple of cloud bug-bounty reports: any "import from URL", "webhook test", "preview this link", "PDF/screenshot from URL", or SVG/XML feature is a candidate, because each turns user input into a server-side request. See also <a href="xxe.html">XXE</a>, which frequently yields SSRF as a side effect.</li>
+            <li>On the inbound side, several providers have published guidance after integrators skipped signature checks and processed <em>forged</em> events — granting entitlements or crediting balances on POSTs that never came from the provider. The <a href="api-top-10.html">API Top 10</a> lesson covers the broader unauthenticated-endpoint pattern.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>The webhook URL is a long random string only the provider knows. Is that enough to trust incoming events?</summary>
+            <div class="answer">No. A URL is not a secret — it leaks into logs, proxies, error trackers, and provider dashboards, and it travels on every request. Anyone who learns it can POST a forged event. Authenticate the <em>content</em> with a signature (HMAC over the raw body, verified in constant time), not the obscurity of the path.</div>
+          </details>
+          <details class="quiz">
+            <summary>You validate that the user's webhook host is a public IP, then hand the original URL to your HTTP client. Where's the hole?</summary>
+            <div class="answer">DNS rebinding / TOCTOU. Your check resolves the name to a public IP and passes, but the HTTP client resolves the name <em>again</em> when it connects — and the attacker's DNS now returns an internal IP (or the URL 302-redirects there). Resolve once, validate that address, and connect to that exact address with redirects disabled.</div>
+          </details>
+          <details class="quiz">
+            <summary>Signature verification passes, but an attacker replays a captured "payment succeeded" request 50 times. What was missing?</summary>
+            <div class="answer">Freshness and idempotency. A valid signed request stays valid forever unless the signature covers a timestamp you range-check, and unless you record processed event IDs to drop duplicates. Bind a timestamp into the signed string, reject stale requests, and make the effect idempotent on the event ID.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every inbound webhook handler verifies an HMAC/signature over the raw request bytes <em>before</em> parsing or acting on the body.</span></li>
+            <li><span>Signature comparison uses a constant-time function (<code>hmac.compare_digest</code>, <code>crypto.timingSafeEqual</code>), never <code>==</code>/<code>===</code>.</span></li>
+            <li><span>The signed payload includes a timestamp that is range-checked, and processed event IDs are recorded to block replays.</span></li>
+            <li><span>Every outbound fetch of a user-supplied URL validates the <em>resolved IP</em> against an allow-list (rejecting private, loopback, link-local, and reserved ranges).</span></li>
+            <li><span>Redirects are disabled (or re-validated per hop) so a <code>302</code> can't reach an internal target.</span></li>
+            <li><span>Only expected schemes are allowed (<code>https</code>); <code>file:</code>, <code>gopher:</code>, <code>ftp:</code> and friends are rejected.</span></li>
+            <li><span>The fetching service is egress-filtered and cloud metadata is protected (IMDSv2 / blocked <code>169.254.169.254</code>) as defense in depth.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>A webhook is <strong>two trust boundaries</strong>: authenticate the inbound sender, authorize the outbound destination.</li>
+            <li>The webhook URL is <strong>not a secret</strong> — verify a signature over the raw bytes, in constant time, with a timestamp and a replay guard.</li>
+            <li>Outbound SSRF is stopped by validating the <strong>resolved IP</strong>, pinning the connection, disabling redirects, and blocking non-HTTP schemes — not by string-matching hostnames.</li>
+            <li>Assume a check will be missed: <strong>egress-filter</strong> the service and lock down cloud metadata so one gap isn't fatal.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/918.html" target="_blank" rel="noopener">CWE-918</a> · <a href="https://owasp.org/Top10/A10_2021-Server-Side_Request_Forgery_%28SSRF%29/" target="_blank" rel="noopener">OWASP A10:2021</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP SSRF Prevention Cheat Sheet</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

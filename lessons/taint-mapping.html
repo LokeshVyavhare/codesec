@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Attack-Surface &amp; Taint Mapping (Sources → Sinks) — Sentinel</title>
+  <meta name="description" content="The core technique of code review: enumerate the sources of untrusted input, catalog the dangerous sinks, and follow the data between them." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%2334d399' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="taint-mapping">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Attack-Surface &amp; Taint Mapping (Sources → Sinks)</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Almost every vulnerability is the same shape:</strong> data an attacker controls travels through your code until it reaches an operation powerful enough to do damage. Taint mapping is the discipline of listing where that data <em>enters</em> (sources), listing where it can <em>hurt you</em> (sinks), and checking whether any path connects the two without being made safe along the way. Learn this one lens and every injection, traversal, and SSRF bug starts to look familiar.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Think of every value in a running program as carrying a hidden label: <strong>tainted</strong> or <strong>trusted</strong>. A value is tainted the moment it comes from outside your trust boundary — a request body, a query string, a file you did not write, a message off a queue. Taint is <em>sticky</em>: if a tainted value is concatenated, sliced, parsed, or copied into a new variable, the result is tainted too. It only becomes trusted when your code deliberately validates or encodes it for a specific destination.</p>
+          <p>A bug exists when a tainted value reaches a <strong>sink</strong> — an operation whose behavior the value can subvert — while still tainted. The three pieces are:</p>
+          <ul>
+            <li><strong>Source</strong> — where untrusted data enters. <code>request.args</code>, <code>req.body</code>, HTTP headers, uploaded files, environment set by a caller, deserialized objects, a database row that originally came from a user.</li>
+            <li><strong>Sink</strong> — a dangerous operation. A SQL <code>execute()</code>, a shell <code>exec()</code>, a filesystem <code>open()</code>, an HTTP client <code>get()</code>, an HTML template, a redirect target.</li>
+            <li><strong>Sanitizer</strong> — code that removes the danger <em>for that sink</em>: parameterizing the query, resolving and allow-listing a path, coercing a type. A sanitizer that fits one sink often does nothing for another.</li>
+          </ul>
+          <p>Here is the whole idea in miniature. A tainted <code>filename</code> flows, unchanged, into a file read:</p>
+          <div class="code" data-lang="python">
+            <div class="code-bar"><span class="lang">python</span></div>
+            <pre><code>name = request.args["file"]          # SOURCE  (tainted)
+path = "/var/data/" + name           # taint propagates through concat
+data = open(path).read()             # SINK    (still tainted → bug)</code></pre>
+          </div>
+          <p>The attacker sends <code>file=../../etc/passwd</code> and reads outside the directory. Nothing here is exotic — it is just a source, a propagation step, and a sink with no sanitizer in between. Your job in review is to find those three-part paths on purpose instead of by accident.</p>
+          <div class="callout note">
+            <div class="callout-title">This is the master lens</div>
+            SQL injection, command injection, path traversal, SSRF, XSS, and open redirect are <em>the same bug</em> with different sinks. Once you can enumerate sources and sinks, each vulnerability lesson is just "which sink, which sanitizer." Start from the boundary — see <a href="trust-boundaries.html">Trust Boundaries</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The fix is never "delete the source" — you need the input. The fix is to insert the <em>right sanitizer between</em> the source and the sink. Train your eye to trace the value, not just read the line.</p>
+
+          <h3>Path sink (Python) — resolve and confine</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">files.py</span><span class="lang">python</span></div>
+              <pre><code>@app.get("/download")
+def download():
+    name = request.args["file"]        # SOURCE
+    path = os.path.join(BASE, name)    # taint flows in
+    return send_file(path)             # SINK: ../ escapes BASE</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">files.py</span><span class="lang">python</span></div>
+              <pre><code>@app.get("/download")
+def download():
+    name = request.args["file"]
+    full = os.path.realpath(os.path.join(BASE, name))
+    if not full.startswith(BASE + os.sep):   # SANITIZER
+        abort(404)
+    return send_file(full)</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a request value joined into a path with <code>os.path.join</code> / string concat, then handed to <code>open</code>, <code>send_file</code>, or <code>fs.readFile</code> with no <code>realpath</code>+prefix check. Trace the variable from the route parameter to the file call — if nothing normalizes and confines it, the path is tainted at the sink. See <a href="path-traversal.html">Path Traversal</a>.</div>
+
+          <h3>Shell sink (Node.js) — drop the shell, pass args as data</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">convert.js</span><span class="lang">javascript</span></div>
+              <pre><code>app.post("/convert", (req, res) =&gt; {
+  const id = req.body.id;                       // SOURCE
+  exec(`convert /tmp/${id}.png out.pdf`,        // SINK: shell parses ${id}
+    (e) =&gt; res.sendStatus(e ? 500 : 200));
+});</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">convert.js</span><span class="lang">javascript</span></div>
+              <pre><code>app.post("/convert", (req, res) =&gt; {
+  const id = req.body.id;
+  if (!/^[a-f0-9]{32}$/.test(id)) return res.sendStatus(400); // SANITIZER
+  execFile("convert", [`/tmp/${id}.png`, "out.pdf"],          // no shell
+    (e) =&gt; res.sendStatus(e ? 500 : 200));
+});</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a template literal or <code>+</code> inside <code>exec</code> / <code>execSync</code> / <code>os.system</code> / <code>Runtime.exec</code>. The taint reaches a <em>shell</em>, so <code>;</code>, <code>|</code>, <code>$()</code> in the input become commands. The fix passes the arg as a separate array element (no shell) <em>and</em> validates its shape. See <a href="command-injection.html">Command Injection</a>.</div>
+
+          <h3>Second-order taint (Java) — the source is a database row</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">Report.java</span><span class="lang">java</span></div>
+              <pre><code>// nickname was stored earlier from user input
+String nick = user.getNickname();               // SOURCE (stored)
+String sql = "SELECT * FROM posts WHERE author='"
+           + nick + "'";                         // taint flows in
+stmt.executeQuery(sql);                          // SINK</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">Report.java</span><span class="lang">java</span></div>
+              <pre><code>String nick = user.getNickname();
+PreparedStatement ps = conn.prepareStatement(
+    "SELECT * FROM posts WHERE author = ?");     // SANITIZER
+ps.setString(1, nick);                           // bound, never code
+ps.executeQuery();</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> do not assume "it came from the database, so it is clean." Data that a user wrote <em>earlier</em> is still tainted when it is read back — this is <strong>second-order</strong> injection. Treat any stored, user-writable field as a source. See <a href="sql-injection.html">SQL Injection</a>.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>You cannot trace every value in a large codebase, so work sink-first: <strong>the sinks are few, the sources are many, and a sink with no reachable source is not a bug.</strong> Inventory the sinks, then walk backward from each one.</p>
+
+          <h4>1. Inventory the sinks</h4>
+          <p>Keep a per-language list of dangerous calls and grep for all of them at once. This one line surfaces the classic sink families across a polyglot repo:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># query, shell, filesystem, http-client and template sinks
+rg -n "execute\(|\.query\(|\.raw\(|exec\(|execSync|os\.system|subprocess\.|Runtime\.exec|open\(|send_file|readFile|requests\.get|urlopen|\.render\(|innerHTML" \
+   --type-add 'code:*.{py,js,ts,java,go,rb,php}' -tcode</code></pre>
+          </div>
+          <p>Read each hit and ask one question: <em>can any argument here trace back to a source?</em> If yes, follow it.</p>
+
+          <h4>2. Enumerate the sources</h4>
+          <p>The source list is where the trace starts. Grep these too, so you know your entry points:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Source family</th><th>Shapes to grep</th><th>Notes</th></tr></thead>
+              <tbody>
+                <tr><td>HTTP request</td><td><code>request.args</code>, <code>req.body</code>, <code>req.query</code>, <code>@RequestParam</code>, <code>getParameter</code></td><td class="diff-advanced">Primary attack surface</td></tr>
+                <tr><td>Headers &amp; cookies</td><td><code>request.headers</code>, <code>Cookie</code>, <code>X-Forwarded-For</code></td><td class="diff-core">Often forgotten</td></tr>
+                <tr><td>Files &amp; uploads</td><td><code>multipart</code>, <code>file.read()</code>, filename</td><td class="diff-core">Filename + contents both taint</td></tr>
+                <tr><td>Stored / second-order</td><td>DB rows, cache, queue messages</td><td class="diff-core">Tainted if a user ever wrote it</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Let a tool follow the flow</h4>
+          <p>Grep finds sources and sinks but cannot prove one <em>reaches</em> the other — that is what taint-mode static analysis does. A Semgrep taint rule declares the source, the sink, and the sanitizer, and only fires when a path connects source to sink <em>past</em> every sanitizer:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">taint-path.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: request-to-open
+    mode: taint
+    languages: [python]
+    severity: ERROR
+    message: request data reaches a file open without confinement
+    pattern-sources:
+      - pattern: request.args[...]
+    pattern-sanitizers:
+      - pattern: os.path.realpath(...)
+    pattern-sinks:
+      - pattern: open(...)</code></pre>
+          </div>
+          <p>CodeQL expresses the same idea as a <code>TaintTracking</code> configuration (define <code>isSource</code>, <code>isSink</code>, optional <code>isSanitizer</code>, then <code>hasFlowPath</code>). Both make the source→sink question answerable across function boundaries. See <a href="hunting-patterns.html">Hunting Patterns with grep &amp; Semgrep</a> to build these inventories.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <p>Taint mapping is a <em>finding</em> technique; the fix is to break the path. There are only three ways to break it, in order of strength:</p>
+          <ul>
+            <li><strong>Remove the sink's power.</strong> Best of all. Parameterize the query, use <code>execFile</code> instead of a shell, use a fixed template instead of string HTML. Now the tainted value cannot be interpreted as code at all.</li>
+            <li><strong>Sanitize for the specific sink.</strong> If the value must reach the sink, transform it correctly for <em>that destination</em>: HTML-encode for HTML, resolve-and-confine for paths, allow-list an identifier. Encoding is sink-specific — the right sanitizer for one sink is useless for another.</li>
+            <li><strong>Validate at the boundary.</strong> Reject values that do not match an expected shape (a UUID, an enum, a positive integer) as soon as they enter. This shrinks the attack surface and is cheap defense in depth, but on its own it is the weakest of the three.</li>
+          </ul>
+          <div class="callout tip">
+            <div class="callout-title">Map it once, reuse it forever</div>
+            Write your source and sink inventories down for the codebase. The next reviewer — and the next PR — inherits a map of every entry point and every dangerous call, instead of rediscovering them. Encode the highest-value paths as Semgrep taint rules so regressions fail CI.
+          </div>
+          <div class="callout danger">
+            <div class="callout-title">A sanitizer in the wrong place is not a sanitizer</div>
+            Two traps recur. First, <strong>wrong-sink sanitizing</strong>: HTML-escaping a value that flows into a <em>shell</em>, or slashing quotes for a value that flows into a <em>path</em>, does nothing for that sink. Match the sanitizer to the destination. Second, <strong>sanitize-then-mutate</strong>: validating a value and then modifying it (decoding, concatenating, re-parsing) re-taints it before the sink. The sanitizer must be the <em>last</em> thing that touches the value on the path to the sink.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Taint mapping is the review method behind the whole injection family. Its home CWE is <a href="https://cwe.mitre.org/data/definitions/20.html" target="_blank" rel="noopener">CWE-20: Improper Input Validation</a>, and the source→sink model is the direct ancestor of the taint-tracking engines in Semgrep, CodeQL, and every commercial SAST tool. It is a <em>methodology</em>, so it maps to no single OWASP category — instead it is how you hunt many of them, prominently <strong>A03:2021 – Injection</strong>.</p>
+          <ul>
+            <li>The 2017 <strong>Equifax</strong> breach began with unpatched input handling in Apache Struts (<a href="https://cwe.mitre.org/data/definitions/20.html" target="_blank" rel="noopener">CWE-20</a>-class), where crafted request data reached a code-execution sink. A source-to-sink map of the request-processing path is exactly the review that surfaces such a flaw.</li>
+            <li>Modern SAST vendors report that <strong>taint (data-flow) rules produce far fewer false positives</strong> than pattern-only rules, because "source reaches sink unsanitized" is a much tighter condition than "a dangerous function appears." That is the practical payoff of thinking in flows.</li>
+            <li>The recurring lesson across injection incidents is the same: a <strong>single untraced source</strong> reaching one sink is enough. Coverage of the inventory, not cleverness, is what prevents them.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why review sink-first instead of tracing every input forward?</summary>
+            <div class="answer">Sinks are few and sources are many. A source that never reaches a dangerous operation cannot cause a bug, so tracing all inputs forward wastes time on dead ends. Enumerating the handful of sinks and walking backward from each one is bounded work that finds every exploitable path — and a sink with no reachable source is provably safe.</div>
+          </details>
+          <details class="quiz">
+            <summary>A value is read from your own database, then concatenated into a shell command. Is it tainted?</summary>
+            <div class="answer">Yes, if a user could ever have written that value. This is second-order taint: the data entered as a source earlier, was stored, and is now read back. "It came from our database" is not a sanitizer. Treat any user-writable stored field as a source, and break the path at the sink (use <code>execFile</code>/argument arrays, not a shell string).</div>
+          </details>
+          <details class="quiz">
+            <summary>Code HTML-escapes a value and then passes it into a shell command. Safe?</summary>
+            <div class="answer">No. Sanitizers are sink-specific. HTML-escaping neutralizes <code>&lt;</code> and <code>&amp;</code> for a browser, but a shell cares about <code>;</code>, <code>|</code>, <code>$()</code> and backticks — none of which HTML-escaping touches. The value reaches the shell sink still dangerous. Match the sanitizer to the destination: for a shell, avoid the shell and pass arguments as data.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every source of untrusted input is inventoried: request params, body, headers, cookies, uploads, and user-writable stored fields.</span></li>
+            <li><span>Every dangerous sink is inventoried: query, shell, filesystem, HTTP-client, redirect, and template/HTML calls.</span></li>
+            <li><span>For each sink, you have traced its arguments backward to determine whether any source can reach it.</span></li>
+            <li><span>Every source→sink path has a sanitizer that is correct <em>for that specific sink</em>.</span></li>
+            <li><span>No path validates a value and then mutates, decodes, or re-parses it before the sink (re-tainting).</span></li>
+            <li><span>Second-order flows (data read back from a database, cache, or queue) are treated as tainted, not trusted.</span></li>
+            <li><span>The highest-value paths are encoded as Semgrep/CodeQL taint rules so regressions fail CI.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Almost every injection-class bug is one shape: a <strong>tainted source reaches a dangerous sink</strong> without a fitting sanitizer.</li>
+            <li>Review <strong>sink-first</strong> — inventory the few sinks, walk backward, and a sink with no reachable source is safe.</li>
+            <li>Sanitizers are <strong>sink-specific</strong> and must be the last thing to touch the value; wrong-sink or sanitize-then-mutate breaks the guarantee.</li>
+            <li>Data read back from storage is still tainted if a user wrote it — watch for <strong>second-order</strong> flows.</li>
+            <li>Encode your source/sink map as <strong>taint rules</strong> so the analysis survives the next PR.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/20.html" target="_blank" rel="noopener">CWE-20</a> · <a href="https://owasp.org/Top10/A03_2021-Injection/" target="_blank" rel="noopener">OWASP A03:2021 – Injection</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Input_Validation_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Input Validation Cheat Sheet</a> · <a href="https://semgrep.dev/docs/writing-rules/data-flow/taint-mode/" target="_blank" rel="noopener">Semgrep taint mode</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

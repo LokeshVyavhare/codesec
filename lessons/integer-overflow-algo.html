@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Integer Overflow in Algorithms — Sentinel</title>
+  <meta name="description" content="How wraparound in size and index arithmetic corrupts logic and memory — across C, Java, Go, and beyond — and how checked arithmetic stops it." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23a3e635' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="integer-overflow-algo">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Integer Overflow in Algorithms</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Machine integers are finite, but your arithmetic pretends they are not.</strong> When a size, count, or index computation exceeds the type's range, it silently <em>wraps around</em> — a huge number becomes a small or negative one. Downstream code trusts that answer: it allocates a buffer too small, indexes out of bounds, or takes a branch it never should. This is not only a C problem. Java, Go, C#, and Kotlin wrap silently by definition; even JavaScript's floats lose integers past 2<sup>53</sup>. The fix is to compute sizes with <em>checked</em> arithmetic and to validate ranges before you trust a number.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>A fixed-width integer is a set of bits interpreted as a number. A 32-bit unsigned integer holds <code>0</code> through <code>4294967295</code>; add one to the maximum and the carry has nowhere to go, so it rolls over to <code>0</code>. A 32-bit <em>signed</em> integer tops out at <code>2147483647</code>; add one and you land on the most-negative value. That is <strong>wraparound</strong>, and it happens with no error, exception, or log line.</p>
+          <p>Consider allocating room for an array of records, sized <code>count &times; element_size</code>:</p>
+          <div class="code" data-lang="c">
+            <div class="code-bar"><span class="lang">c</span></div>
+            <pre><code>// count is attacker-controlled, element_size = 16, type is 32-bit
+uint32_t bytes = count * 16;   // count = 268435457 (0x10000001)
+// true product = 4294967312, but that is 2^32 + 16
+// wraps to:      16  --&gt; we allocate 16 bytes and think it is huge</code></pre>
+          </div>
+          <p>The multiplication overflows, <code>bytes</code> becomes <code>16</code>, and the allocator returns a 16-byte buffer. The loop then writes <code>count</code> records into it — a massive out-of-bounds write, from arithmetic that <em>looked</em> correct. The same wrap appears in indexing (<code>base + offset</code> lands before the buffer), in loop bounds (a length goes negative), and in logic (a wrapped total passes a quota check it should fail).</p>
+          <div class="callout note">
+            <div class="callout-title">The source → sink picture still holds</div>
+            The <strong>source</strong> is an untrusted number: a length field, a JSON count, a <code>Content-Length</code>. The <strong>sink</strong> trusts the arithmetic result — an allocator, an array index, a copy length, a branch. The bug lives <em>between</em> them, where the value crosses a boundary the type cannot represent. See <a href="trust-boundaries.html">Trust Boundaries</a> and <a href="memory-safety.html">Memory Safety</a>.
+          </div>
+          <p><strong>Language behavior differs, and that difference is the lesson.</strong> In C/C++, signed overflow is <em>undefined behavior</em> — the compiler may assume it never happens and delete your safety check. In Java, Go, C#, Rust (release), and Kotlin, overflow is <em>defined</em> to wrap two's-complement — no crash, just a wrong number. Python and Ruby integers grow without bound and never wrap (though a wrong value can still exhaust memory — see <a href="complexity-dos.html">Complexity &amp; Resource DoS</a>). JavaScript numbers are 64-bit floats that lose precision above <code>Number.MAX_SAFE_INTEGER</code> (2<sup>53</sup>&minus;1).</p>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The tell is the same across languages: <strong>untrusted numbers combined by <code>*</code>, <code>+</code>, or <code>&lt;&lt;</code> into a size or index with no range check.</strong> Train your eye on the arithmetic, not the allocation.</p>
+
+          <h3>C — multiplication feeding an allocation</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">parse.c</span><span class="lang">c</span></div>
+              <pre><code>void *read_records(uint32_t count) {
+    // count comes from a file header — untrusted
+    uint32_t bytes = count * sizeof(record_t);  // wraps at 2^32
+    record_t *buf = malloc(bytes);
+    for (uint32_t i = 0; i &lt; count; i++)
+        buf[i] = read_one();      // OOB write when bytes wrapped small
+    return buf;
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">parse.c</span><span class="lang">c</span></div>
+              <pre><code>void *read_records(uint32_t count) {
+    // reject sizes we cannot represent, before allocating
+    if (count &gt; SIZE_MAX / sizeof(record_t))
+        return NULL;                       // would overflow
+    // calloc also checks count*size internally and fails safely
+    record_t *buf = calloc(count, sizeof(record_t));
+    if (!buf) return NULL;
+    for (uint32_t i = 0; i &lt; count; i++)
+        buf[i] = read_one();
+    return buf;
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a <code>*</code> or <code>+</code> inside a <code>malloc</code>/<code>memcpy</code>/<code>alloca</code> argument with an untrusted operand. The fix divides first (<code>count &gt; MAX / size</code>) so the check cannot overflow, or delegates to <code>calloc</code>, which fails safely.</p></div>
+
+          <h3>Java — signed overflow in an index computation</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">Search.java</span><span class="lang">java</span></div>
+              <pre><code>// classic binary-search midpoint bug
+int mid = (low + high) / 2;   // low+high can exceed Integer.MAX_VALUE
+int probe = arr[mid];         // mid goes negative -&gt; ArrayIndexOOB</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">Search.java</span><span class="lang">java</span></div>
+              <pre><code>// compute the midpoint without the intermediate sum
+int mid = low + (high - low) / 2;   // never overflows for low &lt;= high
+int probe = arr[mid];
+// or, make overflow throw instead of wrap:
+int total = Math.addExact(low, high);   // throws ArithmeticException</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>(a + b) / 2</code> or any sum of two large <code>int</code>s used as an index or size. Java is memory-safe, so no memory corrupts — but the wrap produces a negative index, a wrong branch, or a silently corrupt result. Prefer <code>Math.addExact</code>/<code>multiplyExact</code>, which throw on overflow.</p></div>
+
+          <h3>Go — capacity math and the signedness trap</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">buf.go</span><span class="lang">go</span></div>
+              <pre><code>// n and hdr are int32 read off the wire
+total := n * hdr             // wraps; can go negative
+buf := make([]byte, total)   // panics on negative, or under-allocates
+copy(buf, payload)</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">buf.go</span><span class="lang">go</span></div>
+              <pre><code>// widen to 64-bit, then range-check before use
+prod := int64(n) * int64(hdr)
+if n &lt; 0 || hdr &lt; 0 || prod &lt; 0 || prod &gt; maxAllowed {
+    return errTooLarge
+}
+buf := make([]byte, prod)
+copy(buf, payload)</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> arithmetic on fixed-width wire types (<code>int32</code>, <code>uint16</code>) flowing into <code>make</code>, a slice bound, or a loop limit. Widen to a type that cannot overflow, check for negatives and a maximum, <em>then</em> use the value. Watch the signedness trap: <code>len &lt; limit</code> passes when <code>len</code> wrapped negative.</p></div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Overflow review is arithmetic archaeology: find every size/index/length computation and ask "what is the largest each operand can be, and does the type hold the result?" See <a href="taint-mapping.html">Taint Mapping</a> for tracing a number to its sink.</p>
+
+          <h4>1. Inventory the arithmetic sinks</h4>
+          <p>Grep for multiplications and additions landing in allocations, copies, and slice construction:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># arithmetic inside allocation / copy / length calls across native + managed code
+rg -n "(malloc|calloc|realloc|alloca|memcpy|memmove|make\(\[\]|new\s+\w+\[)[^;]*[*+][^;]*" \
+   --type-add 'code:*.{c,cc,cpp,h,go,java,cs,rs}' -tcode</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Product feeding a size</td><td><code>malloc(n * sz)</code>, <code>make([]T, a*b)</code></td><td class="diff-advanced">Overflow → undersized buffer</td></tr>
+                <tr><td>Sum of two large values</td><td><code>(low + high) / 2</code>, <code>off + len</code></td><td class="diff-advanced">Wrap → bad index / branch</td></tr>
+                <tr><td>Narrowing cast after math</td><td><code>(int)longValue</code>, <code>int32(x)</code></td><td class="diff-core">Truncation drops high bits</td></tr>
+                <tr><td>Signed length vs. a bound</td><td><code>if (len &lt; cap)</code>, signed <code>len</code></td><td class="diff-core">Negative len bypasses check</td></tr>
+                <tr><td>Checked API, divided first</td><td><code>calloc(n, sz)</code>, <code>n &gt; MAX/sz</code></td><td class="diff-intro">Safe</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the pattern as a Semgrep rule</h4>
+          <p>Turn the tell into a rule that fires on every PR. This one catches a raw multiply in a C allocation call:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">alloc-mul-overflow.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: c-alloc-multiply-overflow
+    languages: [c]
+    severity: WARNING
+    message: &gt;
+      Multiplication inside an allocation size can overflow and
+      under-allocate. Use calloc(n, size) or check n &gt; SIZE_MAX / size.
+    patterns:
+      - pattern-either:
+          - pattern: malloc($A * $B)
+          - pattern: realloc($P, $A * $B)
+          - pattern: alloca($A * $B)</code></pre>
+          </div>
+          <p>For deeper coverage, CodeQL's <code>cpp/uncontrolled-allocation-size</code> query follows an untrusted source through arithmetic into an allocation, and UBSan (<code>-fsanitize=signed-integer-overflow</code>) catches wraps at runtime during fuzzing. See <a href="code-scanning-codeql.html">Code Scanning with CodeQL</a> and <a href="semgrep.html">Writing Semgrep Rules</a>.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Compute sizes with checked arithmetic.</strong> Use APIs that detect overflow: C11 <code>ckd_mul</code>, GCC/Clang <code>__builtin_mul_overflow</code>, <code>calloc</code>, Java <code>Math.multiplyExact</code>/<code>addExact</code>, Rust <code>checked_mul</code>, C# <code>checked { }</code>. They turn a silent wrap into an error you handle.</li>
+            <li><strong>Validate ranges at the trust boundary.</strong> Bound a length from a file or socket to a sane maximum <em>before</em> any arithmetic. "Count must be ≤ 1,000,000" both prevents overflow and caps resource use.</li>
+            <li><strong>Check divides, not multiplies.</strong> To test whether <code>a * b</code> overflows, compare <code>a &gt; MAX / b</code> (guarding <code>b != 0</code>). Division cannot overflow, so the check itself is safe.</li>
+            <li><strong>Mind signedness and width.</strong> Read wire values into a wide-enough type, keep lengths unsigned or check for negatives, and range-check before narrowing casts. See <a href="integer-format-bugs.html">Integer &amp; Format-String Bugs</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">The broken "fix": checking the result after it already wrapped</div>
+            A tempting guard is <code>uint32_t bytes = count * size; if (bytes &lt; count) return err;</code> — "if the product is smaller than an operand, it wrapped." This works only for unsigned types, misses cases where the wrapped value is larger, and in C with <em>signed</em> operands the overflow is undefined behavior, so the compiler may legally delete the check. Never inspect a value that has already overflowed. Detect overflow with a checked primitive, or prevent it by dividing first — before the multiply happens.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Integer overflow is catalogued as <a href="https://cwe.mitre.org/data/definitions/190.html" target="_blank" rel="noopener">CWE-190: Integer Overflow or Wraparound</a>, with related <a href="https://cwe.mitre.org/data/definitions/191.html" target="_blank" rel="noopener">CWE-191 (Underflow)</a> and <a href="https://cwe.mitre.org/data/definitions/680.html" target="_blank" rel="noopener">CWE-680 (Overflow to Buffer Overflow)</a>. It has no dedicated OWASP Top 10 slot, but it is a frequent root cause behind memory-corruption and denial-of-service findings and sits high on the CWE Top 25 year after year.</p>
+          <ul>
+            <li>The <strong>binary-search / mergesort midpoint bug</strong> — <code>(low + high) / 2</code> overflowing for large arrays — lived in <code>java.util.Arrays.binarySearch</code> for years and was documented by Joshua Bloch in 2006. The fix is exactly <code>low + (high - low) / 2</code>: proof that overflow bites memory-safe languages too.</li>
+            <li><strong>Android Stagefright (2015)</strong> included integer-overflow flaws in media-metadata parsing (e.g. CVE-2015-1538): a crafted size field overflowed an allocation into a heap overflow reachable by a single MMS — a size computation becoming remote code execution.</li>
+            <li>Overflow is a <em>class</em>: length fields in image, font, and archive parsers are perennial sources. When reviewing a parser, treat every size read from input as hostile until range-checked.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Java is memory-safe, so why does integer overflow still matter there?</summary>
+            <div class="answer">Memory safety stops the wrap from corrupting adjacent memory, but not the wrap itself. A wrapped value is simply <em>wrong</em>: a negative index throws (a crash / DoS), a wrapped total passes a quota or price check it should fail, or a midpoint goes negative and breaks a search. Defined wraparound is safer than C's undefined behavior, but a wrong number is still a bug.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why is <code>if (a &gt; SIZE_MAX / b)</code> a correct overflow check but <code>if (a * b &lt; a)</code> is not reliable?</summary>
+            <div class="answer">Division never overflows, so <code>a &gt; MAX / b</code> tells you whether the product would exceed the type — before you compute it. The <code>a * b &lt; a</code> form inspects a value that has <em>already</em> overflowed; for signed C types that overflow is undefined and the compiler may optimize the comparison away, and even unsigned heuristics miss cases. Prevent the overflow; do not diagnose it after the fact.</div>
+          </details>
+          <details class="quiz">
+            <summary>A length field is read as a 32-bit signed <code>int</code> and checked with <code>if (len &gt; MAX_ALLOWED) reject();</code>. What did the check miss?</summary>
+            <div class="answer">Negative values. A crafted <code>len</code> of <code>-1</code> passes <code>len &gt; MAX_ALLOWED</code>, but cast to a size it becomes a huge unsigned value, or as a loop bound it under- or over-runs. Check the lower bound too (<code>len &lt; 0</code>), or read the field into an unsigned type — and range-check before any cast.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every size/length/index computation from untrusted input has been located and its operands' maximum values reasoned about.</span></li>
+            <li><span>Products feeding allocations (<code>malloc</code>, <code>make</code>, <code>new T[]</code>) use a checked primitive (<code>calloc</code>, <code>ckd_mul</code>, <code>multiplyExact</code>, <code>checked_mul</code>) or a divide-first guard.</span></li>
+            <li><span>Untrusted lengths are bounded to an explicit sane maximum at the trust boundary before any arithmetic.</span></li>
+            <li><span>Sums used as indices avoid the <code>(a + b)</code> intermediate (e.g. <code>low + (high - low) / 2</code>).</span></li>
+            <li><span>Signed lengths are checked for negatives, and narrowing casts are range-checked before they truncate.</span></li>
+            <li><span>No code inspects an already-overflowed value to "detect" the overflow after the fact.</span></li>
+            <li><span>Overflow-prone languages have UBSan/checked builds or CodeQL/Semgrep rules wired into CI.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Overflow is <strong>wraparound</strong>: finite integers roll over silently, and downstream code trusts the wrong answer as a size, index, or branch.</li>
+            <li>It is <strong>not just a C problem</strong> — Java, Go, C#, and Kotlin wrap by definition, JavaScript loses integers past 2<sup>53</sup>, and C/C++ signed overflow is undefined behavior the compiler may exploit.</li>
+            <li>The tell is <strong>untrusted numbers combined into a size or index without a range check</strong>; the fix is <strong>checked arithmetic plus boundary validation</strong>.</li>
+            <li>Check before you compute (divide first), never after — a wrapped value cannot diagnose itself.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/190.html" target="_blank" rel="noopener">CWE-190</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Input_Validation_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Input Validation Cheat Sheet</a> · <a href="https://wiki.sei.cmu.edu/confluence/display/c/INT30-C.+Ensure+that+unsigned+integer+operations+do+not+wrap" target="_blank" rel="noopener">SEI CERT INT30-C / INT32-C</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

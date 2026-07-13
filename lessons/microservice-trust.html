@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Microservice Trust, mTLS &amp; Service-to-Service AuthZ — Sentinel</title>
+  <meta name="description" content="The internal network is not a trust boundary — how services should authenticate and authorize each other with mTLS and workload identity." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%2322d3ee' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="microservice-trust">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Microservice Trust, mTLS &amp; Service-to-Service AuthZ</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>"It's on the internal network" is not authentication.</strong> When you split a monolith into services, every internal call becomes a request across a trust boundary — but most teams leave those calls wide open, trusting the network instead of the caller. An attacker who lands one foothold (a compromised pod, an <a href="ssrf.html">SSRF</a>, a leaked container) then walks the mesh freely, because no service ever asked <em>who are you</em>. The fix is to make every service prove its identity (mTLS) and check the caller's authorization on every hop — not once at the edge.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>A monolith has one trust boundary: the front door. Once a request is authenticated at the edge, in-process function calls need no further checks because they are not crossing any boundary — they are the same program.</p>
+          <p>Microservices break that assumption. The moment <code>orders</code> calls <code>payments</code> over the network, that call is a fresh request that an attacker on the same network can also send. If <code>payments</code> only checks "did this arrive on the internal interface?", then anything on the internal interface is trusted: a rogue pod, a poisoned sidecar, a service reached through <a href="ssrf.html">SSRF</a>, or a request <a href="request-smuggling.html">smuggled</a> past the front door.</p>
+          <p>The flawed mental model is a hard shell around a soft interior — "castle and moat". Zero trust replaces it: <strong>the network location of a caller tells you nothing about whether to trust it.</strong> Every service is its own trust boundary and must authenticate and authorize each inbound call on its own.</p>
+          <div class="callout note">
+            <div class="callout-title">Two separate questions, both required</div>
+            <strong>Authentication</strong> = <em>who is calling?</em> (this service is really <code>orders</code>, cryptographically proven). <strong>Authorization</strong> = <em>is this caller allowed to do this?</em> (<code>orders</code> may read a customer but may not issue refunds). mTLS answers the first. It says nothing about the second — a very common gap. See <a href="access-control.html">Access Control</a>.
+          </div>
+          <p>Mutual TLS (mTLS) is ordinary TLS where <em>both</em> sides present a certificate. The client verifies the server (as in any HTTPS call) and the server also verifies the client. Each certificate names a <strong>workload identity</strong> — a stable name for "the payments service", independent of which pod or IP it runs on. A common format is SPIFFE, whose ID looks like <code>spiffe://prod.acme/ns/payments/sa/payments-api</code>. The server reads that verified name from the peer certificate and uses it to decide what the caller may do.</p>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The tell across every example is the same: <strong>a service decides trust from the network or from a header the caller could forge, instead of from a verified peer identity.</strong></p>
+
+          <h3>1. Trusting a caller-supplied identity header (Go)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">payments.go</span><span class="lang">go</span></div>
+              <pre><code>func handleRefund(w http.ResponseWriter, r *http.Request) {
+    // "internal" service, plain HTTP, no client auth.
+    caller := r.Header.Get("X-Service-Name")   // caller sets this
+    userID := r.Header.Get("X-User-Id")         // ...and this
+    if caller == "orders" {
+        issueRefund(userID, r.FormValue("amount"))
+    }
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">payments.go</span><span class="lang">go</span></div>
+              <pre><code>func handleRefund(w http.ResponseWriter, r *http.Request) {
+    // Identity comes from the verified mTLS peer cert, not a header.
+    id, err := spiffeID(r.TLS)          // e.g. spiffe://acme/ns/orders/sa/api
+    if err != nil || id != ordersSVID { // exact match, allow-list
+        http.Error(w, "forbidden", 403); return
+    }
+    issueRefund(mustAuthedUser(r), r.FormValue("amount"))
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> authorization keyed off a request header (<code>X-Service-Name</code>, <code>X-User-Id</code>, <code>X-Forwarded-For</code>) or a hostname the caller controls. Any client can send any header. Trust must come from the TLS peer certificate (<code>r.TLS.PeerCertificates</code>), never from request-body/header data.</div>
+
+          <h3>2. Disabling certificate verification to "make it work" (Node.js)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">client.js</span><span class="lang">javascript</span></div>
+              <pre><code>// TLS handshake was failing, so someone "fixed" it:
+const agent = new https.Agent({
+  rejectUnauthorized: false   // accept ANY cert, incl. attacker's
+});
+await fetch("https://payments.internal/charge",
+  { agent, method: "POST", body });</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">client.js</span><span class="lang">javascript</span></div>
+              <pre><code>const agent = new https.Agent({
+  ca: fs.readFileSync("/etc/spire/ca.pem"), // trust our mesh CA only
+  cert: fs.readFileSync("/run/spire/svid.pem"),
+  key:  fs.readFileSync("/run/spire/svid.key"),
+  rejectUnauthorized: true                   // verify the server
+});
+await fetch("https://payments.internal/charge", { agent, method: "POST", body });</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>rejectUnauthorized: false</code> in Node, <code>InsecureSkipVerify: true</code> in Go, <code>verify=False</code> in Python <code>requests</code>, <code>CURLOPT_SSL_VERIFYPEER 0</code>. Each turns mTLS into "TLS with a decorative certificate" — a machine-in-the-middle can impersonate either side. This is the single most common way mesh security is silently switched off.</div>
+
+          <h3>3. Mesh policy: allow-all vs. explicit authorization (YAML / Istio)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">mesh.yaml</span><span class="lang">yaml</span></div>
+              <pre><code>apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata: { name: default, namespace: prod }
+spec:
+  mtls: { mode: PERMISSIVE }   # accepts plaintext too
+# No AuthorizationPolicy at all -&gt; every workload
+# may call every other workload.</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">mesh.yaml</span><span class="lang">yaml</span></div>
+              <pre><code>apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata: { name: default, namespace: prod }
+spec: { mtls: { mode: STRICT } }   # reject non-mTLS
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata: { name: payments-allow, namespace: prod }
+spec:
+  selector: { matchLabels: { app: payments } }
+  action: ALLOW
+  rules:
+  - from: [{ source: { principals:
+      ["cluster.local/ns/prod/sa/orders"] } }]
+    to:   [{ operation: { methods: ["POST"], paths: ["/charge"] } }]</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>mode: PERMISSIVE</code> (plaintext still accepted) and the <em>absence</em> of any <code>AuthorizationPolicy</code>. PERMISSIVE is a migration setting, not a destination. With no authz policy, the mesh encrypts traffic but authorizes nothing — every pod can reach every endpoint.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>You are hunting for two shapes: <strong>(a)</strong> trust derived from the network or a spoofable header, and <strong>(b)</strong> certificate verification turned off. Both are greppable.</p>
+
+          <h4>1. Inventory the sinks</h4>
+          <p>Find disabled TLS verification and header-based identity across the stack:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># TLS verification switched off (the highest-signal grep here)
+rg -n "InsecureSkipVerify\s*:\s*true|rejectUnauthorized\s*:\s*false|verify\s*=\s*False|CURLOPT_SSL_VERIFYPEER" \
+   --type-add 'src:*.{go,js,ts,py,php,java}' -tsrc
+
+# Authorization decisions read from caller-controlled headers
+rg -n "Header.Get\(|req\.headers\[|request\.headers" -A2 | rg -i "x-user|x-service|x-forwarded|x-role|x-tenant"</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Verification disabled</td><td><code>InsecureSkipVerify: true</code></td><td class="diff-advanced">Almost always a bug</td></tr>
+                <tr><td>Identity from a header</td><td><code>if r.Header.Get("X-Service")=="orders"</code></td><td class="diff-advanced">Spoofable — bug</td></tr>
+                <tr><td>Trust by network/IP</td><td><code>if ip.startsWith("10.")</code></td><td class="diff-core">Not authentication</td></tr>
+                <tr><td>mTLS on, no authz</td><td>peer verified but any peer accepted</td><td class="diff-core">AuthN without AuthZ</td></tr>
+                <tr><td>Verified peer identity</td><td>SPIFFE ID checked against an allow-list</td><td class="diff-intro">Sound</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the pattern as a Semgrep rule</h4>
+          <p>Turn "verification is off" into a rule that fires on every PR — this catches the Go form and can be duplicated per language:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">insecure-tls.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: go-tls-verification-disabled
+    languages: [go]
+    severity: ERROR
+    message: &gt;
+      TLS/mTLS certificate verification is disabled. A peer can be
+      impersonated. Trust the mesh CA and verify the peer identity.
+    patterns:
+      - pattern: |
+          &amp;tls.Config{..., InsecureSkipVerify: true, ...}</code></pre>
+          </div>
+          <p>For live infrastructure, audit the mesh directly: <code>istioctl x authz check &lt;pod&gt;</code> shows which policies apply, and <code>kubectl get peerauthentication,authorizationpolicy -A</code> reveals any namespace still on PERMISSIVE or missing an authz policy. See <a href="semgrep.html">Writing Semgrep Rules</a> and <a href="reviewing-authz.html">Reviewing Authorization</a>.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Authenticate every hop with mTLS.</strong> Give each workload a short-lived certificate that names its identity, and verify the peer certificate on every inbound call. Do not accept plaintext (Istio <code>STRICT</code>, not <code>PERMISSIVE</code>).</li>
+            <li><strong>Automate identity with SPIFFE/SPIRE or a service mesh.</strong> SPIRE issues and rotates SVIDs (short-lived certs) per workload so no one hand-manages certs or hard-codes secrets. The mesh sidecar can enforce mTLS without app code changes — but you still own the authorization policy.</li>
+            <li><strong>Authorize on the verified identity.</strong> After mTLS proves the caller is <code>orders</code>, check an allow-list: which callers may hit which methods/paths. Deny by default. This is the step teams skip after enabling mTLS.</li>
+            <li><strong>Propagate the <em>end user</em> separately and verifiably.</strong> The user's identity should ride a signed token (a validated JWT), not a bare <code>X-User-Id</code> header the caller can set. Each service re-validates it. See <a href="jwt.html">JWT</a>.</li>
+            <li><strong>Defense in depth.</strong> NetworkPolicies to segment east-west traffic, and least-privilege service accounts, cap the blast radius of any missed check. See <a href="security-principles.html">Security Principles</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">Broken "fix": network policy <em>instead of</em> authentication</div>
+            "We locked it down with a NetworkPolicy / firewall / VPC, so only <code>orders</code> can reach <code>payments</code>." That is still trusting the network. It breaks the instant an attacker compromises the <code>orders</code> pod, finds an <a href="ssrf.html">SSRF</a> in an allowed service, or the CIDR is widened for a "quick" integration. Segmentation is a useful <em>layer</em>, but it is not authentication — it never asks who the caller is, only where the packet came from.</div>
+          <div class="callout warn">
+            <div class="callout-title">Also broken: a shared static API key for all services</div>
+            One long-lived bearer token that every service uses is a single secret that, once leaked from any pod or log, impersonates the whole mesh, cannot tell services apart for authz, and is rarely rotated. Per-workload short-lived certificates solve all three.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>The core weakness is <a href="https://cwe.mitre.org/data/definitions/306.html" target="_blank" rel="noopener">CWE-306: Missing Authentication for a Critical Function</a> — an internal endpoint performs a sensitive action while assuming the network already vouched for the caller. Related failures are <a href="https://cwe.mitre.org/data/definitions/295.html" target="_blank" rel="noopener">CWE-295 (Improper Certificate Validation)</a> for the <code>InsecureSkipVerify</code> shape and <a href="https://cwe.mitre.org/data/definitions/862.html" target="_blank" rel="noopener">CWE-862 (Missing Authorization)</a> for mTLS-without-authz. There is no single OWASP Top 10 slot for it; it spans A01 (Broken Access Control) and A07 (Identification &amp; Authentication Failures), and closely tracks the OWASP API Top 10 authorization items — see <a href="api-top-10.html">API Security</a>.</p>
+          <ul>
+            <li><strong>Cloud-metadata pivots are the classic chain.</strong> The 2019 Capital One breach began with an SSRF that reached the internal metadata service — a component that trusted any local caller — and handed out credentials. The pattern generalizes: any internal service that trusts "local" is one SSRF away from an attacker.</li>
+            <li><strong>Unauthenticated internal dashboards and APIs</strong> (Kubernetes API servers, Kubelet read-only ports, Redis, Elasticsearch, admin consoles) are routinely found exposed because they were built to trust the network. Once one workload is compromised, these are the lateral-movement highway.</li>
+            <li><strong>Zero-trust guidance is now formal.</strong> NIST SP 800-207 codifies the principle that trust must never be granted implicitly by network location — the design north star for internal service communication.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>A service checks <code>if request.headers["X-Service-Name"] == "orders"</code> before acting. Why is that not authentication?</summary>
+            <div class="answer">Because the header is supplied by whoever makes the request. Any client — including a compromised pod or an attacker who reached the endpoint via SSRF — can set <code>X-Service-Name: orders</code>. Authentication has to rest on something the caller cannot forge: a verified mTLS peer certificate naming the workload identity, checked against an allow-list.</div>
+          </details>
+          <details class="quiz">
+            <summary>You enabled mTLS across the mesh (STRICT mode). Are service-to-service calls now properly secured?</summary>
+            <div class="answer">Only half. mTLS answers <em>who is calling</em> and encrypts the traffic, but by itself it accepts <em>any</em> valid mesh identity — every workload with a cert can still call every endpoint. You also need authorization: per-destination policies that say which caller identities may invoke which methods and paths, denying by default. AuthN without AuthZ is the most common post-mTLS gap.</div>
+          </details>
+          <details class="quiz">
+            <summary>A teammate sets <code>InsecureSkipVerify: true</code> to fix a handshake error in staging. What actually broke, and what's the real fix?</summary>
+            <div class="answer">That flag disables certificate verification, so the client accepts <em>any</em> certificate — a machine-in-the-middle can now impersonate the server. The handshake was failing because the client didn't trust the issuing CA. The real fix is to give the client the mesh CA bundle (and its own cert/key for mTLS) so it trusts and verifies the right authority — never to switch verification off. These flags have a way of surviving into production.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>No authorization decision is made from a caller-supplied header (<code>X-User-Id</code>, <code>X-Service-Name</code>, <code>X-Forwarded-For</code>) or from source IP / network location.</span></li>
+            <li><span>Certificate verification is never disabled — no <code>InsecureSkipVerify: true</code>, <code>rejectUnauthorized: false</code>, or <code>verify=False</code> anywhere in the codebase.</span></li>
+            <li><span>Every service authenticates inbound calls with mTLS and reads the caller's identity from the verified peer certificate.</span></li>
+            <li><span>After authentication, each sensitive endpoint authorizes the specific caller identity against a deny-by-default allow-list.</span></li>
+            <li><span>The mesh runs mTLS in STRICT mode; no production namespace is left on PERMISSIVE and every workload has an AuthorizationPolicy.</span></li>
+            <li><span>Workload certificates are short-lived and auto-rotated (SPIFFE/SPIRE or mesh-issued), not long-lived shared secrets or static API keys.</span></li>
+            <li><span>End-user identity is carried in a signed, re-validated token per hop — not implicitly trusted from an upstream service.</span></li>
+            <li><span>Network segmentation and least-privilege service accounts exist as extra layers, not as a substitute for authentication.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>The internal network is <strong>not a trust boundary</strong> — network location tells you nothing about whether to trust a caller.</li>
+            <li>Every service is its own boundary: <strong>authenticate every hop with mTLS</strong> and read identity from the verified peer cert, never from a header.</li>
+            <li>mTLS is authentication only. <strong>You still have to authorize</strong> the verified identity, deny-by-default, per endpoint.</li>
+            <li>The two review red flags are <strong>identity from a spoofable header</strong> and <strong>certificate verification switched off</strong>. Both are greppable.</li>
+            <li>Automate identity with <strong>SPIFFE/SPIRE or a service mesh</strong> so certs are short-lived and per-workload, not shared static secrets.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/306.html" target="_blank" rel="noopener">CWE-306</a> · <a href="https://cwe.mitre.org/data/definitions/295.html" target="_blank" rel="noopener">CWE-295</a> · <a href="https://csrc.nist.gov/pubs/sp/800/207/final" target="_blank" rel="noopener">NIST SP 800-207 Zero Trust</a> · <a href="https://spiffe.io/docs/latest/spiffe-about/overview/" target="_blank" rel="noopener">SPIFFE overview</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Microservices_Security_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Microservices Security Cheat Sheet</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Artifact Signing with Sigstore/cosign &amp; Reproducible Builds — Sentinel</title>
+  <meta name="description" content="Cryptographically binding artifacts to their origin with Sigstore and cosign, and why reproducible builds strengthen the claim." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f59e0b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="signing">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Artifact Signing with Sigstore/cosign &amp; Reproducible Builds</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>A signature answers one question: did this exact artifact come from who I think it did?</strong> Anyone can push a container image or a release binary to a registry. A cryptographic signature binds that artifact to an identity so a tampered or swapped copy fails verification. Sigstore makes signing practical by removing the hardest part — long-lived private keys — and recording every signature in a public transparency log. Reproducible builds go one step further: they let a third party rebuild the source and get the <em>same bytes</em>, so the signature attests to code you can actually inspect.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Start from the problem. You pull <code>registry.example.com/app:1.4.2</code> and run it in production. How do you know those bytes are the ones your team built, and not a malicious image an attacker pushed after stealing a registry credential? A tag is just a mutable label. A digest (<code>sha256:…</code>) proves <em>integrity</em> — the bytes match a hash — but says nothing about <em>origin</em>. Signing adds origin.</p>
+          <p>A signature is a value computed over the artifact's digest using a private key. Anyone holding the matching public key can verify it. If one byte of the artifact changes, the digest changes, and the signature no longer verifies. So a valid signature proves two things at once: the artifact is intact, and it was signed by whoever controls that key.</p>
+
+          <h3>The key-management problem</h3>
+          <p>Classic signing dies on key management. A long-lived private key in CI is a high-value secret: if it leaks, an attacker signs malware that verifies perfectly, and revocation is painful. Teams end up either not signing at all, or storing a key in a way that undermines the whole point.</p>
+
+          <div class="callout note">
+            <div class="callout-title">Keyless signing: the core idea</div>
+            Sigstore's <em>keyless</em> flow removes the standing key entirely. At signing time your CI job authenticates with an OIDC token (from GitHub Actions, GitLab, Google, etc.). Sigstore's CA, <strong>Fulcio</strong>, issues a <em>short-lived</em> certificate — valid for minutes — that binds the public key to your verified identity (e.g. <code>https://github.com/acme/app/.github/workflows/release.yml@refs/tags/v1.4.2</code>). You sign with the ephemeral private key, then throw it away. There is no long-lived secret to steal.
+          </div>
+
+          <p>Because the certificate expires in minutes, an old signature could look "expired." Sigstore solves this with a public <strong>transparency log</strong> called <strong>Rekor</strong>. When you sign, the signature, certificate, and artifact digest are recorded in Rekor as an append-only, tamper-evident entry with a timestamp. Verification checks that the certificate was valid <em>at the moment Rekor logged the entry</em>. The log also gives defenders something powerful: a public, monitorable record of everything signed under an identity. If an attacker ever forces a fraudulent signature through Fulcio, the evidence is permanently public — they cannot sign quietly.</p>
+
+          <p>This is the same source → sink lens from the rest of the course, applied to the supply chain. The <em>source</em> is your build. The <em>sink</em> is a production host or a downstream consumer. Signing plus verification is the <strong>trust boundary</strong> between them — see <a href="trust-boundaries.html">Trust Boundaries</a>. A deploy step that pulls an image without verifying a signature is a boundary with no guard on it.</p>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The weakness is almost never "no crypto exists." It is that the pipeline <strong>produces</strong> an artifact but never <strong>signs</strong> it, or the consumer <strong>pulls</strong> an artifact but never <strong>verifies</strong> it. Train your eye on the missing step.</p>
+
+          <h3>Signing a container image in CI</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">release.yml</span><span class="lang">yaml</span></div>
+              <pre><code>jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - run: docker build -t $IMG .
+      - run: docker push $IMG
+      # image is published with no signature —
+      # anyone with push access can swap it later</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">release.yml</span><span class="lang">yaml</span></div>
+              <pre><code>jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write   # lets the job get an OIDC token
+      packages: write
+    steps:
+      - run: docker build -t $IMG .
+      - run: docker push $IMG
+      - run: |
+          DIGEST=$(cosign triangulate --type digest $IMG)
+          cosign sign --yes $IMG@$DIGEST   # keyless: no key stored</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a workflow that <code>push</code>es an image or uploads a release with no <code>cosign sign</code> / <code>attest</code> step after it, and no <code>id-token: write</code> permission. Sign the <em>digest</em>, not the mutable tag — a tag can be repointed at other bytes after you sign.</div>
+
+          <h3>Verifying before you run — the half that actually protects you</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">deploy.sh</span><span class="lang">bash</span></div>
+              <pre><code>#!/usr/bin/env bash
+# Pulls and runs whatever is at the tag right now.
+IMG=registry.example.com/app:1.4.2
+docker pull "$IMG"
+docker run --rm "$IMG"</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">deploy.sh</span><span class="lang">bash</span></div>
+              <pre><code>#!/usr/bin/env bash
+set -euo pipefail
+IMG=registry.example.com/app:1.4.2
+# Fail closed unless a signature ties this image to OUR pipeline.
+cosign verify "$IMG" \
+  --certificate-identity-regexp \
+    '^https://github.com/acme/app/\.github/workflows/release\.yml@' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+docker pull "$IMG"
+docker run --rm "$IMG"</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a <code>cosign verify</code> with no <code>--certificate-identity</code> / <code>--certificate-oidc-issuer</code> is nearly worthless — it accepts a signature from <em>anyone</em>, including the attacker. Verification must pin <em>whose</em> identity is allowed to sign. Signing without enforced verification protects no one; grep the deploy path, not just the build path.</div>
+
+          <h3>Signing an SBOM as an attestation</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">sbom.sh</span><span class="lang">bash</span></div>
+              <pre><code># Generate an SBOM and ship it next to the image.
+syft "$IMG" -o spdx-json &gt; sbom.spdx.json
+# Anyone can hand-edit sbom.spdx.json to hide a
+# vulnerable component — nothing binds it to the image.</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">sbom.sh</span><span class="lang">bash</span></div>
+              <pre><code>syft "$IMG" -o spdx-json &gt; sbom.spdx.json
+# Bind the SBOM to the image digest as a signed attestation.
+cosign attest --yes \
+  --predicate sbom.spdx.json \
+  --type spdxjson \
+  "$IMG@$DIGEST"
+# Consumers verify the SBOM really describes THIS image.</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> an SBOM or provenance file emitted as a loose artifact with no <code>cosign attest</code>. Metadata that is not cryptographically bound to the artifact digest can be swapped or forged silently. See <a href="sbom.html">SBOM</a> and <a href="slsa-attestation.html">SLSA &amp; Provenance</a>.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Signing review is a <strong>coverage</strong> review, not a single-line bug hunt. You are checking that two steps both exist and are wired to each other: every artifact that leaves the pipeline is signed, and every artifact that enters production is verified against a pinned identity.</p>
+
+          <h4>1. Inventory the produce/consume sinks</h4>
+          <p>Find every place artifacts are published or pulled, then check for a matching sign/verify step nearby:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># producers (should be followed by a sign/attest) and consumers (should verify)
+rg -n "docker push|helm push|oras push|npm publish|gh release|cosign (sign|attest|verify)|kubectl apply|docker pull|helm upgrade" \
+   --type-add 'ci:*.{yml,yaml,sh,mk}' -tci .</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Publish with no signature</td><td><code>docker push</code> and no <code>cosign sign</code></td><td class="diff-advanced">Unsigned artifact</td></tr>
+                <tr><td>Verify without identity pin</td><td><code>cosign verify $IMG</code> (no <code>--certificate-identity*</code>)</td><td class="diff-advanced">Accepts any signer</td></tr>
+                <tr><td>Signing the mutable tag</td><td><code>cosign sign app:latest</code></td><td class="diff-core">Sign the digest instead</td></tr>
+                <tr><td>Deploy skips verify</td><td><code>docker pull</code> with no preceding <code>cosign verify</code></td><td class="diff-advanced">Boundary unguarded</td></tr>
+                <tr><td>Long-lived key in CI</td><td><code>COSIGN_PRIVATE_KEY</code> secret</td><td class="diff-core">Prefer keyless / OIDC</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Verify as a policy gate in the cluster</h4>
+          <p>Manual <code>cosign verify</code> in a script is a start, but admission control makes it non-optional. A Kyverno policy rejects any image that lacks a signature from your pipeline identity — it fails closed for the whole cluster, not one deploy script:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">verify-images.yaml</span><span class="lang">yaml</span></div>
+            <pre><code>apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-signed-images
+spec:
+  validationFailureAction: Enforce   # reject, do not just warn
+  rules:
+    - name: check-signature
+      match:
+        any:
+          - resources: { kinds: [Pod] }
+      verifyImages:
+        - imageReferences: ["registry.example.com/*"]
+          attestors:
+            - entries:
+                - keyless:
+                    subject: "https://github.com/acme/app/.github/workflows/release.yml@*"
+                    issuer: "https://token.actions.githubusercontent.com"
+                    rekor:
+                      url: https://rekor.sigstore.dev</code></pre>
+          </div>
+          <p>The same identity pin appears in three places — the workflow that signs, the deploy that verifies, and this admission policy. When you review, make sure all three agree. A mismatch means either legitimate images get rejected or, worse, the wrong identity is trusted.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Sign the digest at build time, keyless.</strong> Add <code>id-token: write</code> to the job, <code>cosign sign</code> / <code>cosign attest</code> the immutable <code>@sha256:…</code> digest. No stored private key, and every signature lands in Rekor automatically.</li>
+            <li><strong>Verify with a pinned identity, fail closed.</strong> Verification is the half that protects users. Always pass <code>--certificate-identity</code> (or a tightly-anchored <code>-regexp</code>) and <code>--certificate-oidc-issuer</code>. Enforce it at an admission gate so nothing unsigned ever runs.</li>
+            <li><strong>Attest metadata, don't just attach it.</strong> Bind SBOMs and SLSA provenance to the digest with <code>cosign attest</code> so they cannot be swapped. See <a href="slsa-attestation.html">SLSA &amp; Provenance</a>.</li>
+            <li><strong>Make builds reproducible.</strong> A signature proves <em>who</em> built an artifact, not <em>what the source was</em>. Reproducible builds — same source in, same bytes out — let an independent rebuild confirm the artifact matches auditable code. Pin toolchain versions, set <code>SOURCE_DATE_EPOCH</code>, strip embedded timestamps and build paths, and sort inputs deterministically. Now the signature attests to code anyone can re-derive.</li>
+            <li><strong>Sign commits and tags too.</strong> Signing artifacts is stronger when the source history is also verifiable — see <a href="codeowners-signing.html">CODEOWNERS &amp; Commit Signing</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We run cosign verify, so we're covered" — often false</div>
+            <code>cosign verify $IMG</code> with no identity flags succeeds against a signature made by <em>any</em> Sigstore identity, including an attacker who signed their own malicious image thirty seconds ago. It checks that <em>a</em> valid signature exists, not that <em>your team</em> made it. The same trap catches teams that pin only the OIDC issuer (<code>token.actions.githubusercontent.com</code>) but not the subject — that accepts a signature from <em>any GitHub Actions workflow on earth</em>. Always pin the specific repository, workflow, and ref.
+          </div>
+          <div class="callout warn">
+            <div class="callout-title">Signing is not scanning</div>
+            A signature proves origin and integrity. It does <strong>not</strong> mean the artifact is free of vulnerabilities or malware — a compromised build pipeline will happily sign a backdoored binary. Keep signing alongside dependency scanning, provenance, and SBOM review; each covers a different gap.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>This topic has no single CWE badge, but the failure modes map cleanly to well-known weaknesses. Missing or improper verification is <a href="https://cwe.mitre.org/data/definitions/347.html" target="_blank" rel="noopener">CWE-347: Improper Verification of Cryptographic Signature</a>; relying on downloaded code with no integrity check is <a href="https://cwe.mitre.org/data/definitions/494.html" target="_blank" rel="noopener">CWE-494: Download of Code Without Integrity Check</a>. In OWASP terms this sits under <strong>A08:2021 – Software and Data Integrity Failures</strong>, the category created specifically for unverified updates and pipelines.</p>
+          <ul>
+            <li>The <strong>SolarWinds Orion</strong> compromise (disclosed December 2020) is the canonical lesson: attackers implanted malicious code during the build, so the vendor's own signing process signed the backdoored update. Signatures verified perfectly downstream. This is exactly why signing must be paired with build provenance and reproducibility — a signature alone attests origin, not that the build was clean.</li>
+            <li><strong>Codecov</strong> (2021): a tampered Bash uploader script was served to CI systems worldwide. Because consumers ran it without verifying integrity against a trusted checksum or signature, the modification went unnoticed for months — a textbook CWE-494.</li>
+            <li>Sigstore, run under the <strong>Open Source Security Foundation (OpenSSF)</strong>, reached general availability in 2022 and is now used to sign a large share of public container images and language packages; npm, PyPI, and Kubernetes have all adopted Sigstore-based signing for publishers.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Keyless signing uses no long-lived key. So how can anyone verify a signature after the certificate has expired?</summary>
+            <div class="answer">The transparency log (Rekor) records the signature, certificate, and digest with a timestamp when signing happens. Verification checks that the signing certificate was valid <em>at the moment Rekor logged the entry</em>, not at verify time. The short-lived certificate only needs to be valid during those few minutes; the log entry is the durable, tamper-evident record. This is why keyless signing can rely on ephemeral keys yet still be verifiable years later.</div>
+          </details>
+          <details class="quiz">
+            <summary>A reviewer sees <code>cosign verify registry.example.com/app:1.4.2</code> in the deploy script and marks the image "verified." What did they miss?</summary>
+            <div class="answer">No identity is pinned. Without <code>--certificate-identity</code>/<code>-regexp</code> and <code>--certificate-oidc-issuer</code>, the command succeeds against a signature from <em>any</em> Sigstore identity — an attacker can sign their own malicious image and pass. Verification must assert <em>who</em> is allowed to sign: the specific repo, workflow, and issuer. Also, they should verify the digest, since the tag is mutable.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your images are signed keyless and verified with a pinned identity. Why do reproducible builds still add value?</summary>
+            <div class="answer">The signature proves the artifact came from your pipeline unmodified — it says nothing about whether the <em>source</em> that went in was clean, as SolarWinds showed. A reproducible build lets an independent party rebuild from the auditable source and confirm they get byte-identical output. That closes the gap between "signed by our build" and "matches code we can inspect," turning trust into something verifiable rather than assumed.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why sign the digest (<code>app@sha256:…</code>) instead of the tag (<code>app:1.4.2</code>)?</summary>
+            <div class="answer">A tag is a mutable pointer. If you sign the tag, someone with push access can later repoint <code>1.4.2</code> at different bytes; the old signature may still appear associated with the tag while the running bytes changed. A digest is the content hash — it is the bytes. Signing the digest binds the signature to exactly one immutable artifact.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every artifact-publishing step (<code>docker push</code>, <code>npm publish</code>, <code>gh release</code>) is followed by a <code>cosign sign</code>/<code>attest</code> step.</span></li>
+            <li><span>Signatures and attestations target the immutable digest (<code>@sha256:…</code>), never a mutable tag.</span></li>
+            <li><span>Signing uses keyless/OIDC (<code>id-token: write</code>), not a long-lived <code>COSIGN_PRIVATE_KEY</code> stored as a secret.</span></li>
+            <li><span>Every consume/deploy path runs <code>cosign verify</code> and <strong>fails closed</strong> on error.</span></li>
+            <li><span>Verification pins both <code>--certificate-identity</code>/<code>-regexp</code> (repo + workflow + ref) and <code>--certificate-oidc-issuer</code>.</span></li>
+            <li><span>An admission gate (Kyverno/Policy Controller) enforces signature policy cluster-wide, not just in one script.</span></li>
+            <li><span>SBOM and provenance are bound to the digest via <code>cosign attest</code>, not shipped as loose files.</span></li>
+            <li><span>The build is reproducible: pinned toolchain, <code>SOURCE_DATE_EPOCH</code> set, no embedded timestamps/paths.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>A signature binds an artifact's exact bytes to an <strong>identity</strong>; a digest alone only proves integrity, not origin.</li>
+            <li>Sigstore's <strong>keyless</strong> flow trades a stealable long-lived key for a short-lived OIDC-issued certificate plus a public <strong>transparency log</strong> (Rekor).</li>
+            <li><strong>Verification is the half that protects users</strong> — and it is worthless unless it pins <em>whose</em> identity is allowed to sign. Enforce it at an admission gate.</li>
+            <li>Sign the <strong>digest</strong>, attest metadata to it, and pair signing with <strong>reproducible builds</strong> so the claim covers auditable source, not just the build.</li>
+            <li>Signing proves origin, not safety: SolarWinds signed a backdoor. Keep it alongside provenance, SBOMs, and scanning.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/347.html" target="_blank" rel="noopener">CWE-347</a> · <a href="https://cwe.mitre.org/data/definitions/494.html" target="_blank" rel="noopener">CWE-494</a> · <a href="https://owasp.org/Top10/A08_2021-Software_and_Data_Integrity_Failures/" target="_blank" rel="noopener">OWASP A08:2021</a> · <a href="https://docs.sigstore.dev/" target="_blank" rel="noopener">Sigstore docs</a> · <a href="https://reproducible-builds.org/" target="_blank" rel="noopener">Reproducible Builds</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

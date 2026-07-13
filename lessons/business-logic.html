@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Business-Logic Flaws — Sentinel</title>
+  <meta name="description" content="The vulnerabilities scanners never find: valid requests in an invalid order, negative quantities, and broken invariants — and how to review for them." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f2545b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="business-logic">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Business-Logic Flaws</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Every scanner in your pipeline hunts for malformed input — the wrong <em>kind</em> of data reaching a dangerous function.</strong> A business-logic flaw is the opposite: perfectly valid data, sent by a request that passes every input check, that drives your application into a state its designers never intended. Buy a cart for negative dollars. Redeem the same coupon a thousand times. Skip payment by jumping straight to the confirmation step. No tool flags it, because nothing is technically <em>malformed</em> — the rules you meant to enforce were simply never written down as code.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Injection bugs come from mixing data and code. Business-logic bugs come from a different gap: the difference between the workflow you <em>pictured</em> and the transitions your code <em>actually allows</em>. When you designed checkout you imagined a straight line — add item, enter payment, charge card, ship. But an HTTP API is not a straight line. It is a set of endpoints an attacker can call in any order, any number of times, with any values your validators accept.</p>
+          <p>Think of your feature as a <strong>state machine</strong> with <strong>invariants</strong> — facts that must stay true at every step. "A quantity is at least 1." "An order is paid before it ships." "A coupon is redeemed at most once." The vulnerability is any request sequence that the code permits but that violates one of those facts. Two families dominate:</p>
+          <ul>
+            <li><strong>Broken invariant (CWE-840):</strong> a single request produces an impossible state. A quantity of <code>-5</code> yields a <em>credit</em>. A transfer for more than the balance leaves a negative one. The value passed every type and format check; nobody checked that it made <em>business</em> sense.</li>
+            <li><strong>Bad state transition (CWE-841):</strong> a sequence of individually-valid requests reaches a state out of order. The client posts to <code>/order/confirm</code> without ever calling <code>/order/pay</code>, and the server trusts that the earlier step must have happened.</li>
+          </ul>
+          <p>The trust boundary here is subtle. It is not "is this input dangerous?" but "does the server re-verify every precondition, or does it trust that the client walked the happy path?" A scanner cannot know that <code>discount</code> should never exceed <code>subtotal</code> — that rule lives only in your head until you encode it. See <a href="stride-threat-modeling.html">STRIDE Threat Modeling</a> for how to surface those rules before you write the code.</p>
+          <div class="callout note">
+            <div class="callout-title">Why tools go blind here</div>
+            A SQL-injection rule matches a <em>syntactic shape</em> that is wrong regardless of context. A business rule ("refund ≤ amount paid") is <em>semantic</em> and app-specific — there is no universal pattern to match. That is exactly why these bugs survive to production, and why a human reviewer who understands the domain is the only reliable detector.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>None of the "bad" snippets below contain a single malformed input. Every value is a well-formed integer or string. Train your eye on the missing <em>check</em>, not on the input.</p>
+
+          <h3>Negative quantity → negative price (broken invariant)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">cart.py</span><span class="lang">python</span></div>
+              <pre><code>def add_to_cart(cart, product, qty: int):
+    # qty is a valid int from JSON — but nobody checks the sign
+    line_total = product.price * qty
+    cart.total += line_total          # qty = -3 → total goes DOWN
+    cart.items.append((product, qty))
+    return cart</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">cart.py</span><span class="lang">python</span></div>
+              <pre><code>def add_to_cart(cart, product, qty: int):
+    if qty &lt; 1 or qty &gt; MAX_QTY:
+        raise ValueError("quantity out of range")
+    line_total = product.price * qty
+    assert line_total &gt;= 0            # invariant, made explicit
+    cart.total += line_total
+    cart.items.append((product, qty))
+    return cart</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> arithmetic on a request-supplied number with no bound on its <em>range</em> or <em>sign</em>. Grep for money and quantity fields multiplied or added, then ask: what happens at <code>0</code>, at <code>-1</code>, at <code>2**31</code>? A missing lower bound on a quantity is a classic negative-total bug.</div>
+
+          <h3>Confirm without pay (bad state transition)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">orders.js</span><span class="lang">javascript</span></div>
+              <pre><code>app.post("/order/:id/confirm", async (req, res) =&gt; {
+  const order = await Order.findById(req.params.id);
+  // trusts that the client already hit /pay first
+  order.status = "confirmed";
+  await order.save();
+  await shipping.dispatch(order);
+  res.json({ ok: true });
+});</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">orders.js</span><span class="lang">javascript</span></div>
+              <pre><code>const NEXT = { pending: [], paid: ["confirmed"], confirmed: [] };
+app.post("/order/:id/confirm", async (req, res) =&gt; {
+  const order = await Order.findById(req.params.id);
+  if (!NEXT[order.status].includes("confirmed"))
+    return res.status(409).json({ error: "invalid transition" });
+  order.status = "confirmed";           // only reachable from "paid"
+  await order.save();
+  await shipping.dispatch(order);
+  res.json({ ok: true });
+});</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a handler that writes the <em>next</em> state without reading and validating the <em>current</em> one. Any endpoint that advances a workflow must assert the state it is moving <em>from</em>. Look for status assignments with no guard above them.</div>
+
+          <h3>Coupon redeemed many times (invariant under concurrency)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">redeem.py</span><span class="lang">python</span></div>
+              <pre><code>def redeem(user, code):
+    c = Coupon.get(code)
+    if c.used:                     # check
+        raise Error("already used")
+    grant_credit(user, c.value)    # ...gap...
+    c.used = True                  # use (too late)
+    c.save()</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">redeem.py</span><span class="lang">python</span></div>
+              <pre><code>def redeem(user, code):
+    # atomic: flip unused→used in ONE row update, then act
+    updated = db.execute(
+        "UPDATE coupons SET used=TRUE "
+        "WHERE code=%s AND used=FALSE", (code,))
+    if updated.rowcount != 1:
+        raise Error("already used")
+    grant_credit(user, coupon_value(code))</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a check on a shared record, a gap, then a write — the classic <em>check-then-act</em>. Two parallel requests both pass the <code>if</code> before either sets <code>used</code>. The fix pushes the invariant into an atomic operation the database enforces. This is where business logic meets <a href="race-conditions.html">Race Conditions</a>: the invariant is fine single-threaded and shatters under concurrency.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>There is no universal sink, so you cannot grep for "the bug." Instead you inventory the places where <strong>invariants live or should live</strong>, then read each handler against the rule you expect it to enforce. Start with money, quantities, state fields, and identifiers that cross a user boundary.</p>
+
+          <h4>1. Inventory the decision points</h4>
+          <p>Find every state write, balance mutation, and ownership check so you can audit each one for a missing guard:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># state machines, money math, and ownership decisions
+rg -n "status\s*=|state\s*=|\.balance|\.total|\bqty\b|quantity|amount|price|discount|refund|\bowner|user_id\s*==" \
+   --type-add 'code:*.{py,js,ts,java,go,rb,php}' -tcode</code></pre>
+          </div>
+          <p>Then map the workflow: list the endpoints for one feature and ask, for each, "which earlier steps does this assume happened, and does it re-check them?" See <a href="trust-boundaries.html">Trust Boundaries</a> for where those assumptions cross into attacker control.</p>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Question to ask</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Arithmetic on request number</td><td>Is the range and sign bounded?</td><td class="diff-advanced">Bug if unbounded</td></tr>
+                <tr><td>Status write with no guard above</td><td>Is the current state validated?</td><td class="diff-advanced">Bug if unchecked</td></tr>
+                <tr><td>Check-then-act on shared row</td><td>Is it atomic / locked?</td><td class="diff-core">Check under concurrency</td></tr>
+                <tr><td>Ownership implied by URL</td><td>Is <code>resource.owner == caller</code>?</td><td class="diff-core">See <a href="access-control.html">Access Control</a></td></tr>
+                <tr><td>Client-supplied price/total</td><td>Is it recomputed server-side?</td><td class="diff-advanced">Never trust it</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the guard-rails you <em>can</em> automate</h4>
+          <p>You cannot write a rule for "refund ≤ amount paid," but you can flag the highest-signal shape — a status assignment that no conditional protects. This Semgrep rule catches a state write in a handler with no preceding check on that field:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">unguarded-state-write.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: unguarded-order-state-write
+    languages: [python]
+    severity: WARNING
+    message: &gt;
+      Order status is written without validating the current state
+      first. Confirm the transition is legal before advancing it.
+    patterns:
+      - pattern: $ORDER.status = "..."
+      - pattern-not-inside: |
+          if ...:
+              ...
+              $ORDER.status = "..."</code></pre>
+          </div>
+          <p>Treat the rule as a lead generator, not an oracle: it points you at the handlers to read by hand. The real detector is a reviewer holding the invariant in mind. See <a href="access-control.html">Access Control</a>, which shares this "verify the precondition server-side" muscle.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Write the invariant as code.</strong> For every "this must always be true," add an explicit guard: bound ranges, assert non-negativity, validate the current state before advancing it. If it is important enough to assume, it is important enough to check.</li>
+            <li><strong>Model the workflow as a state machine.</strong> Define the legal transitions in one place (a table or enum) and route every state change through it. Illegal jumps become a <code>409</code>, not a shipped order.</li>
+            <li><strong>Recompute, never trust, security-relevant values.</strong> Prices, totals, discounts, and role flags come from the server's data, not the request body. The client may <em>request</em> a total; the server <em>decides</em> it.</li>
+            <li><strong>Make invariants atomic.</strong> "Once" and "at most N" must be enforced by a database constraint, a conditional update, or a lock — not by a check-then-act with a gap. See <a href="race-conditions.html">Race Conditions</a>.</li>
+            <li><strong>Defense in depth: limits and monitoring.</strong> Rate-limit redemptions, cap per-account discounts, and alert on impossible states (a negative balance, a shipped-but-unpaid order). Anomaly alerts catch the invariant you forgot.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">Client-side validation is not a fix</div>
+            Greying out the "quantity" field below 1, or disabling the confirm button until payment succeeds, changes nothing. The attacker does not use your form — they call the endpoint directly with <code>curl</code>. Every invariant must be enforced on the <strong>server</strong>, on every request, no matter what the UI allows. A rule that lives only in JavaScript is decoration, not defense.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>The catalog splits this class into <a href="https://cwe.mitre.org/data/definitions/840.html" target="_blank" rel="noopener">CWE-840: Business Logic Errors</a> and <a href="https://cwe.mitre.org/data/definitions/841.html" target="_blank" rel="noopener">CWE-841: Improper Enforcement of Behavioral Workflow</a>. There is no single OWASP Top 10 slot for it — that absence is itself the lesson. Logic flaws slip through checklists precisely because they are application-specific; OWASP addresses them through the dedicated <em>Business Logic Testing</em> chapter of the Web Security Testing Guide rather than a numbered risk.</p>
+          <ul>
+            <li><strong>Race-to-redeem is a real and recurring class.</strong> Gift-card, coupon, and referral-credit systems are repeatedly drained when a "redeem once" check is not atomic and an attacker fires many parallel requests before the "used" flag is written. The bug is invisible to a scanner and to single-threaded tests; it only appears under concurrency.</li>
+            <li><strong>Negative-quantity and price-manipulation flaws</strong> in e-commerce carts — where a negative quantity or a client-supplied price yields a credit or a near-free order — have been documented across many bug-bounty programs. The common root cause is arithmetic on request values with no server-side bound.</li>
+            <li><strong>Prevalence, not a single CVE, is the story.</strong> Because each instance is unique to one app, logic flaws rarely get a headline CVE; they are found by humans reasoning about the domain, which is why they dominate the "high-impact, tool-missed" category in professional pentest reports.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why does a SAST scanner or fuzzer almost never find a business-logic flaw?</summary>
+            <div class="answer">Because the input is well-formed. Scanners match syntactic patterns (an f-string in a query, a tainted path in <code>open()</code>) or crash on malformed data. A logic flaw uses valid data — a legal integer, a real coupon code — sent in an order or quantity the designer did not anticipate. The rule being violated ("discount ≤ subtotal") is semantic and app-specific, so there is no universal pattern to match. A human who understands the domain is the detector.</div>
+          </details>
+          <details class="quiz">
+            <summary>An endpoint <code>/order/:id/confirm</code> sets status to "confirmed". What is the minimum you must check first?</summary>
+            <div class="answer">Two things. First, the <em>current</em> state permits the transition — the order must be in "paid", not "pending" (a state-machine check, CWE-841). Second, the caller <em>owns</em> the order — otherwise it is also a broken access-control bug. Never assume an earlier step happened just because the happy-path UI performs them in order; the attacker calls endpoints directly and out of sequence.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your coupon code checks <code>if c.used: raise</code> then later sets <code>c.used = True</code>. What breaks it, and what is the fix?</summary>
+            <div class="answer">Concurrency. Two requests can both pass the <code>if</code> before either writes <code>used=True</code>, so both grant credit — a check-then-act race. The fix makes the invariant atomic: a single conditional <code>UPDATE ... SET used=TRUE WHERE code=? AND used=FALSE</code> and act only if exactly one row changed, or a unique constraint / lock. The database, not the application, enforces "at most once."</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every request-supplied quantity, amount, and price is bounded for range and sign before it is used in arithmetic.</span></li>
+            <li><span>Security-relevant values (price, total, discount, role) are recomputed server-side, never trusted from the request body.</span></li>
+            <li><span>Each workflow has an explicit state machine, and every state-advancing handler validates the current state before writing the next.</span></li>
+            <li><span>"Once" / "at most N" invariants are enforced atomically (conditional update, unique constraint, or lock), not by check-then-act.</span></li>
+            <li><span>Every action re-verifies that the caller owns or may act on the target resource, independent of the URL.</span></li>
+            <li><span>No invariant is enforced only in client-side code; each is re-checked on the server on every request.</span></li>
+            <li><span>Impossible states (negative balance, shipped-but-unpaid) are alerted on, and abuse-prone actions are rate-limited.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Business-logic flaws use <strong>valid data in an invalid order or amount</strong> — no malformed input, so no scanner fires.</li>
+            <li>Two families: <strong>broken invariants</strong> (negative quantity, over-limit refund) and <strong>bad state transitions</strong> (confirm without pay).</li>
+            <li>The fix is to <strong>write the rule down as code</strong>: bound ranges, model the workflow as a state machine, recompute trusted values server-side.</li>
+            <li>Enforce "once" invariants <strong>atomically</strong>, and enforce everything on the <strong>server</strong> — client-side checks are decoration.</li>
+            <li>The detector is a <strong>human who understands the domain</strong>; threat-model the workflow to surface invariants before you code.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/840.html" target="_blank" rel="noopener">CWE-840</a> · <a href="https://cwe.mitre.org/data/definitions/841.html" target="_blank" rel="noopener">CWE-841</a> · <a href="https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/10-Business_Logic_Testing/" target="_blank" rel="noopener">OWASP WSTG — Business Logic Testing</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

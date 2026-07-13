@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Side Channels: Timing &amp; Power — Sentinel</title>
+  <meta name="description" content="How secrets leak through how long code takes and how much power a chip draws, how that recovers keys, and how constant-time code stops it." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f472b6' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="side-channels">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Side Channels: Timing &amp; Power</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>A correct algorithm can still leak its secret.</strong> Not through a bug in the math, but through <em>physics</em>: how long a computation takes, or how much current the chip draws while it runs. If either of those depends on a secret bit, an attacker who can measure it can reconstruct the key one bit at a time — without ever finding a logic flaw. The defense is to make the observable behavior <em>independent</em> of the secret: constant time, constant control flow, constant memory access.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Most vulnerabilities live in the <em>logic</em> of a program. A side channel is different: the program is functionally correct — it returns the right answer, rejects the wrong password, verifies the right signature. The leak is a <strong>measurable byproduct</strong> of the computation, never meant to be output.</p>
+          <p>Two byproducts matter most on real hardware:</p>
+          <ul>
+            <li><strong>Timing.</strong> If a branch, loop, or memory access depends on a secret, the wall-clock time of the operation depends on the secret too. An attacker times many operations, averages away the noise, and reads the secret off the clock.</li>
+            <li><strong>Power.</strong> A CMOS chip draws current in proportion to the bits flipping inside it. Squaring a number draws a different trace than multiplying two. Probe the power line, capture the trace, and the secret is written in the waveform.</li>
+          </ul>
+          <p>Think of it as an unintended <strong>source → sink</strong> where the sink is a stopwatch or an oscilloscope, not a query or a buffer. The "output" is a physical signal you forgot you were emitting. See <a href="trust-boundaries.html">Trust Boundaries</a>: the secret was never supposed to cross into the observable world.</p>
+
+          <h3>Timing, concretely</h3>
+          <p>Classic example: comparing a submitted MAC or token to the real one with a byte-by-byte compare that returns on the first mismatch. Guess the first byte 256 ways; the correct guess makes the compare run <em>one byte longer</em>. That is a few nanoseconds — but repeat it millions of times and statistics recover the difference. Brute-force the next byte, then the next. A 32-byte tag falls in <em>256 × 32</em> guesses instead of <em>256<sup>32</sup></em>.</p>
+
+          <h3>Power, concretely</h3>
+          <p>RSA and ECC often use a <em>square-and-multiply</em> loop: for each bit of the private exponent, always square, and <em>additionally</em> multiply only when the bit is 1. On a power trace, "square-then-multiply" and "square-only" look different — read the trace, read the exponent bits, read the private key. This is <strong>Simple Power Analysis (SPA)</strong>. Its statistical cousin, <strong>Differential Power Analysis (DPA)</strong>, needs no visible per-bit difference: it correlates many traces against a guessed key byte until tiny data-dependent differences average into a peak. Tools like the open-source <a href="https://chipwhisperer.readthedocs.io/" target="_blank" rel="noopener">ChipWhisperer</a> make DPA against an unprotected AES a benchtop afternoon.</p>
+          <div class="callout note">
+            <div class="callout-title">The attacker's advantage is repetition</div>
+            One measurement is noisy and useless. Side channels are practical because the attacker can invoke the operation as many times as they like — millions of token checks or signatures — and average the noise to zero. Any secret-dependent difference, however small, eventually rises above it.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The tell is always the same shape: <strong>a branch, loop bound, early return, or memory index that depends on secret data.</strong> Watch control flow, not the output value.</p>
+
+          <h3>C — token/MAC comparison (timing)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">verify.c</span><span class="lang">c</span></div>
+              <pre><code>// returns as soon as a byte differs — leaks how many
+// leading bytes matched via execution time
+int mac_equal(const uint8_t *a, const uint8_t *b, size_t n) {
+    for (size_t i = 0; i &lt; n; i++) {
+        if (a[i] != b[i])
+            return 0;      // early exit == timing oracle
+    }
+    return 1;
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">verify.c</span><span class="lang">c</span></div>
+              <pre><code>// always touches every byte; time is independent of data
+int mac_equal(const uint8_t *a, const uint8_t *b, size_t n) {
+    uint8_t diff = 0;
+    for (size_t i = 0; i &lt; n; i++)
+        diff |= a[i] ^ b[i];   // accumulate, never branch
+    return diff == 0;          // one comparison, at the end
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a <code>return</code>, <code>break</code>, or <code>if</code> <em>inside</em> a loop that compares secret bytes. The fix accumulates all differences with <code>|=</code> and branches exactly once, on data-independent state. Prefer a vetted primitive (<code>CRYPTO_memcmp</code>, <code>sodium_memcmp</code>).</div>
+
+          <h3>Python / JavaScript — the same bug in app code (timing)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">webhook.py</span><span class="lang">python</span></div>
+              <pre><code>import hmac, hashlib
+
+def valid(secret, body, sig_header):
+    mac = hmac.new(secret, body, hashlib.sha256).hexdigest()
+    # == on strings short-circuits at the first
+    # differing character: a timing oracle on the signature
+    return mac == sig_header</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">webhook.py</span><span class="lang">python</span></div>
+              <pre><code>import hmac, hashlib
+
+def valid(secret, body, sig_header):
+    mac = hmac.new(secret, body, hashlib.sha256).hexdigest()
+    # length-independent, byte-independent comparison
+    return hmac.compare_digest(mac, sig_header)</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>==</code>, <code>!=</code>, <code>.equals()</code>, or <code>startsWith</code> applied to a secret, MAC, token, or signature — high-level languages short-circuit string comparison too. The fix is the language's constant-time equal: <code>hmac.compare_digest</code> (Python), <code>crypto.timingSafeEqual</code> (Node), <code>subtle.ConstantTimeCompare</code> (Go). See <a href="constant-time.html">Constant-Time Code</a>.</div>
+
+          <h3>C — RSA exponent loop (power / SPA)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">modexp.c</span><span class="lang">c</span></div>
+              <pre><code>// square-and-multiply: the multiply happens ONLY when
+// the exponent bit is 1 — visible on a power trace,
+// and the branch is a timing leak too
+for (int i = bits - 1; i &gt;= 0; i--) {
+    r = sq(r);
+    if (bit(exp, i))          // secret-dependent branch
+        r = mul(r, base);     // extra work reveals the bit
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">modexp.c</span><span class="lang">c</span></div>
+              <pre><code>// Montgomery ladder: same two operations every iteration,
+// regardless of the bit. Select target in constant time.
+for (int i = bits - 1; i &gt;= 0; i--) {
+    uint8_t b = bit(exp, i);
+    cswap(b, &amp;r0, &amp;r1);   // branchless conditional swap
+    r0 = mul(r0, r1);
+    r1 = sq(r1);
+    cswap(b, &amp;r0, &amp;r1);
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> the amount or kind of work inside a crypto loop depends on a secret bit — an <code>if</code> that does an <em>extra</em> multiply, or a table lookup indexed by key bytes. Both timing and power leak. The fix does identical operations every iteration and selects with a branchless move/swap. Do not hand-roll this; use a vetted library.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Side-channel review is a <strong>secret-flow hunt</strong>: find the secrets (keys, MACs, tokens, PINs), then ask of every operation that touches one — <em>does my time or power depend on this value?</em> See <a href="reviewing-crypto.html">Reviewing Crypto</a>.</p>
+
+          <h4>1. Inventory the sinks (comparisons &amp; secret-dependent branches)</h4>
+          <p>Grep for equality checks and comparisons near anything named like a secret:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># non-constant-time comparisons and short-circuit checks on secrets
+rg -n "memcmp\(|strcmp\(|\.equals\(|==\s*(mac|sig|token|hmac|digest|secret)|startsWith\(" \
+   --type-add 'code:*.{c,h,cpp,py,js,ts,java,go}' -tcode -i</code></pre>
+          </div>
+          <p>Then read each hit and check the shape:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Short-circuit compare on a secret</td><td><code>memcmp(mac, expected, n)</code>, <code>mac == sig</code></td><td class="diff-advanced">Timing oracle</td></tr>
+                <tr><td>Branch on a secret bit</td><td><code>if (bit(exp,i)) mul(...)</code></td><td class="diff-advanced">Timing &amp; power leak</td></tr>
+                <tr><td>Memory index from secret</td><td><code>sbox[key[i]]</code>, <code>table[secret]</code></td><td class="diff-core">Cache-timing risk; check</td></tr>
+                <tr><td>Constant-time primitive</td><td><code>CRYPTO_memcmp</code>, <code>compare_digest</code></td><td class="diff-intro">Safe</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>2. Encode the tell as a Semgrep rule</h4>
+          <p>Turn the tell into a rule that fires on every PR:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">nonct-compare.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: non-constant-time-mac-compare
+    languages: [python]
+    severity: ERROR
+    message: &gt;
+      Secret/MAC compared with '=='; string equality short-circuits
+      and leaks a timing oracle. Use hmac.compare_digest().
+    patterns:
+      - pattern-either:
+          - pattern: $MAC == $SIG
+          - pattern: $SIG == $MAC
+      - metavariable-regex:
+          metavariable: $MAC
+          regex: (?i).*(mac|sig|hmac|digest|token|secret).*</code></pre>
+          </div>
+          <p>For the hard cases — power leaks, cache-timing on table lookups — source patterns are not enough. Constant-time claims are verified with dynamic tooling (<code>dudect</code>, <code>ctgrind</code>, or a rig like ChipWhisperer) that measures whether timing or power actually varies with secret input. See <a href="constant-time.html">Constant-Time Code</a>.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Make the observable independent of the secret.</strong> Same instructions, branches, and memory accesses regardless of key bits — the principle behind every fix below.</li>
+            <li><strong>Comparisons:</strong> use the vetted constant-time equal — <code>hmac.compare_digest</code>, <code>crypto.timingSafeEqual</code>, <code>CRYPTO_memcmp</code>, <code>subtle.ConstantTimeCompare</code>. Never <code>==</code> or <code>memcmp</code> on a secret.</li>
+            <li><strong>Control flow:</strong> replace secret-dependent branches with branchless selection (conditional move/swap, masking); do identical work on both paths.</li>
+            <li><strong>Memory:</strong> don't index tables with secret data; scan the whole table in constant time, or use a bit-sliced implementation.</li>
+            <li><strong>Don't hand-roll crypto.</strong> Use a library whose primitives are already constant-time (libsodium, BoringSSL, the platform <code>subtle</code> package). Constant-time RSA/ECC is easy to break with one compiler optimization.</li>
+            <li><strong>Defense in depth on hardware:</strong> blinding, masking, and noise raise the attacker's trace count, but layer <em>on top of</em> constant-time logic, not instead of it. See <a href="fault-injection.html">Fault Injection</a> for the sibling physical-attack class.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We added a random delay" is not constant time</div>
+            Sprinkling <code>sleep(random())</code> before returning does not remove the secret-dependent difference — it only adds noise on top of it. The attacker averages more samples and the signal reappears; you raised the query count, not closed the channel. The only robust fix is to make the real work take the same time and touch the same memory for every input.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Timing leaks are catalogued as <a href="https://cwe.mitre.org/data/definitions/208.html" target="_blank" rel="noopener">CWE-208 (Observable Timing Discrepancy)</a>; power and EM side channels are <a href="https://cwe.mitre.org/data/definitions/1300.html" target="_blank" rel="noopener">CWE-1300 (Improper Protection of Physical Side Channels)</a>. There is no OWASP Top 10 category — this lives in the cryptography and hardware world, not the web-app rankings.</p>
+          <ul>
+            <li><strong>Kocher's 1996 paper</strong> introduced practical timing attacks against RSA, Diffie-Hellman, and DSS; his 1999 work with Jaffe and Jun introduced <strong>Differential Power Analysis</strong>, recovering smartcard keys from power traces. These founded the field.</li>
+            <li><strong>Lucky Thirteen (2013)</strong> was a timing attack on the TLS CBC-mode MAC check: tiny data-dependent differences in padding processing let attackers recover plaintext, forcing constant-time padding checks across TLS stacks.</li>
+            <li><strong>Cache-timing attacks on AES</strong> (mid-2000s) recovered keys purely by observing how key-dependent table lookups perturbed the CPU cache — driving the move to AES hardware instructions.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>The algorithm is provably correct and the unit tests pass. How can it still leak the key?</summary>
+            <div class="answer">Correctness is about the <em>return value</em>; a side channel leaks through a <em>byproduct</em> — the operation's wall-clock time or power draw. If either depends on a secret bit, an attacker who can measure it reads the secret without any logic flaw. Tests check outputs, not timing or power, so they never see it.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why does comparing a MAC with <code>==</code> or <code>memcmp</code> weaken it, and what makes <code>compare_digest</code> different?</summary>
+            <div class="answer"><code>==</code> and <code>memcmp</code> stop at the first differing byte, so a correct-prefix guess runs measurably longer — averaging over many requests recovers the tag one byte at a time, turning an exponential brute force into a linear one. <code>compare_digest</code> / <code>CRYPTO_memcmp</code> always inspect every byte and branch once, so the time carries no information about how many bytes matched.</div>
+          </details>
+          <details class="quiz">
+            <summary>A reviewer suggests fixing a timing leak by adding a random sleep before returning. Good idea?</summary>
+            <div class="answer">No. A random delay adds noise but leaves the secret-dependent signal underneath it; the attacker collects more samples, averages the noise away, and the leak reappears. The real fix is to make the operation take the same time and touch the same memory for every input — constant-time logic, not variable time hidden under randomness.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every secret (key, MAC, token, PIN, signature) is inventoried, and each operation that touches one is checked for secret-dependent timing.</span></li>
+            <li><span>No secret is compared with <code>==</code>, <code>!=</code>, <code>memcmp</code>, <code>.equals()</code>, or <code>startsWith</code>; a constant-time equal is used instead.</span></li>
+            <li><span>No loop early-returns or breaks based on secret data during a comparison.</span></li>
+            <li><span>Crypto loops do identical work per iteration; no secret-bit branch adds or skips an operation.</span></li>
+            <li><span>No table or array is indexed by secret bytes without a constant-time (full-scan or bit-sliced) access.</span></li>
+            <li><span>Constant-time primitives come from a vetted library, not hand-rolled, and aren't defeated by compiler optimization.</span></li>
+            <li><span>Any "mitigation" is real: no random delays or dummy padding standing in for constant-time logic; blinding/masking layer on top, not instead.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>A side channel leaks a secret through a <strong>physical byproduct</strong> — time or power — even when the logic is perfectly correct.</li>
+            <li>The universal tell in review is a <strong>branch, loop bound, early return, or memory index that depends on secret data</strong>.</li>
+            <li>The universal fix is to make the observable <strong>independent of the secret</strong>: constant time, constant control flow, constant memory access.</li>
+            <li>Use vetted constant-time primitives and libraries; <strong>never hand-roll</strong>, and never mistake random delays or blinding for a real fix.</li>
+            <li>Attackers win by <strong>repetition</strong> — any tiny data-dependent difference averages out of the noise given enough measurements.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/208.html" target="_blank" rel="noopener">CWE-208</a> · <a href="https://cwe.mitre.org/data/definitions/1300.html" target="_blank" rel="noopener">CWE-1300</a> · <a href="https://cryptocoding.net/index.php/Coding_rules" target="_blank" rel="noopener">Cryptography Coding Standard</a> · <a href="https://chipwhisperer.readthedocs.io/" target="_blank" rel="noopener">ChipWhisperer docs</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>WebView Risks &amp; Certificate Pinning — Sentinel</title>
+  <meta name="description" content="How Android WebViews reintroduce web bugs and native bridges into apps, how weak transport undoes the rest, and how to review both." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23fb7185' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="android-webview-pinning">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>WebView Risks &amp; Certificate Pinning</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>A WebView is a whole browser embedded in your app — and a browser inside a native app inherits both worlds' bugs.</strong> Turn on the wrong settings and web vulnerabilities (XSS, mixed content, local-file theft) come back; add a JavaScript bridge and a compromised page can call native code. Underneath it all sits transport: if TLS is weak or bypassed, an attacker on the network rewrites every page and response. Two things to review — what the WebView is allowed to do, and whether the bytes on the wire can be trusted.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>A <code>WebView</code> renders HTML/CSS/JavaScript inside your app using the system browser engine. That is convenient — you ship one web UI to Android and iOS — but it drags in two trust boundaries most native code never has.</p>
+          <p><strong>Boundary one: the content the WebView loads.</strong> If any of that HTML is attacker-influenced (a remote page over HTTP, a URL from an intent, user-generated content), the WebView is now running the attacker's script. That is ordinary <a href="xss.html">XSS</a> — but with extra powers, because of settings only apps can enable.</p>
+          <p><strong>Boundary two: the bridge back to native.</strong> <code>addJavascriptInterface</code> exposes a Java/Kotlin object to the page's JavaScript. Whatever methods that object has, the page can call. If the object can read files, fetch tokens, or launch intents, then <em>any</em> script that runs in the WebView can too.</p>
+          <p>Combine the dangerous settings and the mechanism is a chain:</p>
+          <div class="code" data-lang="text">
+            <div class="code-bar"><span class="lang">text</span></div>
+            <pre><code>attacker on the network  ─▶  no/weak TLS  ─▶  inject script into a page
+        ─▶  JavaScript runs in the WebView  ─▶  calls the JS→native bridge
+        ─▶  reads local files / tokens / triggers native actions</code></pre>
+          </div>
+          <p>Each link is a review target. Break any one and the chain fails, but real apps often leave all of them open at once.</p>
+          <div class="callout note">
+            <div class="callout-title">The trust boundary is the point</div>
+            The WebView is a <strong>sink</strong> for untrusted content and the JS bridge is a <strong>sink</strong> for untrusted calls. The <strong>source</strong> is whatever the WebView loads — a URL, an intent extra, an HTTP response. See <a href="trust-boundaries.html">Trust Boundaries</a> and <a href="android-storage-ipc.html">Android Storage &amp; IPC</a>, since intents are the usual way a hostile URL arrives.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>Three failure modes, in Kotlin and one XML config. The tells repeat: settings that widen what the page can do, a bridge that hands out native power, and transport left open.</p>
+
+          <h3>1. The JavaScript bridge (addJavascriptInterface)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">HelpActivity.kt</span><span class="lang">kotlin</span></div>
+              <pre><code>val wv = findViewById&lt;WebView&gt;(R.id.web)
+wv.settings.javaScriptEnabled = true
+// exposes a native object to ANY page the WebView loads
+wv.addJavascriptInterface(AppBridge(this), "Android")
+wv.loadUrl("https://help.example.com/faq")   // http upgrade? redirect?
+
+class AppBridge(val ctx: Context) {
+    @JavascriptInterface
+    fun readFile(path: String) =
+        File(path).readText()                 // page can read app files
+    @JavascriptInterface
+    fun getToken() = ctx.authToken()          // page can steal the session
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">HelpActivity.kt</span><span class="lang">kotlin</span></div>
+              <pre><code>val wv = findViewById&lt;WebView&gt;(R.id.web)
+wv.settings.javaScriptEnabled = true
+// No general-purpose bridge. Expose ONE narrow, safe action,
+// and only after confirming the origin is trusted.
+wv.webViewClient = FixedOriginClient("help.example.com")
+wv.addJavascriptInterface(RatingBridge(), "Rating")
+wv.loadUrl("https://help.example.com/faq")
+
+class RatingBridge {
+    @JavascriptInterface
+    fun submit(stars: Int) {                  // no files, no tokens
+        if (stars in 1..5) recordRating(stars)
+    }
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>addJavascriptInterface</code> at all — then read the exposed class. Any method that touches the filesystem, credentials, <code>Context</code>, or <code>startActivity</code> is native power handed to whatever script runs. On API &lt; 17 the bridge also exposes reflection (<code>getClass()</code>), which is remote code execution; require <code>minSdk &gt;= 17</code> and keep the exposed surface to one or two typed, validated methods.</p></div>
+
+          <h3>2. Dangerous WebSettings</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">Viewer.kt</span><span class="lang">kotlin</span></div>
+              <pre><code>val s = wv.settings
+s.javaScriptEnabled = true
+s.allowFileAccess = true
+s.allowFileAccessFromFileURLs = true        // file:// page reads other files
+s.allowUniversalAccessFromFileURLs = true   // file:// page reads ANY origin
+s.setMixedContentMode(
+    WebSettings.MIXED_CONTENT_ALWAYS_ALLOW) // https page loads http scripts
+wv.loadUrl(intent.getStringExtra("url")!!)  // URL from an intent — untrusted</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">Viewer.kt</span><span class="lang">kotlin</span></div>
+              <pre><code>val s = wv.settings
+s.javaScriptEnabled = true
+s.allowFileAccess = false                    // default since API 30
+s.allowFileAccessFromFileURLs = false
+s.allowUniversalAccessFromFileURLs = false
+s.setMixedContentMode(
+    WebSettings.MIXED_CONTENT_NEVER_ALLOW)   // block http on an https page
+
+// Validate the incoming URL against an allow-list before loading.
+val url = intent.getStringExtra("url").orEmpty()
+if (Uri.parse(url).host == "app.example.com" &amp;&amp;
+    url.startsWith("https://")) wv.loadUrl(url)</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> grep for <code>allowUniversalAccessFromFileURLs</code>, <code>allowFileAccessFromFileURLs</code>, and <code>MIXED_CONTENT_ALWAYS_ALLOW</code> — each set to <code>true</code>/always is a finding on its own. Also flag any <code>loadUrl</code> whose argument is an intent extra, a deep-link parameter, or a server response with no host allow-list. Loading local <code>file://</code> content while file-URL access is on lets one page exfiltrate the app's private storage.</p></div>
+
+          <h3>3. Transport: cleartext and a broken TrustManager</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">net.kt / manifest</span><span class="lang">kotlin</span></div>
+              <pre><code>&lt;!-- AndroidManifest.xml --&gt;
+&lt;application android:usesCleartextTraffic="true" ... &gt;
+
+// "fix the SSL error" — accepts every certificate
+val tm = object : X509TrustManager {
+    override fun checkServerTrusted(c: Array&lt;X509Certificate&gt;, a: String) {}
+    override fun checkClientTrusted(c: Array&lt;X509Certificate&gt;, a: String) {}
+    override fun getAcceptedIssuers() = arrayOf&lt;X509Certificate&gt;()
+}
+// and in the WebView:
+override fun onReceivedSslError(v: WebView, h: SslErrorHandler, e: SslError) {
+    h.proceed()                              // ignore every TLS error
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">network_security_config.xml</span><span class="lang">xml</span></div>
+              <pre><code>&lt;!-- res/xml/network_security_config.xml, referenced from the manifest --&gt;
+&lt;network-security-config&gt;
+  &lt;base-config cleartextTrafficPermitted="false" /&gt;
+  &lt;domain-config&gt;
+    &lt;domain includeSubdomains="true"&gt;api.example.com&lt;/domain&gt;
+    &lt;pin-set expiration="2027-01-01"&gt;
+      &lt;pin digest="SHA-256"&gt;k3d…leaf-or-intermediate-SPKI-hash…=&lt;/pin&gt;
+      &lt;pin digest="SHA-256"&gt;bkp…BACKUP-key-hash…=&lt;/pin&gt;
+    &lt;/pin-set&gt;
+  &lt;/domain-config&gt;
+&lt;/network-security-config&gt;
+&lt;!-- Do NOT override onReceivedSslError; let TLS errors fail closed. --&gt;</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>usesCleartextTraffic="true"</code>, any <code>checkServerTrusted</code> with an empty body, and <code>onReceivedSslError</code> calling <code>handler.proceed()</code> are three of the most reliable red flags in Android review. All three disable the guarantee that you are talking to the real server, which is what makes pinning meaningful in the first place. Pin to the <strong>SPKI</strong> (public-key hash), not the whole cert, and always ship a backup pin.</p></div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>WebView review is a two-pass sink hunt: first enumerate WebView and transport sinks, then check each one for the dangerous shape. Decompile release APKs with <code>jadx</code> when you lack source; the same patterns survive decompilation.</p>
+
+          <h4>1. Inventory the sinks</h4>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># WebView settings, bridges, and TLS bypasses in one sweep
+rg -n "addJavascriptInterface|setJavaScriptEnabled|javaScriptEnabled|\
+allowUniversalAccessFromFileURLs|allowFileAccessFromFileURLs|allowFileAccess|\
+MIXED_CONTENT_ALWAYS_ALLOW|onReceivedSslError|checkServerTrusted|\
+usesCleartextTraffic|setHostnameVerifier|loadUrl|loadDataWithBaseURL" \
+  --type-add 'and:*.{kt,java,xml}' -tand</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Where</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td><code>addJavascriptInterface</code> exposing files/tokens/Context</td><td>Kotlin/Java</td><td class="diff-advanced">High — native power to any page</td></tr>
+                <tr><td><code>allowUniversalAccessFromFileURLs = true</code></td><td>WebSettings</td><td class="diff-advanced">High — local-file &amp; cross-origin theft</td></tr>
+                <tr><td>empty <code>checkServerTrusted</code> / <code>onReceivedSslError</code> → <code>proceed()</code></td><td>TLS glue</td><td class="diff-advanced">High — MITM on all traffic</td></tr>
+                <tr><td><code>MIXED_CONTENT_ALWAYS_ALLOW</code></td><td>WebSettings</td><td class="diff-core">Downgrades https pages</td></tr>
+                <tr><td><code>loadUrl(intentExtra)</code> with no host allow-list</td><td>Activity</td><td class="diff-core">Untrusted source → sink</td></tr>
+                <tr><td>No <code>network-security-config</code> / no pinning</td><td>manifest</td><td class="diff-core">Trusts user-added &amp; CA store</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the pattern as a Semgrep rule</h4>
+          <p>Turn the TLS-bypass tell into a rule so it fires on every PR:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">webview-ssl-bypass.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: android-webview-ssl-error-proceed
+    languages: [java, kotlin]
+    severity: ERROR
+    message: &gt;
+      onReceivedSslError calls handler.proceed(), which accepts invalid
+      TLS certificates and enables man-in-the-middle attacks.
+    patterns:
+      - pattern-inside: |
+          override fun onReceivedSslError(...) { ... }
+      - pattern: $H.proceed()
+  - id: android-insecure-js-bridge
+    languages: [java, kotlin]
+    severity: WARNING
+    message: addJavascriptInterface exposes native methods to page JS. Audit the exposed class.
+    pattern: $WV.addJavascriptInterface(...)</code></pre>
+          </div>
+          <p>Run <strong>MobSF</strong> for a fast static baseline (it flags these WebSettings, cleartext, and missing pinning), and use <strong>Frida</strong> at runtime to confirm — hook <code>checkServerTrusted</code> or the WebView to see whether an intercepting proxy actually gets through. See <a href="semgrep.html">Writing Semgrep Rules</a> to extend the bridge rule into taint mode.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Minimize the WebView's powers.</strong> Leave <code>allowFileAccess*</code> and universal-access off, set <code>MIXED_CONTENT_NEVER_ALLOW</code>, and enable JavaScript only when the loaded content genuinely needs it.</li>
+            <li><strong>Prefer no bridge; if you must, keep it tiny.</strong> Replace <code>addJavascriptInterface</code> with a narrow, typed method that validates its input, or use <code>WebMessageListener</code> scoped to specific allowed origins. Never expose files, tokens, <code>Context</code>, or intent launching.</li>
+            <li><strong>Constrain what loads.</strong> Validate every URL against a host allow-list before <code>loadUrl</code>. Override <code>shouldOverrideUrlLoading</code> to keep navigation on your own domains.</li>
+            <li><strong>Fix transport declaratively.</strong> Use a <code>network-security-config</code>: disable cleartext, and pin to the server's <strong>SPKI</strong> hash with a <strong>backup pin</strong> and an expiration. Declarative pinning fails closed and is far harder to get wrong than a hand-rolled <code>TrustManager</code>. See <a href="weak-crypto.html">Weak Cryptography</a> for why the trust decision, not the cipher, is usually where TLS breaks.</li>
+            <li><strong>Defense in depth.</strong> Keep secrets out of the WebView entirely, and serve WebView content with a strong Content-Security-Policy so injected script has less to work with. See <a href="clickjacking-csp.html">CSP</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We pin, so we set a custom TrustManager that trusts our cert" — and skip the hostname check</div>
+            A very common broken "fix" is a <code>TrustManager</code> or <code>HostnameVerifier</code> that returns <code>true</code> unconditionally, or an <code>onReceivedSslError</code> that calls <code>proceed()</code> "only in debug" but ships to production. These do not pin — they <em>disable</em> validation, which is strictly worse than default TLS. Pin declaratively in <code>network-security-config</code> so there is no imperative code path to accidentally weaken, and pin the <strong>public key (SPKI)</strong>, not the leaf certificate, so routine cert renewal does not brick the app and tempt someone into ripping pinning out.</div>
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Two CWEs anchor this lesson. <a href="https://cwe.mitre.org/data/definitions/749.html" target="_blank" rel="noopener">CWE-749: Exposed Dangerous Method or Function</a> is the JavaScript-bridge problem, and <a href="https://cwe.mitre.org/data/definitions/295.html" target="_blank" rel="noopener">CWE-295: Improper Certificate Validation</a> is the transport problem. In the OWASP Mobile Top 10 they map to <strong>M4: Insufficient Input/Output Validation</strong> (untrusted content in the WebView) and <strong>M5: Insecure Communication</strong> (weak or bypassed TLS).</p>
+          <ul>
+            <li>The classic <strong>addJavascriptInterface</strong> remote-code-execution class (tracked as CVE-2012-6636) affected apps running on Android below 4.2 / API 17: because the bridge exposed <code>getClass()</code> via reflection, any injected script over a MITM'd connection could reach <code>Runtime.exec</code>. It forced Google to restrict the bridge to methods annotated <code>@JavascriptInterface</code>. Setting <code>minSdk &gt;= 17</code> is part of the mitigation.</li>
+            <li>Improper certificate validation is not a niche mistake. Large-scale studies of Android apps (notably Fahl et al., "Why Eve and Mallory Love Android," CCS 2012) found thousands of apps shipping empty <code>TrustManager</code>s or all-accepting <code>HostnameVerifier</code>s — copied from Stack Overflow to silence a TLS error — leaving them open to trivial man-in-the-middle interception.</li>
+            <li>Because these are configuration bugs, an intercepting proxy plus a device with a user-installed CA is often all it takes to demonstrate impact — which is exactly what pinning and a locked-down <code>network-security-config</code> defeat.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why is <code>addJavascriptInterface</code> more dangerous than ordinary XSS in a browser?</summary>
+            <div class="answer">In a browser, injected script is confined to the web sandbox. In a WebView with a bridge, the same injected script can call the exposed native object — and whatever that object can do (read app files, fetch a session token, launch an intent), the attacker's script can now do. The bridge is a hole punched through the sandbox into native code, so a web-level bug escalates to app-level compromise.</div>
+          </details>
+          <details class="quiz">
+            <summary>An app pins by pinning the leaf certificate's SHA-256. What breaks, and what's the better target?</summary>
+            <div class="answer">Leaf certificates are reissued routinely (renewal, rotation, short-lived certs). Pinning the leaf means the app stops connecting the moment the cert is renewed, which pressures the team to disable pinning entirely. Pin the <strong>SPKI</strong> — the hash of the public key — which survives certificate renewal as long as the key is reused, and always ship a <strong>backup pin</strong> for a second key you control.</div>
+          </details>
+          <details class="quiz">
+            <summary>You see <code>onReceivedSslError</code> overridden to call <code>proceed()</code> only when <code>BuildConfig.DEBUG</code> is true. Ship it?</summary>
+            <div class="answer">No. Debug-only bypasses have a habit of reaching production (build misconfiguration, a flag flipped for a demo), and even in debug they train the codebase to have a "just proceed" path. The correct approach is to never override <code>onReceivedSslError</code> to proceed, and to handle test environments with a proper debug-only <code>network-security-config</code> that trusts a specific test CA — not by disabling validation in code.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every <code>addJavascriptInterface</code> is inventoried, the exposed class is read, and no method leaks files, tokens, <code>Context</code>, or intent launching.</span></li>
+            <li><span><code>minSdk &gt;= 17</code> so the JS bridge cannot be abused via reflection on old devices.</span></li>
+            <li><span><code>allowFileAccessFromFileURLs</code> and <code>allowUniversalAccessFromFileURLs</code> are <code>false</code>, and mixed content is <code>NEVER_ALLOW</code>.</span></li>
+            <li><span>Every <code>loadUrl</code> / <code>loadDataWithBaseURL</code> argument that comes from an intent, deep link, or server is validated against a host allow-list.</span></li>
+            <li><span>No custom <code>TrustManager</code>/<code>HostnameVerifier</code> accepts everything, and <code>onReceivedSslError</code> never calls <code>proceed()</code>.</span></li>
+            <li><span>A <code>network-security-config</code> disables cleartext (<code>usesCleartextTraffic</code> off) and pins the SPKI with a backup pin and expiration.</span></li>
+            <li><span>Runtime check with an intercepting proxy (and Frida if needed) confirms pinning actually holds.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>A WebView is a browser inside your app: it inherits web bugs, plus app-only powers you can accidentally enable.</li>
+            <li>The JavaScript bridge (<a href="https://cwe.mitre.org/data/definitions/749.html" target="_blank" rel="noopener">CWE-749</a>) turns a page-level XSS into native compromise — keep the exposed surface tiny and typed, or remove it.</li>
+            <li>Dangerous <code>WebSettings</code> (file-URL access, mixed content) and unvalidated <code>loadUrl</code> sources widen what an injected page can reach.</li>
+            <li>Weak or bypassed TLS (<a href="https://cwe.mitre.org/data/definitions/295.html" target="_blank" rel="noopener">CWE-295</a>) undoes everything above; fix it declaratively with a <code>network-security-config</code> and SPKI pinning that fails closed.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/749.html" target="_blank" rel="noopener">CWE-749</a> · <a href="https://cwe.mitre.org/data/definitions/295.html" target="_blank" rel="noopener">CWE-295</a> · <a href="https://owasp.org/www-project-mobile-top-10/" target="_blank" rel="noopener">OWASP Mobile Top 10</a> · <a href="https://mas.owasp.org/MASVS/" target="_blank" rel="noopener">OWASP MASVS</a> · <a href="https://developer.android.com/privacy-and-security/security-config" target="_blank" rel="noopener">Android Network Security Config</a> · <a href="https://developer.android.com/develop/ui/views/layout/webapps/webview" target="_blank" rel="noopener">Android WebView docs</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

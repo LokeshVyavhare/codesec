@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ReDoS: Regular-Expression Denial of Service — Sentinel</title>
+  <meta name="description" content="How catastrophic backtracking lets one crafted string hang a server, how to spot vulnerable regex patterns in review, and how to fix them." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23a3e635' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="redos">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>ReDoS: Regular-Expression Denial of Service</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>A regular expression is a program, and some regexes run in exponential time.</strong> When a pattern can match part of the input in many different ways, a backtracking engine tries all of them before giving up. One carefully crafted 40-character string can pin a CPU core for minutes or hours — no memory corruption, no special access, just a request that never returns. This is Regular-Expression Denial of Service, and the fix is to make the regex unambiguous or to run it on an engine that cannot backtrack.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Most languages — JavaScript, Python, Java, Ruby, .NET, PCRE — implement regexes with a <em>backtracking</em> engine. To match, the engine tries one possibility; if a later part of the pattern fails, it rewinds and tries the next possibility. For a well-written pattern that rewinding is cheap. For an <strong>ambiguous</strong> pattern, the number of possibilities grows exponentially with input length.</p>
+          <p>The classic trigger is a <strong>nested quantifier</strong> — a repetition inside a repetition where both can match the same characters. Consider:</p>
+          <div class="code" data-lang="text">
+            <div class="code-bar"><span class="lang">regex</span></div>
+            <pre><code>^(a+)+$</code></pre>
+          </div>
+          <p>Given the input <code>aaaaaaaaaaaaaaaaaaaaX</code>, the trailing <code>X</code> guarantees the match fails. But before failing, the engine asks: how do I split those <em>a</em>s between the inner <code>a+</code> and the outer <code>(...)+</code>? For n characters there are 2<sup>n-1</sup> ways to partition them, and the engine tries <em>every one</em> looking for a match that can never happen. At n = 30 that is over a billion attempts. The request thread is now busy until your timeout fires — if you have one.</p>
+          <p>The dangerous shapes all share one property: <strong>the engine has more than one way to match the same substring.</strong> Watch for these:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Why it explodes</th></tr></thead>
+              <tbody>
+                <tr><td>Nested quantifier</td><td><code>(a+)+</code>, <code>(a*)*</code></td><td>Inner and outer both repeat the same chars</td></tr>
+                <tr><td>Quantified overlap / alternation</td><td><code>(a|a)*</code>, <code>(\d|\w)*</code>, <code>(.*a){20}</code></td><td>Both branches match the same input</td></tr>
+                <tr><td>Adjacent quantifiers on same class</td><td><code>\s*\s*$</code>, <code>.*.*=.*</code></td><td>Ambiguous where one run ends and the next begins</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="callout note">
+            <div class="callout-title">The trust boundary is the input length and content</div>
+            The regex itself is trusted code you wrote. The <strong>source</strong> is the untrusted string you feed it — a form field, a header, a filename, a log line. ReDoS is what happens when attacker-controlled data (source) reaches an ambiguous pattern (sink) with no cap on how hard the engine may work. See <a href="trust-boundaries.html">Trust Boundaries</a> and its sibling class, <a href="complexity-dos.html">Complexity DoS</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>ReDoS hides in innocent-looking validators. The tell is a quantifier applied to a group that itself contains a quantifier over an overlapping character set — run on input you do not control.</p>
+
+          <h3>JavaScript — an input validator</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">validate.js</span><span class="lang">javascript</span></div>
+              <pre><code>// runs on every submitted address
+const RE = /^([a-zA-Z0-9]+)+@example\.com$/;
+
+function isValid(email) {
+  return RE.test(email);   // "aaaa…aaaa!" hangs the thread
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">validate.js</span><span class="lang">javascript</span></div>
+              <pre><code>// no nested quantifier; one unambiguous run
+const RE = /^[a-zA-Z0-9]+@example\.com$/;
+
+function isValid(email) {
+  if (email.length &gt; 254) return false;   // cap length first
+  return RE.test(email);
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a <code>+</code> or <code>*</code> applied to a group <code>(...)</code> whose body already ends in <code>+</code> or <code>*</code> over the same character class — <code>([a-z]+)+</code>. The outer quantifier is almost always redundant. Delete it and the pattern matches exactly the same strings in linear time.</div>
+
+          <h3>Python — a parser with overlapping alternation</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">parse.py</span><span class="lang">python</span></div>
+              <pre><code>import re
+# (\w+\s?)* — the \s? lets each iteration overlap
+TOKEN = re.compile(r"^(\w+\s?)*$")
+
+def looks_like_tokens(line):
+    return bool(TOKEN.match(line))
+    # "aaaa … aaaa" + "!" backtracks catastrophically</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">parse.py</span><span class="lang">python</span></div>
+              <pre><code>import re
+# unambiguous: words separated by single spaces, no nesting
+TOKEN = re.compile(r"^\w+(?: \w+)*$")
+
+def looks_like_tokens(line):
+    if len(line) &gt; 1000:
+        return False
+    return bool(TOKEN.match(line))</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> an optional element (<code>\s?</code>, <code>x?</code>) inside a repeated group creates ambiguity — the engine can absorb a character into this iteration or the next. Restructure so each character has exactly one home, e.g. anchor the separator between tokens with <code>(?: \w+)*</code>.</div>
+
+          <h3>Node — untrusted regex is even worse</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">search.js</span><span class="lang">javascript</span></div>
+              <pre><code>// user supplies BOTH the pattern and the text
+app.get("/search", (req, res) =&gt; {
+  const re = new RegExp(req.query.pattern);   // attacker-authored
+  const hits = corpus.filter(row =&gt; re.test(row));
+  res.json(hits);
+});</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">search.js</span><span class="lang">javascript</span></div>
+              <pre><code>// don't run user regex on a backtracking engine at all
+import RE2 from "re2";               // linear-time, no backtracking
+
+app.get("/search", (req, res) =&gt; {
+  let re;
+  try { re = new RE2(req.query.pattern); }
+  catch { return res.status(400).send("bad pattern"); }
+  res.json(corpus.filter(row =&gt; re.test(row)));
+});</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>new RegExp(</code> or <code>re.compile(</code> built from request data. Letting a user supply the pattern hands them the exponential trigger directly. Either forbid it, or execute it on a non-backtracking engine like RE2 that guarantees linear time. See <a href="other-injection.html">Other Injection</a> for the broader "user controls the interpreter's program" family.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>ReDoS review is a <strong>sink hunt</strong> too: find every regex that touches untrusted input, then judge whether the pattern is ambiguous. See <a href="taint-mapping.html">Taint Mapping</a> for tracing the source to the sink.</p>
+
+          <h4>1. Inventory the sinks</h4>
+          <p>Grep for regex construction and execution across the stack, then read each hit and ask "does user input reach this, and can this pattern backtrack?"</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># regex build/execute points + dynamically-built patterns
+rg -n "new RegExp\(|re\.compile\(|Pattern\.compile\(|\.match\(|\.test\(|\.search\(|regexp\.MustCompile" \
+  --type-add 'code:*.{js,ts,py,java,go,rb}' -tcode</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <p>You are looking for a quantifier wrapped around a quantified, overlapping group. A quick regex-for-regexes catches the most common offender — nested quantifiers:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># crude nested-quantifier finder: (…+)+  (…*)*  (…+)*
+rg -n "\([^)]*[+*][^)]*\)[+*]" --type-add 'code:*.{js,ts,py,java,go,rb}' -tcode</code></pre>
+          </div>
+
+          <h4>3. Encode it as a Semgrep rule</h4>
+          <p>Semgrep ships a curated ReDoS ruleset; you can also pin the local shape you care about. This flags a JavaScript regex built from a variable rather than a string literal — the dynamic case that lets a user drive the pattern:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">redos-dynamic.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: js-dynamic-regexp-from-input
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: &gt;
+      RegExp constructed from a non-literal. A crafted pattern or
+      string can cause catastrophic backtracking (ReDoS). Validate
+      length and run user patterns on a non-backtracking engine (RE2).
+    patterns:
+      - pattern: new RegExp($X)
+      - pattern-not: new RegExp("...")   # constant string is fine</code></pre>
+          </div>
+          <p>For static patterns, dedicated analyzers reason about the automaton directly: <code>redos-detector</code>, the <code>eslint-plugin-regexp</code> / <code>eslint-plugin-security</code> <code>detect-unsafe-regex</code> rules, and Python's <code>dlint</code>. See <a href="semgrep.html">Writing Semgrep Rules</a> to promote the dynamic-pattern rule into taint mode.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Rewrite the pattern to be unambiguous.</strong> Remove nested quantifiers (<code>(a+)+</code> → <code>a+</code>), give each character exactly one place to match, and prefer explicit separators (<code>\w+(?: \w+)*</code>) over optional-inside-repeat shapes. Most vulnerable regexes shrink and speed up at the same time.</li>
+            <li><strong>Cap input length before matching.</strong> Exponential blow-up needs a long input. A hard length limit on the field <em>before</em> it reaches the regex turns a catastrophe into a rounding error, and is cheap defense in depth even for patterns you believe are safe. See <a href="complexity-dos.html">Complexity DoS</a> for resource caps generally.</li>
+            <li><strong>Use a non-backtracking engine for anything untrusted.</strong> Google's <strong>RE2</strong> (bindings for Node, Python, Go, Java) and Rust's <code>regex</code> crate use a finite-automaton approach that is <em>guaranteed</em> linear in input length. They drop a few features (backreferences, lookaround) — a fair trade to run attacker-supplied patterns safely.</li>
+            <li><strong>Bound execution time.</strong> .NET lets you pass a <code>matchTimeout</code>; some runtimes let you run the match in a worker you can kill. A timeout does not fix the pattern but it caps the blast radius of one you missed.</li>
+            <li><strong>Prefer atomic groups / possessive quantifiers where supported</strong> (<code>(?&gt;a+)</code>, <code>a++</code> in Java, PCRE, .NET). They tell the engine "never backtrack into this group," which removes the ambiguity structurally.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We added a timeout, so we're fine" is a partial fix</div>
+            A per-match timeout caps one request, but an attacker can fire thousands of slow requests in parallel and still exhaust every worker thread and CPU core — the timeout just moves the ceiling. Worse, several popular runtimes (Node's built-in <code>RegExp</code>, CPython's <code>re</code>) have <em>no</em> timeout to add. The durable fix is to make the pattern linear or run it on an engine that cannot backtrack; a timeout is a backstop, not the cure.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>ReDoS is catalogued as <a href="https://cwe.mitre.org/data/definitions/1333.html" target="_blank" rel="noopener">CWE-1333 (Inefficient Regular Expression Complexity)</a>, a specialization of <a href="https://cwe.mitre.org/data/definitions/400.html" target="_blank" rel="noopener">CWE-400 (Uncontrolled Resource Consumption)</a>. It has no dedicated OWASP Top 10 slot; it falls under the broader denial-of-service and availability concerns.</p>
+          <ul>
+            <li>In July 2019 <strong>Cloudflare</strong> had a 27-minute global outage caused by a single regex in a WAF rule — containing <code>.*.*=.*</code> — that backtracked catastrophically and spiked CPU across the fleet. Their public post-mortem is a rare, detailed look at ReDoS at scale.</li>
+            <li>The npm ecosystem has seen a long tail of ReDoS advisories in widely-used packages — validators, parsers, and header/user-agent libraries. Because a single regex ships transitively to thousands of apps, one bad pattern in a popular dependency becomes everyone's DoS. See <a href="transitive-deps.html">Transitive Dependencies</a>.</li>
+            <li>Exploitation is nearly turnkey: because the vulnerable shapes are well understood, tools can generate a "killer string" for a given pattern automatically. One missed validator is enough.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why does <code>^(a+)+$</code> blow up on <code>aaaa…aaaaX</code> but not on <code>aaaa…aaaa</code>?</summary>
+            <div class="answer">The exponential cost is paid while <em>searching for a match that does not exist</em>. On the all-<code>a</code> input the engine finds a valid match quickly on its first greedy attempt. The trailing <code>X</code> makes the overall match fail, which forces the engine to backtrack and try every one of the 2<sup>n-1</sup> ways to partition the <code>a</code>s between the inner and outer quantifier before it can conclude "no match." Failure, not success, is what triggers the catastrophe.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your regex has no nested quantifier. Are you safe from ReDoS?</summary>
+            <div class="answer">Not necessarily. Ambiguity also comes from overlapping alternation (<code>(a|a)*</code>, <code>(\d|\w)*</code>), optional elements inside a repeat (<code>(\w+\s?)*</code>), and adjacent quantifiers over the same class (<code>.*.*=.*</code>). The real test is whether the engine has more than one way to match the same substring. Run a static analyzer or an automaton-based checker rather than eyeballing for the single <code>(x+)+</code> shape.</div>
+          </details>
+          <details class="quiz">
+            <summary>An endpoint lets users supply a search regex. What is the right control?</summary>
+            <div class="answer">Do not run a user-authored pattern on a backtracking engine. Execute it on a linear-time engine such as RE2 (or Rust's <code>regex</code>), which cannot backtrack and so has no catastrophic case, and additionally cap the input length and the pattern length. A per-match timeout alone is insufficient because an attacker can submit many slow requests in parallel to exhaust your workers.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every regex that runs on untrusted input (fields, headers, filenames, log lines, uploaded content) has been inventoried.</span></li>
+            <li><span>No pattern has a nested quantifier over an overlapping class (<code>(a+)+</code>, <code>(a*)*</code>, <code>(\d+)*</code>).</span></li>
+            <li><span>No pattern has overlapping alternation or an optional element inside a repeated group (<code>(a|a)*</code>, <code>(\w+\s?)*</code>).</span></li>
+            <li><span>Input length is capped <em>before</em> the string reaches any regex.</span></li>
+            <li><span>User-supplied patterns (if allowed at all) run only on a non-backtracking engine such as RE2.</span></li>
+            <li><span>A static ReDoS analyzer (redos-detector, eslint-plugin-regexp, dlint) or a Semgrep rule runs in CI so new patterns are checked.</span></li>
+            <li><span>Where the engine supports it, hot patterns use atomic groups / possessive quantifiers to forbid backtracking.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>ReDoS is an <strong>availability</strong> bug: an ambiguous regex on attacker input runs in exponential time and pins a CPU with one short string.</li>
+            <li>The universal tell is a <strong>quantifier around a quantified, overlapping group</strong> — nesting, overlapping alternation, or an optional inside a repeat.</li>
+            <li>The durable fixes are to <strong>rewrite the pattern to be unambiguous</strong> and to <strong>cap input length</strong>; run untrusted patterns only on a <strong>non-backtracking engine (RE2)</strong>.</li>
+            <li>A per-match timeout is a backstop, not a cure — parallel requests defeat it, and some runtimes offer no timeout at all.</li>
+            <li>Encode the dangerous shapes as a <strong>Semgrep/lint rule</strong> so the bug cannot silently return.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/1333.html" target="_blank" rel="noopener">CWE-1333</a> · <a href="https://cwe.mitre.org/data/definitions/400.html" target="_blank" rel="noopener">CWE-400</a> · <a href="https://owasp.org/www-community/attacks/Regular_expression_Denial_of_Service_-_ReDoS" target="_blank" rel="noopener">OWASP: ReDoS</a> · <a href="https://blog.cloudflare.com/details-of-the-cloudflare-outage-on-july-2-2019/" target="_blank" rel="noopener">Cloudflare 2019 outage post-mortem</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

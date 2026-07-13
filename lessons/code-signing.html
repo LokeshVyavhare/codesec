@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Code Signing &amp; Binary Integrity — Sentinel</title>
+  <meta name="description" content="How desktop platforms decide a binary is trustworthy, how to verify signatures and notarization, and where signing helps and where it does not." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23818cf8' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="code-signing">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Code Signing &amp; Binary Integrity</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>A signature is a claim, not a promise of safety.</strong> Code signing lets a platform answer two narrow questions: <em>who published this binary</em>, and <em>has it changed since they signed it</em>. It does not say the code is benign, nor does it protect a binary once it is running. Most real failures are not broken crypto — they are code that <em>checks the signature wrong</em>, or does not check it at all.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>A binary is just bytes on disk. Anyone who can write those bytes can replace them — a malicious download server, a tampered mirror, a man-in-the-middle, or malware already on the machine. Code signing attaches a cryptographic proof that ties the bytes to a publisher, so the operating system can refuse to run a binary that was swapped or corrupted.</p>
+          <p>The mechanism is a standard digital signature. The publisher hashes the binary, encrypts that hash with a <strong>private key</strong>, and embeds the result plus a <strong>certificate</strong>. The certificate carries the matching public key and is itself signed by a Certificate Authority (CA) the platform already trusts. Verification walks a chain: the OS hashes the binary itself, decrypts the signature with the public key, and checks the two hashes match — then confirms the certificate chains up to a trusted root.</p>
+          <div class="code" data-lang="text">
+            <div class="code-bar"><span class="lang">text</span></div>
+            <pre><code>publisher: hash(binary) --encrypt(privkey)--&gt; signature  +  cert(pubkey, signed by CA)
+platform:  hash(binary) == decrypt(signature, pubkey)?   AND   cert chains to a trusted root?
+           AND cert not expired?   AND cert not revoked?   AND (timestamp valid)?</code></pre>
+          </div>
+          <p>Each platform wraps this in its own trust model:</p>
+          <ul>
+            <li><strong>Windows Authenticode.</strong> Signs PE files (.exe, .dll, .msi). SmartScreen adds a reputation layer, and Extended Validation certificates build trust faster. Verified with <code>signtool</code> or <code>Get-AuthenticodeSignature</code>.</li>
+            <li><strong>macOS.</strong> Two separate gates. <strong>Codesign</strong> proves identity and integrity. <strong>Notarization</strong> is a distinct step: Apple scans your app and issues a ticket, and <strong>Gatekeeper</strong> refuses to launch downloaded apps that are not both signed <em>and</em> notarized.</li>
+            <li><strong>Linux.</strong> No single OS-level gate. Trust lives in package managers: APT and RPM verify GPG signatures on packages, and the maintainer's key must already be in your keyring.</li>
+          </ul>
+          <div class="callout note">
+            <div class="callout-title">Signing sits on a trust boundary</div>
+            The boundary is <em>the moment a binary arrives from outside</em> — a download, an update, a plugin, a dependency. Signing is the check you run as the byte stream crosses that line. Everything after the process starts is a different problem. Hold that picture; see <a href="trust-boundaries.html">Trust Boundaries</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The bug is rarely in the algorithm. It is in the calling code that <em>interprets</em> the result — treating a present-but-unverified signature as trust, or checking the wrong thing.</p>
+
+          <h3>Windows: verifying an update before running it (C#)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">Updater.cs</span><span class="lang">csharp</span></div>
+              <pre><code>// Downloaded installer to a temp path, now run it.
+var path = DownloadTo(tempDir, updateUrl);
+// "It's an .exe, Windows will check the signature." — it won't.
+Process.Start(path);   // runs whatever bytes arrived</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">Updater.cs</span><span class="lang">csharp</span></div>
+              <pre><code>var path = DownloadTo(tempDir, updateUrl);
+var sig  = X509Certificate.CreateFromSignedFile(path);
+var cert = new X509Certificate2(sig);
+// 1. chain + revocation must be valid, 2. publisher must be OURS
+var chain = new X509Chain { ChainPolicy = { RevocationMode = X509RevocationMode.Online } };
+if (!chain.Build(cert) ||
+    cert.Thumbprint != ExpectedPublisherThumbprint)
+    throw new SecurityException("untrusted update");
+Process.Start(path);</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a downloaded binary reaching <code>Process.Start</code>, <code>ShellExecute</code>, or <code>LoadLibrary</code> with no signature call between the download and the launch. Windows does not verify Authenticode on <em>execute</em> — only tools like SmartScreen do, and only for some launch paths. Verify it yourself, and pin the publisher.</p></div>
+
+          <h3>macOS: pinning identity, not just "is it signed" (shell)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">verify.sh</span><span class="lang">bash</span></div>
+              <pre><code># "Is it signed at all?" — any $5 cert passes this.
+if codesign --verify "/Applications/MyApp.app"; then
+  launch_helper "/Applications/MyApp.app"
+fi</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">verify.sh</span><span class="lang">bash</span></div>
+              <pre><code># Pin the exact Team ID, and require a hardened, sealed signature.
+codesign --verify --deep --strict \
+  -R '=anchor apple generic and certificate leaf[subject.OU] = "A1B2C3D4E5"' \
+  "/Applications/MyApp.app" || exit 1
+# Gatekeeper's own verdict (signed AND notarized):
+spctl --assess --type execute "/Applications/MyApp.app" || exit 1</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>codesign --verify</code> with no <code>-R</code> designated requirement. That only proves the seal is intact for <em>whatever</em> identity signed it — an attacker's own valid cert passes. Pin the Team ID, and use <code>spctl --assess</code> when you want Gatekeeper's signed-and-notarized answer.</p></div>
+
+          <h3>Cross-platform: verify, THEN use — no TOCTOU gap (Python)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">install.py</span><span class="lang">python</span></div>
+              <pre><code>verify_signature(path)          # checks the file on disk
+# ... window of time ...
+run_installer(path)             # re-reads the file — may have changed</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">install.py</span><span class="lang">python</span></div>
+              <pre><code>data = read_all(path)           # read ONCE, into memory
+verify_signature_bytes(data)    # verify the exact bytes...
+run_installer_bytes(data)       # ...and run the exact same bytes</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> verifying a <em>path</em> and later opening that path again. Between the two reads, anything with write access can swap the file — a time-of-check-to-time-of-use (TOCTOU) race. Verify and consume the same bytes, ideally from a location the attacker cannot write. See <a href="race-conditions.html">Race Conditions</a>.</p></div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>This is a <strong>sink hunt in reverse</strong>: find every place the app runs, loads, or trusts external bytes, then check whether a real verification stands between the byte source and the sink. See <a href="taint-mapping.html">Taint Mapping</a>.</p>
+
+          <h4>1. Inventory the sinks</h4>
+          <p>Grep for the places code gets executed or loaded, and for signature APIs that might be missing or misused:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># execution/load sinks + verification APIs, across desktop stacks
+rg -n "Process\.Start|ShellExecute|CreateProcess|LoadLibrary|dlopen|\bexec[lv]?p?\b|spawn|os\.system" \
+   --type-add 'app:*.{cs,cpp,c,py,js,ts,swift,m,go}' -tapp
+rg -n "codesign|spctl|signtool|Get-AuthenticodeSignature|WinVerifyTrust|SecStaticCode|gpg --verify" -tapp</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Run/load without any verify</td><td>download → <code>Process.Start</code></td><td class="diff-advanced">Almost always a bug</td></tr>
+                <tr><td>Verify presence, not identity</td><td><code>codesign --verify</code>, no <code>-R</code></td><td class="diff-advanced">Bypassable by any valid cert</td></tr>
+                <tr><td>Verify path, use path later</td><td>check then re-open (TOCTOU)</td><td class="diff-core">Race — verify the bytes</td></tr>
+                <tr><td>Revocation ignored</td><td><code>RevocationMode.NoCheck</code></td><td class="diff-core">Stolen/revoked cert still trusted</td></tr>
+                <tr><td>Verify + pinned publisher + revocation</td><td>chain build + thumbprint/Team ID</td><td class="diff-intro">Sound</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode it as a Semgrep rule</h4>
+          <p>Make the missing-pin case fire on every PR — a <code>codesign --verify</code> string with no designated-requirement flag:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">codesign-no-pin.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: codesign-verify-without-requirement
+    languages: [generic]
+    severity: ERROR
+    message: &gt;
+      'codesign --verify' without a -R designated requirement only proves
+      the file is sealed, not WHO signed it. Pin the Team ID / anchor.
+    patterns:
+      - pattern-regex: codesign[^\n]*--verify
+      - pattern-not-regex: codesign[^\n]*(-R|--requirements)</code></pre>
+          </div>
+          <p>See <a href="semgrep.html">Writing Semgrep Rules</a> to add the Authenticode and GPG variants. For dataflow — a download source reaching an exec sink with no verify on the path — reach for <a href="codeql.html">CodeQL</a>.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Verify identity, not existence.</strong> "Is it signed?" is the wrong question — anyone can sign anything. Ask "is it signed by <em>the key I expect</em>?" Pin the publisher: Authenticode thumbprint, macOS Team ID, or GPG key fingerprint.</li>
+            <li><strong>Check the whole chain.</strong> Valid chain to a trusted root, not expired, and <strong>not revoked</strong>. Revocation matters: it is how a stolen signing key gets neutralized. Turn revocation checking on.</li>
+            <li><strong>Verify the bytes you will use.</strong> Read once, verify, then consume the same in-memory bytes — no re-open. Keep the download in a directory only your privileged process can write.</li>
+            <li><strong>Defense in depth.</strong> Add a second, independent check you control: pin an expected SHA-256 delivered over a separate authenticated channel, or require a detached signature over your own manifest. Signing plus a pinned hash survives one layer failing. See <a href="signing.html">Artifact Signing</a> and <a href="desktop-update-privilege.html">Update &amp; Privilege</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"It has a valid signature" is not "it is safe"</div>
+            A valid signature proves origin and integrity — nothing more. Attackers routinely sign malware with <strong>stolen</strong> or <strong>fraudulently obtained</strong> certificates, and a validly signed binary can still carry a <strong>vulnerable</strong> driver or a legitimate-but-abusable tool (the "living off signed binaries" pattern). And a signature protects a file <em>at rest</em>: once loaded, memory-patching, DLL side-loading, and injection are wholly outside its scope. Signing is a trust <em>input</em>, not a safety verdict.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Getting signature verification wrong is catalogued as <a href="https://cwe.mitre.org/data/definitions/347.html" target="_blank" rel="noopener">CWE-347: Improper Verification of Cryptographic Signature</a>. It has no dedicated OWASP Top 10 entry — it lives under the broader integrity-failure theme (OWASP A08:2021, Software and Data Integrity Failures) and matters most on desktop, native, and update paths.</p>
+          <ul>
+            <li><strong>Stolen signing keys are a recurring attacker prize.</strong> In the 2010 <strong>Stuxnet</strong> worm, drivers were signed with certificates stolen from two Taiwanese hardware companies (Realtek and JMicron), letting the malicious drivers load on Windows without warning. Valid signature, malicious code.</li>
+            <li><strong>Signed does not mean audited.</strong> In the 2020 <strong>SolarWinds</strong> compromise, the trojanized Orion update was built and signed through the vendor's own pipeline — so it carried a legitimate signature. Customers verifying only "is this signed by SolarWinds?" had no signal that the code inside was backdoored.</li>
+            <li><strong>Abusable signed binaries are a whole technique.</strong> Attackers reuse legitimately signed Microsoft binaries and vulnerable-but-signed drivers to run code and bypass allow-lists — the "living-off-the-land" and "bring-your-own-vulnerable-driver" patterns. The signature is genuine; that is precisely why the technique works.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>An updater downloads an installer and runs it. It is signed by a valid CA-issued certificate. What is still wrong?</summary>
+            <div class="answer">Two things. First, "signed by a valid cert" is not "signed by <em>our</em> cert" — attackers buy their own valid certificates. You must pin the expected publisher (thumbprint / Team ID / fingerprint). Second, if the app relies on the OS to check the signature on execute, it usually won't — the app must verify explicitly before launching. Validity of the CA chain is necessary but nowhere near sufficient.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why does verifying a file path and then re-opening that path later create a vulnerability?</summary>
+            <div class="answer">It is a TOCTOU race. Between the check (verify the path) and the use (open the path to run it), anything with write access to that location can swap the bytes. The signature you verified no longer describes the bytes you execute. Read the file once into memory, verify those exact bytes, and consume the same buffer — and keep the file somewhere unprivileged code cannot write.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your reviewer says "we don't need revocation checking, the cert is valid." Push back.</summary>
+            <div class="answer">Revocation is the <em>only</em> mechanism that neutralizes a signing key after it is stolen or mis-issued. A revoked certificate still chains to a trusted root and still passes a naive "is the signature valid" check — only a revocation check (CRL/OCSP) rejects it. Disabling revocation means a compromised key keeps working until it expires, which can be years. Turn it on and fail closed.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every execute/load sink for external bytes (<code>Process.Start</code>, <code>LoadLibrary</code>, <code>dlopen</code>, <code>exec*</code>) has a verification step before it.</span></li>
+            <li><span>Verification pins the <em>expected publisher</em> — Authenticode thumbprint, macOS Team ID, or GPG fingerprint — not merely "is it signed".</span></li>
+            <li><span>The certificate chain is checked to a trusted root, not expired, and <strong>revocation checking is enabled</strong> (CRL/OCSP).</span></li>
+            <li><span>macOS paths use a designated requirement (<code>-R</code>) or <code>spctl --assess</code>; notarization is required for distributed apps.</span></li>
+            <li><span>The bytes verified are the bytes used — no verify-path-then-reopen TOCTOU gap; downloads land in a non-attacker-writable location.</span></li>
+            <li><span>A second independent integrity signal (pinned SHA-256 or a detached manifest signature) backs up platform signing.</span></li>
+            <li><span>The design does not treat "validly signed" as "safe" — supply-chain and stolen-key scenarios are considered.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>A signature answers <strong>who published this</strong> and <strong>did it change</strong> — not <strong>is it safe</strong>.</li>
+            <li>The dangerous review shape is <strong>external bytes reaching an execute/load sink with no verification</strong>, or a verify that checks presence instead of <strong>pinned identity</strong>.</li>
+            <li>Sound verification is chain + not-expired + <strong>not-revoked</strong> + <strong>pinned publisher</strong>, on the <strong>exact bytes you consume</strong>.</li>
+            <li>Signing is one trust input. Stolen keys and poisoned build pipelines produce valid signatures — layer a pinned hash or manifest on top.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/347.html" target="_blank" rel="noopener">CWE-347</a> · <a href="https://learn.microsoft.com/windows-hardware/drivers/install/authenticode" target="_blank" rel="noopener">Microsoft Authenticode</a> · <a href="https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution" target="_blank" rel="noopener">Apple Notarization</a> · <a href="https://owasp.org/Top10/A08_2021-Software_and_Data_Integrity_Failures/" target="_blank" rel="noopener">OWASP A08:2021</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

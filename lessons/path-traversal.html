@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Path Traversal, File Upload &amp; LFI/RFI — Sentinel</title>
+  <meta name="description" content="When filenames come from users: directory traversal, unrestricted uploads, and local/remote file inclusion — how to spot them and confine paths to a base directory." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f2545b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="path-traversal">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Path Traversal, File Upload &amp; LFI/RFI</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>A filename is untrusted input too.</strong> The moment a user-supplied string helps build a filesystem path — a download name, an upload target, an include path, a zip entry — the attacker can try to steer it <em>outside</em> the directory you intended. The payoffs are reading <code>/etc/passwd</code> or your app's secrets, overwriting a config or a web shell, and on the worst designs, executing attacker code. The whole defense is one idea done rigorously: resolve the path, then prove it still lives under a base directory you control.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Filesystem paths are relative by convention. The segment <code>..</code> means "go up one directory," and the OS applies it faithfully — it has no idea your web app only meant to serve files from <code>/var/www/uploads</code>. If you paste a user string into a path and hand it to <code>open()</code>, the user gets to add <code>..</code> segments and walk anywhere the process can read.</p>
+          <p>Consider a download endpoint that joins a base directory with a user-supplied name:</p>
+          <div class="code" data-lang="text">
+            <div class="code-bar"><span class="lang">text</span></div>
+            <pre><code>base = "/var/www/files/"
+name = request.query["file"]        # attacker controls this
+path = base + name                  # "/var/www/files/" + name
+open(path).read()</code></pre>
+          </div>
+          <p>Send <code>file=report.pdf</code> and you get the intended file. Send <code>file=../../../../etc/passwd</code> and the path resolves to <code>/etc/passwd</code>: the <code>..</code> sequences climb to the root, then walk back down. Same trick on Windows with <code>..\\</code> reaches <code>C:\\Windows\\win.ini</code>. This is <strong>path traversal</strong> (also "directory traversal" or "dot-dot-slash").</p>
+          <div class="callout note">
+            <div class="callout-title">The trust boundary is the point</div>
+            The bug is not "the filesystem is dangerous." It is that untrusted input (a <strong>source</strong>) reached a file API (a <strong>sink</strong>) without ever being confined to a safe base. Hold that source → sink picture — it is the same lens you used for injection. See <a href="trust-boundaries.html">Trust Boundaries</a>.
+          </div>
+          <p>Three siblings share this DNA:</p>
+          <ul>
+            <li><strong>File upload</strong> (CWE-434): the attacker controls the path <em>and</em> the bytes and extension. Write <code>shell.php</code> into a directory the web server executes, and traversal becomes remote code execution.</li>
+            <li><strong>Local File Inclusion / LFI</strong> (part of CWE-98): a feature like PHP <code>include($page)</code> executes the file it loads. Traversal to an attacker-influenced file runs their code, not just leaks it.</li>
+            <li><strong>Remote File Inclusion / RFI</strong>: when the include target can be a <em>URL</em>, the app fetches and runs remote code outright — closely related to <a href="ssrf.html">SSRF</a>.</li>
+          </ul>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The bug wears different clothes per language, but the tell is constant: <strong>user input joined into a path, then opened, included, or extracted — without confirming the result stays inside a base directory.</strong></p>
+
+          <h3>Python — file download</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">download.py</span><span class="lang">python</span></div>
+              <pre><code>BASE = "/var/www/files"
+
+def download(name):            # name from request
+    path = os.path.join(BASE, name)
+    # os.path.join("/var/www/files", "../../etc/passwd")
+    #   -&gt; "/var/www/files/../../etc/passwd"
+    return open(path, "rb").read()</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">download.py</span><span class="lang">python</span></div>
+              <pre><code>BASE = os.path.realpath("/var/www/files")
+
+def download(name):
+    full = os.path.realpath(os.path.join(BASE, name))
+    # confine: resolved path must stay under BASE
+    if os.path.commonpath([BASE, full]) != BASE:
+        raise PermissionError("outside base")
+    return open(full, "rb").read()</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>os.path.join(BASE, user_input)</code> feeding <code>open()</code> with no check afterward. <code>os.path.join</code> does <em>not</em> stop traversal — a leading <code>/</code> in the second arg even discards <code>BASE</code> entirely. The fix resolves symlinks/<code>..</code> with <code>realpath</code> and asserts the result is still under <code>BASE</code> via <code>commonpath</code>.</div>
+
+          <h3>Node.js — static file server</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">files.js</span><span class="lang">javascript</span></div>
+              <pre><code>const BASE = "/srv/app/public";
+
+app.get("/asset", (req, res) =&gt; {
+  const p = path.join(BASE, req.query.name);
+  // ?name=../../../etc/passwd escapes BASE
+  res.sendFile(p);
+});</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">files.js</span><span class="lang">javascript</span></div>
+              <pre><code>const BASE = path.resolve("/srv/app/public");
+
+app.get("/asset", (req, res) =&gt; {
+  const full = path.resolve(BASE, req.query.name);
+  if (full !== BASE &amp;&amp; !full.startsWith(BASE + path.sep)) {
+    return res.status(400).end();      // outside base
+  }
+  res.sendFile(full);
+});</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>path.join</code>/<code>path.resolve</code> with a request value handed to <code>sendFile</code>, <code>createReadStream</code>, or <code>fs.readFile</code>. The <code>startsWith(BASE + path.sep)</code> guard is load-bearing — bare <code>BASE</code> would let <code>/srv/app/public-evil</code> slip through.</div>
+
+          <h3>Java — zip extraction (Zip Slip)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">Unzip.java</span><span class="lang">java</span></div>
+              <pre><code>while ((e = zip.getNextEntry()) != null) {
+  File out = new File(destDir, e.getName());
+  // a crafted entry name "../../etc/cron.d/x"
+  // writes outside destDir
+  Files.copy(zip, out.toPath());
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">Unzip.java</span><span class="lang">java</span></div>
+              <pre><code>Path base = destDir.toPath().toRealPath();
+while ((e = zip.getNextEntry()) != null) {
+  Path out = base.resolve(e.getName()).normalize();
+  if (!out.startsWith(base)) {
+    throw new IOException("Zip Slip: " + e.getName());
+  }
+  Files.copy(zip, out);
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a loop over archive entries (<code>getNextEntry</code>, <code>TarArchiveEntry</code>) whose <code>getName()</code> feeds <code>new File(dir, name)</code> with no <code>normalize()</code> + <code>startsWith</code> check. Entry names are attacker-controlled content, not filenames you assigned — this is <strong>Zip Slip</strong>, and it also applies to tar, jar, and any archive format.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Path review is a <strong>sink hunt</strong>: enumerate every file/path API, then walk backwards to see whether untrusted data reaches it. See <a href="taint-mapping.html">Taint Mapping</a>.</p>
+
+          <h4>1. Inventory the sinks</h4>
+          <p>Grep for the file and include entry points in your stack, then read each hit for a user-controlled component:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># file opens, sends, path joins, includes, archive extraction
+rg -n "open\(|readFile|sendFile|createReadStream|File\(|Paths?\.get|os\.path\.join|path\.join|include|require|getNextEntry|extractall" \
+  --type-add 'code:*.{py,js,ts,java,go,rb,php}' -tcode</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <p>Most true positives share one of these shapes reaching a sink:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>User input joined into a path</td><td><code>join(BASE, req.name)</code> then <code>open</code></td><td class="diff-advanced">Bug unless confined afterward</td></tr>
+                <tr><td>Resolve + confinement check</td><td><code>realpath</code> then <code>commonpath == BASE</code></td><td class="diff-intro">Safe</td></tr>
+                <tr><td>Archive entry to disk</td><td><code>new File(dir, entry.getName())</code></td><td class="diff-advanced">Zip Slip unless normalized</td></tr>
+                <tr><td>Dynamic include / require</td><td><code>include($_GET['p'])</code></td><td class="diff-advanced">LFI/RFI — avoid entirely</td></tr>
+                <tr><td>Upload path from client name</td><td><code>save(upload.filename)</code></td><td class="diff-core">Never trust client filename</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the pattern as a Semgrep rule</h4>
+          <p>Turn the tell into a rule so it fires on every future PR. This one flags a request-derived value joined into a path and opened, in Python:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">path-traversal.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: python-open-tainted-path
+    languages: [python]
+    severity: ERROR
+    message: &gt;
+      A request-derived value is joined into a filesystem path and
+      opened without confinement. Resolve with realpath() and verify
+      the result stays under a fixed base directory.
+    mode: taint
+    pattern-sources:
+      - pattern: flask.request.$ANY
+    pattern-sinks:
+      - pattern: open(...)
+    pattern-sanitizers:
+      - pattern: os.path.commonpath(...)</code></pre>
+          </div>
+          <p>See <a href="semgrep.html">Writing Semgrep Rules</a> to tune the sources for your framework. Taint mode follows the request value all the way to the sink and treats the <code>commonpath</code> confinement check as a sanitizer, which cuts false positives sharply.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Canonicalize, then confine.</strong> The core pattern: resolve the full path with <code>realpath</code> / <code>path.resolve</code> / <code>toRealPath().normalize()</code> — collapsing <code>..</code> and symlinks — then verify the result is still under your base directory before touching it. This is the fix in almost every case.</li>
+            <li><strong>Prefer an indirect handle over a raw name.</strong> Don't accept filenames at all where you can avoid it. Map an opaque id to a real path server-side: <code>files[id]</code> from a fixed list or database row. The user never names the file, so there is nothing to traverse.</li>
+            <li><strong>Uploads: you own the name and the location.</strong> Generate your own filename (a UUID), store outside the web root, and never execute the directory. Validate content type by sniffing bytes, not by trusting the client's extension. See CWE-434.</li>
+            <li><strong>Kill dynamic includes.</strong> Never build an <code>include</code>/<code>require</code> target from input. Route to a fixed allow-list of modules. Disable remote includes at the engine level (PHP <code>allow_url_include=Off</code>) to shut down RFI.</li>
+            <li><strong>Defense in depth.</strong> Run least-privilege and contain the filesystem (chroot, container, restricted mounts) so a missed sink has a small blast radius. See <a href="security-principles.html">Least Privilege</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">Stripping "../" is not a fix</div>
+            Blocklisting or replacing <code>../</code> is bypassed endlessly: URL-encoding (<code>%2e%2e%2f</code>), double-encoding (<code>%252e</code>), overlong UTF-8, backslashes on Windows, and the classic <code>....//</code> — which becomes <code>../</code> after your one-pass replace strips the inner <code>../</code>. Absolute paths and symlinks dodge the check entirely. <strong>Resolve the real path and compare it to your base</strong>; do not try to sanitize the string by hand.
+          </div>
+          <div class="callout warn">
+            <div class="callout-title">A subtle prefix bug</div>
+            Compare against <code>BASE + separator</code>, not bare <code>BASE</code> — otherwise a sibling like <code>/srv/public-attacker</code> passes a naive <code>startsWith("/srv/public")</code>.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Path traversal is <a href="https://cwe.mitre.org/data/definitions/22.html" target="_blank" rel="noopener">CWE-22</a>; unrestricted upload is <a href="https://cwe.mitre.org/data/definitions/434.html" target="_blank" rel="noopener">CWE-434</a>; PHP-style file inclusion is <a href="https://cwe.mitre.org/data/definitions/98.html" target="_blank" rel="noopener">CWE-98</a>. All three fall under OWASP's <strong>A01:2021 – Broken Access Control</strong>, because reaching a file you were never authorized to touch is fundamentally an access-control failure. See <a href="access-control.html">Access Control</a>.</p>
+          <ul>
+            <li><strong>Zip Slip</strong> (disclosed by Snyk in 2018) was a single traversal pattern in archive-extraction code that affected thousands of projects and libraries across many ecosystems — a reminder that entry names inside archives are attacker-controlled input, not trusted filenames.</li>
+            <li>Path traversal is a <strong>perennial entry on the CWE Top 25</strong> most dangerous software weaknesses, and traversal-to-file-read has repeatedly shown up in critical vulnerabilities in enterprise VPNs, file-transfer appliances, and web servers — often chained with an upload or include to escalate a file read into code execution.</li>
+            <li>A single traversal reaching a config file or private key can expose the credentials for everything else — one missed path sink is often the first link in a larger breach chain.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why does <code>os.path.join(BASE, name)</code> not protect against traversal?</summary>
+            <div class="answer"><code>join</code> only concatenates path segments with a separator — it does not resolve <code>..</code> or confine the result. <code>join("/var/www", "../../etc/passwd")</code> yields <code>/var/www/../../etc/passwd</code>, which the OS resolves to <code>/etc/passwd</code>. Worse, if the second argument is <em>absolute</em> (starts with <code>/</code>), <code>join</code> discards <code>BASE</code> entirely and returns the attacker's path. You must resolve the full path and check it is still under <code>BASE</code>.</div>
+          </details>
+          <details class="quiz">
+            <summary>An extractor strips <code>../</code> from every zip entry name before writing. Is it safe?</summary>
+            <div class="answer">No. A single-pass replace of <code>../</code> is defeated by <code>....//</code> — removing the inner <code>../</code> leaves <code>../</code>. It also misses backslash separators, encoded forms, and absolute entry names. The correct fix is to resolve each entry against the base directory (<code>base.resolve(name).normalize()</code>) and reject any result that does not <code>startsWith(base)</code>.</div>
+          </details>
+          <details class="quiz">
+            <summary>A form lets users upload a profile picture. What must you not trust, and what should you generate yourself?</summary>
+            <div class="answer">Do not trust the client-supplied filename (it can contain <code>../</code> or a dangerous extension) or the declared content type. Generate your own filename (e.g. a UUID), choose the storage directory server-side, keep it outside any executable/web-root path, and validate the file by inspecting its actual bytes. The user should influence the <em>content</em> of one file, never <em>where</em> it lands or whether it can execute.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every file/path sink (<code>open</code>, <code>readFile</code>, <code>sendFile</code>, <code>include</code>, archive <code>getNextEntry</code>) has been inventoried.</span></li>
+            <li><span>Any user-influenced path is resolved (<code>realpath</code>/<code>resolve</code>/<code>normalize</code>) and then confirmed to stay under a fixed base directory before use.</span></li>
+            <li><span>The confinement check compares against <code>BASE + separator</code> (not bare <code>BASE</code>), and the base itself is resolved once.</span></li>
+            <li><span>No path defense relies on stripping or blocklisting <code>../</code> strings.</span></li>
+            <li><span>Archive extraction validates each entry name against the destination base (no Zip Slip).</span></li>
+            <li><span>Uploads use a server-generated filename, store outside the web/executable root, and validate content by sniffing bytes — never the client filename or extension.</span></li>
+            <li><span>No <code>include</code>/<code>require</code> target is built from input; remote includes are disabled at the engine level.</span></li>
+            <li><span>The process runs least-privilege and is filesystem-contained so a missed sink has a small blast radius.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>A filename is untrusted input: any user string that helps build a path is a potential traversal, upload, or inclusion bug.</li>
+            <li>The universal fix is <strong>canonicalize then confine</strong> — resolve the real path, then prove it stays under a base directory you control.</li>
+            <li><strong>Never sanitize by stripping <code>../</code></strong>; encodings, backslashes, <code>....//</code>, and absolute paths defeat it.</li>
+            <li>Uploads and archive entries are attacker-controlled: generate your own names, check every extracted path, and never execute the write directory.</li>
+            <li>Kill dynamic <code>include</code>/<code>require</code>; prefer opaque ids mapped to paths server-side over accepting raw filenames.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/22.html" target="_blank" rel="noopener">CWE-22</a> · <a href="https://cwe.mitre.org/data/definitions/434.html" target="_blank" rel="noopener">CWE-434</a> · <a href="https://owasp.org/Top10/A01_2021-Broken_Access_Control/" target="_blank" rel="noopener">OWASP A01:2021</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/File_Upload_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP File Upload Cheat Sheet</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Input_Validation_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Input Validation Cheat Sheet</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

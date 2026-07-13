@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Constant-Time Code &amp; Timing Side Channels — Sentinel</title>
+  <meta name="description" content="Why == on a secret is a bug: data-dependent timing leaks and the constant-time patterns that fix them." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23a3e635' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="constant-time">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Constant-Time Code &amp; Timing Side Channels</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>A comparison can leak the secret it is comparing.</strong> When the time your code takes depends on the value of a secret — an HMAC, a token, a password hash — an attacker who can measure that time learns the secret one step at a time, without ever guessing it whole. The vulnerable pattern is ordinary code that looks correct: <code>==</code>, an early <code>return</code>, a branch on a secret byte. The fix is <em>constant-time</em> code: do the same work regardless of the data, and compare secrets with a purpose-built function.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Every side channel is one idea: your program should output only a yes/no answer, but it <em>also</em> emits something unintended — time, power draw, cache state — correlated with the secret. Timing is the easiest to exploit remotely: an attacker needs only a clock and the ability to send requests.</p>
+          <p>The classic sink is a byte-by-byte comparison. Here is how a <code>memcmp</code>-style equality actually runs when it checks a submitted token against the real one:</p>
+          <div class="code" data-lang="text">
+            <div class="code-bar"><span class="lang">text</span></div>
+            <pre><code>real  = A B C D E F ...
+guess = A B X . . . ...     stops at index 2 (mismatch) -&gt; returns fast
+guess = A B C D X . ...     stops at index 4 (mismatch) -&gt; returns slower</code></pre>
+          </div>
+          <p>The comparison returns as soon as it finds a mismatch, so a guess sharing a longer prefix with the real token takes longer to reject. That timing difference is a <strong>data-dependent branch</strong>: control flow depends on secret bytes. An attacker fixes byte 0, tries all 256 values, keeps the reliably-slowest, then moves to byte 1. A secret that would take <code>256^n</code> guesses to brute force falls in about <code>256 &times; n</code> — the search collapses from exponential to linear.</p>
+          <p>Two conditions make it exploitable, and reviewing for both is the job:</p>
+          <ul>
+            <li><strong>The time depends on a secret</strong> — an early return, a branch, a table lookup indexed by a secret, or a variable-length loop over secret data.</li>
+            <li><strong>The attacker can observe the time</strong> — directly (a response latency) or indirectly (an error that fires only after the check, a cache-timing on a shared host). Network jitter adds noise, but averaging thousands of requests recovers sub-microsecond gaps.</li>
+          </ul>
+          <div class="callout note">
+            <div class="callout-title">This is a trust-boundary bug in disguise</div>
+            The attacker never crosses into your data — they stand outside the boundary and <em>infer</em> what is inside by watching a legitimate operation. That is why input validation does not help: the input is well-formed; the leak is in how you process it. See <a href="side-channels.html">Side Channels</a> for the broader family and <a href="reviewing-crypto.html">Reviewing Crypto</a> for where these live.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The tell is always one shape: <strong>a decision whose timing depends on secret data.</strong> Train your eye on <code>==</code> over secrets, early returns inside a check, and loops that stop early.</p>
+
+          <h3>Python — comparing an API token or HMAC</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">auth.py</span><span class="lang">python</span></div>
+              <pre><code>def verify(request_sig, secret, body):
+    expected = hmac.new(secret, body,
+                        hashlib.sha256).hexdigest()
+    # == short-circuits on the first differing char
+    return request_sig == expected</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">auth.py</span><span class="lang">python</span></div>
+              <pre><code>def verify(request_sig, secret, body):
+    expected = hmac.new(secret, body,
+                        hashlib.sha256).hexdigest()
+    # scans every byte; timing independent of content
+    return hmac.compare_digest(request_sig, expected)</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>==</code>, <code>!=</code>, or <code>.equals()</code> where one side is a secret, MAC, or token. <code>hmac.compare_digest</code> and <code>secrets.compare_digest</code> are the constant-time replacements. Any plain equality on a signature is a finding.</div>
+
+          <h3>Node.js — verifying a webhook signature</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">webhook.js</span><span class="lang">javascript</span></div>
+              <pre><code>const expected = crypto.createHmac("sha256", key)
+  .update(body).digest("hex");
+// string === leaks via early-exit comparison
+if (req.headers["x-signature"] === expected) {
+  handle(body);
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">webhook.js</span><span class="lang">javascript</span></div>
+              <pre><code>const expected = crypto.createHmac("sha256", key)
+  .update(body).digest();
+const got = Buffer.from(req.headers["x-signature"] || "", "hex");
+// equal length + constant-time compare
+if (got.length === expected.length &amp;&amp;
+    crypto.timingSafeEqual(got, expected)) {
+  handle(body);
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>===</code> on a signature, or <code>crypto.timingSafeEqual</code> called on two buffers of possibly different length — it <em>throws</em> on a length mismatch, so guard the length first (that guard leaks nothing secret; both sides are attacker-known-size). See <a href="jwt.html">JWT</a>, where signature verification is exactly this comparison.</div>
+
+          <h3>Any language — branching on a secret byte</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">check.c</span><span class="lang">c</span></div>
+              <pre><code>// hand-rolled compare, returns on first mismatch
+int equal(const uint8_t *a, const uint8_t *b, size_t n) {
+    for (size_t i = 0; i &lt; n; i++)
+        if (a[i] != b[i]) return 0;   // early exit = leak
+    return 1;
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">check.c</span><span class="lang">c</span></div>
+              <pre><code>// accumulate differences; always scan all n bytes
+int equal(const uint8_t *a, const uint8_t *b, size_t n) {
+    uint8_t diff = 0;
+    for (size_t i = 0; i &lt; n; i++)
+        diff |= a[i] ^ b[i];          // no branch on data
+    return diff == 0;
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a loop over secret data with an <code>if</code>/<code>return</code>/<code>break</code> inside. The fixed form has <strong>no data-dependent branch</strong>: it XORs every byte, ORs the results, and decides once at the end. Same shape for verifying padding, PINs, or reset tokens.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>This is a <strong>sink hunt</strong> like injection, but the sink is a <em>comparison</em> or a <em>branch</em>, and the "taint" you follow is secrecy: does a secret reach an operation whose timing depends on it?</p>
+
+          <h4>1. Inventory the comparison sinks</h4>
+          <p>Grep for equality on usually-secret values — signatures, MACs, tokens, hashes, keys, OTPs:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># equality/compare near secret-ish identifiers
+rg -n "(==|!=|\.equals\(|memcmp|strcmp)" \
+  --type-add 'code:*.{py,js,ts,java,go,rb,php,c,cpp}' -tcode \
+  | rg -i "sig|hmac|mac|token|secret|digest|hash|otp|nonce|key"</code></pre>
+          </div>
+          <p>For each hit ask: is one side a secret, and does the compare short-circuit? Also grep for the <em>correct</em> functions to confirm they are used: <code>compare_digest</code>, <code>timingSafeEqual</code>, <code>MessageDigest.isEqual</code>, <code>ConstantTimeCompare</code>, <code>hash_equals</code>.</p>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Native equality on a secret</td><td><code>sig == expected</code>, <code>token === real</code></td><td class="diff-advanced">Almost always a bug</td></tr>
+                <tr><td>Constant-time compare</td><td><code>compare_digest(a, b)</code>, <code>timingSafeEqual</code></td><td class="diff-intro">Safe</td></tr>
+                <tr><td>Early return in a secret loop</td><td><code>if a[i] != b[i]: return False</code></td><td class="diff-advanced">Leaks a prefix</td></tr>
+                <tr><td>Branch / table lookup on secret</td><td><code>if key_bit: ...</code>, <code>sbox[secret]</code></td><td class="diff-core">Check carefully</td></tr>
+                <tr><td>Early exit before hashing</td><td>return "no such user" before the password check</td><td class="diff-core">User-enumeration timing</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the pattern as a Semgrep rule</h4>
+          <p>Turn the tell into a rule so a plain compare on a signature fails CI:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">timing-unsafe-compare.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: py-timing-unsafe-secret-compare
+    languages: [python]
+    severity: ERROR
+    message: &gt;
+      Non-constant-time comparison of a secret/MAC. Use
+      hmac.compare_digest() or secrets.compare_digest().
+    patterns:
+      - pattern-either:
+          - pattern: $SIG == $EXPECTED
+          - pattern: $SIG != $EXPECTED
+      - metavariable-regex:
+          metavariable: $EXPECTED
+          regex: (?i).*(sig|hmac|mac|digest|token|secret).*</code></pre>
+          </div>
+          <p>See <a href="semgrep.html">Writing Semgrep Rules</a> to raise precision. The limit: static rules catch the obvious <code>==</code> but cannot prove a compiler did not reintroduce a branch. High-assurance crypto adds <code>dudect</code>-style statistical timing tests and runtime tools like <code>ctgrind</code>.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Use the library's constant-time compare.</strong> Never hand-roll equality on a secret: <code>hmac.compare_digest</code> (Python), <code>crypto.timingSafeEqual</code> (Node), <code>MessageDigest.isEqual</code> (Java), <code>subtle.ConstantTimeCompare</code> (Go), <code>hash_equals</code> (PHP). They scan the full length every time.</li>
+            <li><strong>Make length not leak.</strong> If lengths can differ, hash both sides to a fixed length first, or check length as a separate step that reveals nothing secret. Never let the length check short-circuit the content check.</li>
+            <li><strong>Remove data-dependent branches.</strong> Replace <code>if secret_byte</code> with arithmetic/bitwise selection so both paths run — the key move in PIN checks, padding verification, and low-level crypto.</li>
+            <li><strong>Do equal work on every path.</strong> For login, hash the password <em>even when the user does not exist</em> (against a dummy hash) so response time cannot reveal which accounts are real. See <a href="password-storage.html">Password Storage</a> and <a href="broken-auth.html">Broken Authentication</a>.</li>
+            <li><strong>Defense in depth.</strong> Rate-limiting and jitter <em>raise the cost</em> but do not remove the leak — statistics defeat added noise. Treat them as blast-radius control. See <a href="security-principles.html">Security Principles</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We compare the hashes, so it's safe" — usually still broken</div>
+            Hashing both sides first usefully hides <em>length</em>, but if you then compare the two hashes with <code>==</code>, you are back to a variable-time comparison of secret-derived data. The comparison itself must be constant-time. Likewise, a "random" sleep or fixed delay does not help — the attacker averages it away. The only real fix is code whose timing does not depend on the secret at all.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Timing side channels are catalogued as <a href="https://cwe.mitre.org/data/definitions/208.html" target="_blank" rel="noopener">CWE-208: Observable Timing Discrepancy</a>, with the comparison-specific case under <a href="https://cwe.mitre.org/data/definitions/1254.html" target="_blank" rel="noopener">CWE-1254</a>. There is no dedicated OWASP Top 10 slot; it surfaces under the cryptographic-failure and authentication categories.</p>
+          <ul>
+            <li>The attack is old and proven: Kocher's 1996 paper first extracted private keys from RSA decryption timing, and Brumley &amp; Boneh's 2003 work recovered a key from a networked OpenSSL server — showing remote timing attacks are practical, not theoretical.</li>
+            <li><strong>Lucky Thirteen</strong> (2013) broke TLS by measuring timing differences in CBC-mode padding checks — a textbook data-dependent branch on secret padding bytes.</li>
+            <li>Frameworks shipped constant-time helpers to fix real bugs: Python added <code>hmac.compare_digest</code> in 3.3, Node has <code>crypto.timingSafeEqual</code>, and Django/Rails compare tokens with constant-time functions. If your code predates or ignores those helpers, assume the leak is present.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why can an attacker recover a 32-byte token far faster than <code>256^32</code> guesses?</summary>
+            <div class="answer">A naive comparison returns as soon as bytes differ, so a guess with a longer correct prefix takes slightly longer to reject. The attacker brute-forces one byte at a time — fix the first byte, try all 256 values, keep the reliably-slowest, move on — turning an exponential search (<code>256^32</code>) into a linear one (~<code>256 &times; 32</code>). The leak is the timing of the early exit, not the token itself.</div>
+          </details>
+          <details class="quiz">
+            <summary>You replace <code>==</code> with a hash of each side, then compare the hashes with <code>==</code>. Fixed?</summary>
+            <div class="answer">No. Hashing hides the <em>length</em> of the secret, which is a real improvement, but comparing the two digests with <code>==</code> is still a variable-time, short-circuiting comparison of secret-derived bytes. You must compare with a constant-time function (<code>compare_digest</code>, <code>timingSafeEqual</code>). Constant-time is a property of the comparison, not of what you feed it.</div>
+          </details>
+          <details class="quiz">
+            <summary>A login endpoint returns "no such user" instantly but takes 200 ms when the user exists (it hashes the password). What's the leak, and the fix?</summary>
+            <div class="answer">It leaks which usernames are valid — an attacker enumerates accounts by response time alone, no password needed. Fix: always do the same work. When the user does not exist, still run a password hash against a fixed dummy value so both branches take the same time, then fail uniformly.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every comparison involving a signature, MAC, token, hash, key, or OTP uses a constant-time function, not <code>==</code>/<code>!=</code>/<code>.equals()</code>/<code>memcmp</code>.</span></li>
+            <li><span>No loop over secret data contains a data-dependent <code>if</code>, <code>return</code>, or <code>break</code> that exits early.</span></li>
+            <li><span>Constant-time compares that reject on length mismatch (e.g. <code>timingSafeEqual</code>) have a safe length guard, or both sides are hashed to a fixed length first.</span></li>
+            <li><span>Authentication does equal work whether or not the account exists (dummy-hash path) so response time cannot enumerate users.</span></li>
+            <li><span>No table lookup or array index is computed directly from a secret value in security-critical code.</span></li>
+            <li><span>Rate-limiting and jitter are treated as cost-raising defense in depth, not as the fix for a timing leak.</span></li>
+            <li><span>A CI rule (Semgrep or equivalent) fails the build on plain equality against secret-named values.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>A timing side channel exists when <strong>execution time depends on a secret</strong> and an attacker can measure it — the input is valid, so validation cannot help.</li>
+            <li>The universal tell is a <strong>short-circuiting comparison or early return on secret data</strong>; the fix is a <strong>constant-time comparison</strong> from your stdlib.</li>
+            <li>Constant-time is a property of the <strong>operation</strong>: do the same work for every input, with no data-dependent branch or lookup.</li>
+            <li>Network noise does not save you — averaging recovers sub-microsecond gaps. Jitter and rate limits raise cost, not remove the leak.</li>
+            <li>Encode the compare-on-secret pattern as a <strong>Semgrep rule</strong> so it cannot silently return.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/208.html" target="_blank" rel="noopener">CWE-208</a> · <a href="https://cwe.mitre.org/data/definitions/1254.html" target="_blank" rel="noopener">CWE-1254</a> · <a href="https://codahale.com/a-lesson-in-timing-attacks/" target="_blank" rel="noopener">Coda Hale — A Lesson in Timing Attacks</a> · <a href="https://bearssl.org/constanttime.html" target="_blank" rel="noopener">BearSSL — Constant-Time Crypto</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

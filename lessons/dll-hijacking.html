@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DLL/Dylib Hijacking &amp; Insecure Load Paths — Sentinel</title>
+  <meta name="description" content="When a program loads a library by name, whoever controls the search path controls the code — how search-order hijacking works, how to spot it, and how to harden loading." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23818cf8' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="dll-hijacking">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>DLL/Dylib Hijacking &amp; Insecure Load Paths</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>A program that loads a library <em>by name</em> is trusting whatever the operating system finds first.</strong> If an attacker can drop a file named the same thing into a directory the loader searches earlier — the app's own folder, the current working directory, a writable <code>PATH</code> entry — their code runs inside your process, with your privileges. This is not a memory bug and not a network bug. It is a <em>trust-boundary</em> bug hiding in the loader's search order, and the fix is to name libraries precisely and lock down the directories they load from.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>When your code says "load the library <code>foo</code>," it almost never gives the operating system a full path. It gives a bare name and lets the loader go find a matching file. To do that, the loader walks an ordered list of directories and takes the <strong>first match</strong>. That ordered walk is the search path, and it is the whole vulnerability: if an attacker can place a file earlier in the walk than the real one, the loader binds to the attacker's file and executes its initialization code inside your process.</p>
+          <p>Every platform has its own search order. You must know the one for your target:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Platform</th><th>Loaded by</th><th>Search order (simplified)</th></tr></thead>
+              <tbody>
+                <tr><td>Windows</td><td><code>LoadLibrary("foo.dll")</code></td><td>App directory → system dirs → current directory → <code>PATH</code></td></tr>
+                <tr><td>Linux</td><td><code>dlopen("libfoo.so")</code></td><td><code>RPATH</code> → <code>LD_LIBRARY_PATH</code> → <code>RUNPATH</code> → <code>ld.so</code> cache → default dirs</td></tr>
+                <tr><td>macOS</td><td><code>dlopen</code> / <code>@rpath</code></td><td><code>DYLD_*</code> env vars → embedded <code>@rpath</code> list → default dirs</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>Notice how many of those entries are attacker-influenceable. The <em>current working directory</em> can be set by whoever launches the app or by a double-clicked document. <code>PATH</code>, <code>LD_LIBRARY_PATH</code>, and <code>DYLD_*</code> are environment variables. The application's own directory is writable by any user if the installer set loose permissions. Each of those is a place to <strong>plant</strong> a malicious library.</p>
+          <p>The minimal attack looks like this. An app in <code>C:\Program Files\Acme\</code> calls <code>LoadLibrary("version.dll")</code> without a path. The real <code>version.dll</code> lives in <code>C:\Windows\System32</code>, but on older search behavior — or when the app's own directory is writable — a planted <code>C:\Program Files\Acme\version.dll</code> is found first. Its <code>DllMain</code> runs the instant it loads, before the app does anything else.</p>
+          <div class="callout note">
+            <div class="callout-title">The trust boundary is the search path</div>
+            The bug is not "loading libraries is dangerous." It is that a <strong>name</strong> supplied in code gets resolved against a directory list that <strong>untrusted parties can influence</strong>. The name is the source; the loader's resolution is the sink; the writable directory is the crossing point. Hold that picture — it is the same source→sink lens as injection, just with the filesystem as the interpreter. See <a href="trust-boundaries.html">Trust Boundaries</a> and <a href="path-traversal.html">Path Traversal</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The bug shows up two ways: at <strong>build time</strong> (how a binary records where to find its dependencies) and at <strong>run time</strong> (how code asks for a library by name). Train your eye on both shapes.</p>
+
+          <h3>Windows: loading by name vs. by full path</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">plugin.c</span><span class="lang">c</span></div>
+              <pre><code>// Bare name — the loader searches, and the app
+// directory / CWD / PATH are all in the walk.
+HMODULE h = LoadLibraryW(L"analytics.dll");
+
+// Just as bad: relative path resolved against CWD
+HMODULE h2 = LoadLibraryW(L".\\plugins\\codec.dll");</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">plugin.c</span><span class="lang">c</span></div>
+              <pre><code>// Opt every load into the safe search order first,
+// then load by an absolute path under a trusted dir.
+SetDefaultDllDirectories(
+    LOAD_LIBRARY_SEARCH_SYSTEM32 |
+    LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
+
+wchar_t path[MAX_PATH];
+GetModuleFileNameW(NULL, path, MAX_PATH);   // exe dir
+PathRemoveFileSpecW(path);
+PathAppendW(path, L"analytics.dll");
+HMODULE h = LoadLibraryExW(path, NULL,
+    LOAD_LIBRARY_SEARCH_SYSTEM32 |
+    LOAD_LIBRARY_SEARCH_APPLICATION_DIR);</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>LoadLibrary</code>/<code>LoadLibraryEx</code> with a bare filename or a relative path, and no <code>SetDefaultDllDirectories</code> / <code>LOAD_LIBRARY_SEARCH_*</code> flags anywhere near startup. A leading <code>.\</code> or a plain <code>"name.dll"</code> is the five-second red flag. Also grep the build for a missing <code>/DEPENDENTLOADFLAG</code> and for delay-loaded DLLs, which resolve lazily under the same rules.</div>
+
+          <h3>Linux / macOS: build-time RPATH and env trust</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">CMakeLists.txt</span><span class="lang">cmake</span></div>
+              <pre><code># Relative rpath — resolved against the CWD, not the binary
+set_target_properties(app PROPERTIES
+  BUILD_RPATH   "./lib:../vendor/lib"
+  INSTALL_RPATH "lib")
+
+# and at runtime, code trusts the environment:
+#   LD_LIBRARY_PATH=/tmp/evil ./app
+dlopen("libcodec.so", RTLD_NOW);   # bare soname</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">CMakeLists.txt</span><span class="lang">cmake</span></div>
+              <pre><code># Anchor rpath to the binary's own location with $ORIGIN.
+# Use RUNPATH (--enable-new-dtags) so it can't override
+# a hard-coded child dependency unexpectedly.
+set_target_properties(app PROPERTIES
+  INSTALL_RPATH "$ORIGIN/../lib"
+  INSTALL_RPATH_USE_LINK_PATH OFF)
+target_link_options(app PRIVATE
+  "-Wl,--enable-new-dtags,-z,origin")
+
+# Load by an absolute path derived from the binary:
+dlopen("/opt/acme/lib/libcodec.so", RTLD_NOW);</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> an <code>RPATH</code>/<code>RUNPATH</code> that is <em>relative</em> or contains a world-writable dir; a bare soname in <code>dlopen</code>; and any code path that reads and re-exports <code>LD_LIBRARY_PATH</code>/<code>DYLD_*</code>. Inspect the shipped binary with <code>readelf -d app | grep -E 'RPATH|RUNPATH'</code> — a non-<code>$ORIGIN</code> relative entry is the finding. Note: on modern macOS/Linux the loader ignores <code>DYLD_*</code>/<code>LD_*</code> for setuid binaries, but normal user apps still honor them.</div>
+
+          <h3>Electron / Node: native modules and the app directory</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">native.js</span><span class="lang">javascript</span></div>
+              <pre><code>// Loads whatever ./build finds; ships in a
+// user-writable install (per-user, no elevation).
+const addon = require("./build/Release/scanner.node");
+
+// Windows: a planted DLL next to the .exe wins if the
+// app dir is writable and loaded before hardening.
+process.env.PATH = userSuppliedDir + ";" + process.env.PATH;</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">native.js</span><span class="lang">javascript</span></div>
+              <pre><code>const path = require("node:path");
+// Absolute path pinned to the app resources dir…
+const p = path.join(process.resourcesPath,
+                    "addons", "scanner.node");
+const addon = require(p);
+
+// …and never fold attacker-controlled dirs into PATH.
+// Install to a location only admins can write.</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>require</code> of a <code>.node</code> addon by relative path in an app that installs per-user (writable install dir), plus any code that prepends caller-supplied directories to <code>PATH</code>. Electron apps are a prime target because they load many native modules and are often installed to a writable per-user folder. See <a href="electron-security.html">Electron Security</a>.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>This is a <strong>sink hunt</strong> with two halves: the code that <em>asks</em> for a library, and the packaging/permissions that decide <em>where</em> it can be planted. Review both — a safe call in an insecure directory is still exploitable.</p>
+
+          <h4>1. Inventory the load sinks</h4>
+          <p>Grep for every dynamic-loading entry point and the env vars that steer them:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># dynamic library loads + search-path env influence
+rg -n "LoadLibrary(Ex)?[AW]?\(|dlopen\(|LoadPackagedLibrary|AddDllDirectory|SetDllDirectory|LD_LIBRARY_PATH|DYLD_|\.node['\"]|ctypes\.(CDLL|WinDLL)|System\.load(Library)?" \
+  --type-add 'nat:*.{c,cc,cpp,h,cs,js,ts,py,java,go,rs}' -tnat</code></pre>
+          </div>
+          <p>For every hit, ask: is the argument a <strong>bare name or relative path</strong>? Is there a <code>SetDefaultDllDirectories</code> / <code>LOAD_LIBRARY_SEARCH_*</code> hardening call before it? And where does the file actually get installed?</p>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Bare name to loader</td><td><code>LoadLibrary("x.dll")</code>, <code>dlopen("libx.so")</code></td><td class="diff-advanced">Hijackable if any search dir is writable</td></tr>
+                <tr><td>Relative path</td><td><code>.\\plugins\\x.dll</code>, <code>./build/x.node</code></td><td class="diff-advanced">Resolved against CWD — usually a bug</td></tr>
+                <tr><td>Absolute path under trusted dir</td><td><code>C:\\Program Files\\App\\x.dll</code></td><td class="diff-intro">Safe if that dir is admin-only</td></tr>
+                <tr><td>Relative RPATH/RUNPATH</td><td><code>RPATH=lib</code> or <code>./lib</code></td><td class="diff-advanced">Planting via CWD</td></tr>
+                <tr><td>Hardened absolute + flags</td><td><code>$ORIGIN/../lib</code>, <code>LOAD_LIBRARY_SEARCH_SYSTEM32</code></td><td class="diff-intro">Good</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode it as a Semgrep rule</h4>
+          <p>Catch the bare-name Windows load so it fires on every future PR:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">insecure-loadlibrary.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: insecure-loadlibrary-bare-name
+    languages: [c, cpp]
+    severity: ERROR
+    message: &gt;
+      LoadLibrary called with a bare or relative name. The loader
+      search order includes attacker-influenceable directories.
+      Load by an absolute path and call SetDefaultDllDirectories
+      / use LOAD_LIBRARY_SEARCH_* flags.
+    patterns:
+      - pattern-either:
+          - pattern: LoadLibraryW(L"...")
+          - pattern: LoadLibraryA("...")
+          - pattern: LoadLibraryExW(L"...", ...)
+      - metavariable-regex:
+          metavariable: $NAME
+          regex: '^(?![A-Za-z]:\\|\\\\).*'   # not an absolute path</code></pre>
+          </div>
+          <p>Pair static rules with a shipped-binary check: on Windows run Microsoft's <strong>Process Monitor</strong> and filter for <code>CreateFile</code> results of <code>NAME NOT FOUND</code> on <code>*.dll</code> in the app directory — each one is a load the app expected to fail, i.e. a plantable slot. On ELF binaries, <code>readelf -d</code> plus <code>ldd</code> reveals relative RPATHs and unresolved sonames. See <a href="semgrep.html">Writing Semgrep Rules</a>.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Name libraries precisely.</strong> Load by a full, absolute path derived from a trusted anchor — the executable's own directory (<code>GetModuleFileName</code>, <code>$ORIGIN</code>, <code>process.resourcesPath</code>), never the CWD and never a bare name.</li>
+            <li><strong>Constrain the loader.</strong> On Windows call <code>SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR)</code> at startup and pass <code>LOAD_LIBRARY_SEARCH_*</code> flags to each <code>LoadLibraryEx</code>. This removes the CWD and <code>PATH</code> from the walk entirely.</li>
+            <li><strong>Anchor RPATH to <code>$ORIGIN</code>.</strong> Build with <code>-Wl,-z,origin</code> and an <code>$ORIGIN</code>-relative RUNPATH so dependencies resolve next to the binary, not against the CWD or the environment.</li>
+            <li><strong>Lock down the directories.</strong> Install to a location only administrators can write (<code>C:\Program Files\…</code>, <code>/opt/…</code>). Search-order hardening is moot if the trusted directory itself is world-writable — that is the crossing point. See <a href="security-principles.html">Least Privilege</a>.</li>
+            <li><strong>Verify what you load.</strong> Code-sign your binaries and, for high-value loads, check the signature/publisher before or as you load. This raises the bar even if a plant slips through. Watch dependency swaps too — a hijack is a local cousin of <a href="dependency-confusion.html">Dependency Confusion</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We removed the current directory from PATH" is not the fix</div>
+            The CWD is only one of several plantable slots. Scrubbing it (or setting <code>SetDllDirectory("")</code>) does nothing about a writable <em>application</em> directory, a relative <code>RPATH</code>, an attacker-controlled <code>LD_LIBRARY_PATH</code>, or a delay-loaded DLL that resolves later under default rules. Likewise, blocklisting specific known-abused DLL names is whack-a-mole. The durable fix is: <strong>absolute paths + a constrained loader + admin-only directories</strong>, applied together.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Search-order hijacking is catalogued as <a href="https://cwe.mitre.org/data/definitions/427.html" target="_blank" rel="noopener">CWE-427: Uncontrolled Search Path Element</a> (with close relatives <a href="https://cwe.mitre.org/data/definitions/426.html" target="_blank" rel="noopener">CWE-426: Untrusted Search Path</a> and <a href="https://cwe.mitre.org/data/definitions/114.html" target="_blank" rel="noopener">CWE-114: Process Control</a>). It has no dedicated OWASP Top 10 category — it is a native-application weakness rather than a web one — but it maps loosely to A08:2021 (Software and Data Integrity Failures), since it is fundamentally about loading untrusted code.</p>
+          <ul>
+            <li><strong>Prevalence over precision.</strong> DLL hijacking is one of the most common findings in Windows desktop-app audits. The pattern is systemic: MITRE ATT&amp;CK tracks it as technique <strong>T1574.001 (DLL Search Order Hijacking)</strong> and <strong>T1574.002 (DLL Side-Loading)</strong>, both used widely by real-world malware to gain persistence and to run inside trusted, signed processes.</li>
+            <li><strong>"Binary planting" in installers.</strong> A long-running class of issues affects installers and updaters that run from a browser's <em>Downloads</em> folder: the setup <code>.exe</code> loads a helper DLL by bare name, the attacker drops a matching DLL into Downloads first, and it executes with the installer's privileges. This is why reputable installers now harden their DLL search path explicitly.</li>
+            <li><strong>Side-loading against signed apps.</strong> Because the planted DLL runs inside the target's already-signed process, hijacking is a favored way to bypass application allow-listing and reputation checks — the malicious code inherits the host binary's trust.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why does loading by an absolute path stop a hijack that scrubbing the CWD from the search order does not?</summary>
+            <div class="answer">An absolute path removes the <em>search</em> entirely — the loader opens exactly that file and nothing earlier can win. Scrubbing the CWD only closes one of several plantable slots; the app directory, a relative RPATH, <code>PATH</code>/<code>LD_LIBRARY_PATH</code>, and delay-loaded imports are all still resolved by name. You have to eliminate the ambiguity, not shuffle it.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your app loads all its DLLs by absolute path from <code>C:\Program Files\Acme\</code>. A pentester still plants a DLL and gets code execution. How?</summary>
+            <div class="answer">The install directory itself was world-writable — the installer set loose ACLs, or the app was installed per-user under a writable path. Absolute-path loading is only as strong as the permissions on the directory it points at. The crossing point is the writable directory; fix the ACLs (admin-only) as well as the code.</div>
+          </details>
+          <details class="quiz">
+            <summary>On Linux, is an <code>RPATH</code> of <code>lib</code> (relative) safe because it's baked into the binary?</summary>
+            <div class="answer">No. A relative RPATH is resolved against the <em>current working directory</em> at launch, not the binary's location. Run the program from a directory an attacker controls and <code>./lib/libfoo.so</code> can be their file. Use <code>$ORIGIN</code>-relative RPATH so it anchors to the binary, and build with <code>-z origin</code>.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why is a hijacked DLL especially valuable to an attacker even when your app is code-signed?</summary>
+            <div class="answer">The planted library loads <em>inside</em> your already-signed, trusted process, so it inherits that process's identity and reputation. Application allow-listing and reputation-based defenses see the trusted host binary, not the attacker's code. Signing the host does not verify the things it loads — you must verify dependencies too.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every <code>LoadLibrary</code>/<code>dlopen</code>/<code>require(.node)</code>/<code>System.load</code> sink is inventoried and its argument checked.</span></li>
+            <li><span>No library is loaded by a bare name or relative path; every load uses an absolute path anchored to the executable, not the CWD.</span></li>
+            <li><span>Windows startup calls <code>SetDefaultDllDirectories</code> and loads use <code>LOAD_LIBRARY_SEARCH_*</code> flags (CWD and <code>PATH</code> removed from the walk).</span></li>
+            <li><span>Shipped ELF/Mach-O binaries have <code>$ORIGIN</code>-relative RUNPATH only — no relative or world-writable RPATH (<code>readelf -d</code> checked).</span></li>
+            <li><span>No code reads and re-trusts <code>LD_LIBRARY_PATH</code>, <code>DYLD_*</code>, or prepends caller-supplied directories to <code>PATH</code>.</span></li>
+            <li><span>The install directory and all library folders are writable only by administrators (ACLs verified, not per-user writable).</span></li>
+            <li><span>Delay-loaded and lazily-resolved imports were checked — they load later under default search rules.</span></li>
+            <li><span>Binaries are code-signed and high-value loads verify the publisher/signature.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Loading a library <strong>by name</strong> hands control to the loader's search order — and much of that order is attacker-influenceable (CWD, <code>PATH</code>, env vars, writable app dirs).</li>
+            <li>The universal tell in review is a <strong>bare or relative library name</strong> reaching a load sink with no search-path hardening nearby.</li>
+            <li>The fix is <strong>absolute paths anchored to the binary</strong> + a <strong>constrained loader</strong> (<code>SetDefaultDllDirectories</code>, <code>$ORIGIN</code> RPATH) + <strong>admin-only directories</strong> — all three together.</li>
+            <li>A planted library runs <em>inside</em> your trusted, signed process, so signing the host is not enough; verify what you load and lock down where it lives.</li>
+            <li>Review the packaging, not just the code: a safe load call from a world-writable directory is still exploitable.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/427.html" target="_blank" rel="noopener">CWE-427</a> · <a href="https://cwe.mitre.org/data/definitions/426.html" target="_blank" rel="noopener">CWE-426</a> · <a href="https://learn.microsoft.com/en-us/windows/win32/dlls/dynamic-link-library-search-order" target="_blank" rel="noopener">Microsoft: DLL Search Order</a> · <a href="https://learn.microsoft.com/en-us/windows/win32/dlls/dynamic-link-library-security" target="_blank" rel="noopener">Microsoft: DLL Security</a> · <a href="https://attack.mitre.org/techniques/T1574/001/" target="_blank" rel="noopener">MITRE ATT&amp;CK T1574.001</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

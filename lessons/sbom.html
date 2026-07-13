@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SBOM: SPDX &amp; CycloneDX — Sentinel</title>
+  <meta name="description" content="A bill of materials for software: what is inside a build, in a format tools and auditors can act on." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f59e0b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="sbom">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>SBOM: SPDX &amp; CycloneDX</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>You cannot patch what you cannot see.</strong> A Software Bill of Materials (SBOM) is a machine-readable inventory of every component inside a build — direct and transitive dependencies, their versions, and their licenses. When the next Log4Shell drops, the difference between "we're patched in an hour" and "we spent three days grepping build servers" is whether you generated an SBOM at build time. It is not security by itself; it is the map that makes every other supply-chain control possible.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>A modern application is mostly other people's code. Your <code>package.json</code> or <code>go.mod</code> lists a handful of direct dependencies, but each of those pulls in its own dependencies, which pull in more. The real shipped artifact often contains hundreds of packages you never chose directly — the <em>transitive</em> closure. An SBOM is the flattened, complete list of that closure, captured as data.</p>
+          <p>Each component in an SBOM carries a few load-bearing fields:</p>
+          <ul>
+            <li><strong>Identity</strong> — a name and version, ideally a <a href="https://github.com/package-url/purl-spec" target="_blank" rel="noopener">Package URL (purl)</a> like <code>pkg:npm/lodash@4.17.21</code> that names the ecosystem unambiguously.</li>
+            <li><strong>Provenance</strong> — where it came from (registry, git URL), and often a cryptographic hash of the exact bytes.</li>
+            <li><strong>License</strong> — an <a href="https://spdx.org/licenses/" target="_blank" rel="noopener">SPDX license identifier</a> such as <code>MIT</code> or <code>GPL-3.0-only</code>.</li>
+            <li><strong>Relationships</strong> — what depends on what, so a scanner can tell a direct dependency from a deeply buried transitive one.</li>
+          </ul>
+          <p>Two standards dominate. <strong>SPDX</strong> (ISO/IEC 5962, stewarded by the Linux Foundation) grew out of license compliance and is strong on provenance and legal metadata. <strong>CycloneDX</strong> (an OWASP project) grew out of security use cases and is strong on vulnerability workflows, including <abbr title="Vulnerability Exploitability eXchange">VEX</abbr>. Both can describe the same components; they are different serializations of the same idea.</p>
+          <div class="callout note">
+            <div class="callout-title">SBOM is data, not a document</div>
+            The point of an SBOM is that a <em>tool</em> can consume it — a scanner cross-references it against a vulnerability database, an auditor checks licenses, a policy engine blocks a banned package. A PDF list of libraries no one can query is not an SBOM in any useful sense. Think JSON, keyed on purls, produced automatically by the build.
+          </div>
+          <p>SBOMs relate directly to <a href="sca.html">Software Composition Analysis</a> (the scanning) and to <a href="slsa-attestation.html">build provenance</a> (proving <em>how</em> the artifact was produced). The SBOM answers "what is inside"; provenance answers "who built it and how."</p>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>An SBOM has no "SQL string" to spot. The weaknesses live in your build and consumption pipeline: not generating one, generating an <em>incomplete</em> one, and generating one that nobody acts on. Train your eye on the pipeline.</p>
+
+          <h3>1. Ship blind vs. generate at build time</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">release.yml</span><span class="lang">yaml</span></div>
+              <pre><code>jobs:
+  release:
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t app:${{ github.sha }} .
+      - run: docker push app:${{ github.sha }}
+      # ships an opaque image — no record of what is inside</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">release.yml</span><span class="lang">yaml</span></div>
+              <pre><code>jobs:
+  release:
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t app:${{ github.sha }} .
+      - name: Generate SBOM from the built image
+        run: syft app:${{ github.sha }} -o cyclonedx-json=sbom.json
+      - run: docker push app:${{ github.sha }}
+      - uses: actions/upload-artifact@v4
+        with: { name: sbom, path: sbom.json }</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a build/release pipeline that produces an artifact but never runs an SBOM generator (<code>syft</code>, <code>cdxgen</code>, <code>docker sbom</code>). Scan the built image, not the source tree — you want what actually shipped, including base-image OS packages.</div>
+
+          <h3>2. Incomplete SBOM: direct deps only vs. full transitive closure</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">make-sbom.sh</span><span class="lang">bash</span></div>
+              <pre><code># Hand-rolled "SBOM" from the manifest only.
+# Misses every transitive dependency — where most CVEs live.
+jq '.dependencies | keys' package.json &gt; sbom.txt
+
+# No lockfile present, so a scan resolves nothing:
+cdxgen -o sbom.json     # run before `npm ci` → empty component list</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">make-sbom.sh</span><span class="lang">bash</span></div>
+              <pre><code>npm ci                  # resolve the full tree into package-lock.json
+# cdxgen reads the lockfile → complete transitive closure with purls
+cdxgen -t javascript -o sbom.json --spec-version 1.6
+
+# sanity-check: a real app has far more than its direct deps
+test "$(jq '.components | length' sbom.json)" -gt 20</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> an SBOM built from <code>package.json</code>/<code>requirements.txt</code> instead of the resolved lockfile (<code>package-lock.json</code>, <code>poetry.lock</code>, <code>go.sum</code>), or generated before dependencies are installed. Eyeball the component count — if it roughly equals your direct-dependency count, the transitive layer is missing and the SBOM is lying to you.</div>
+
+          <h3>3. Generated but ignored vs. gated in CI</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">ci.yml</span><span class="lang">yaml</span></div>
+              <pre><code>- run: syft dir:. -o spdx-json=sbom.json
+- uses: actions/upload-artifact@v4
+  with: { name: sbom, path: sbom.json }
+# SBOM is archived and never looked at again</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">ci.yml</span><span class="lang">yaml</span></div>
+              <pre><code>- run: syft dir:. -o spdx-json=sbom.json
+- name: Scan the SBOM and fail on high severity
+  run: grype sbom:sbom.json --fail-on high
+- name: Enforce license policy
+  run: grype sbom:sbom.json -o json | jq -e '...'  # block GPL, etc.</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> the SBOM is uploaded as an artifact but no later step <em>reads</em> it. An SBOM with no consumer is compliance theater. A generated SBOM should feed a scan and a policy gate in the same pipeline.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Reviewing SBOM posture is a pipeline review, not a code review. You are checking three things: is an SBOM produced, is it <em>complete and accurate</em>, and does anything consume it.</p>
+
+          <h4>1. Inventory the pipeline</h4>
+          <p>Grep CI configs and build scripts for SBOM generators and their absence:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># Is anything generating an SBOM at all?
+rg -n "syft|cdxgen|cyclonedx|spdx|docker sbom|bom\.json|sbom\.(json|xml|spdx)" \
+  --glob '.github/**' --glob '**/*.yml' --glob '**/*.sh' --glob 'Dockerfile*'</code></pre>
+          </div>
+          <p>No hits at all is the strongest finding: the build ships blind. Hits with no downstream <code>grype</code>/<code>trivy</code>/policy step is the next-strongest.</p>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Why it's a problem</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>No SBOM step in release pipeline</td><td>No inventory when a CVE lands</td><td class="diff-advanced">Blind — fix first</td></tr>
+                <tr><td>SBOM from manifest, not lockfile</td><td>Transitive deps missing</td><td class="diff-advanced">Inaccurate — worse than none (false confidence)</td></tr>
+                <tr><td>SBOM of source tree, image shipped</td><td>Base-image OS packages absent</td><td class="diff-core">Scan the artifact instead</td></tr>
+                <tr><td>SBOM generated but never scanned</td><td>Data with no consumer</td><td class="diff-core">Wire in a gate</td></tr>
+                <tr><td>SBOM not signed / not attached to artifact</td><td>Can't trust or find it later</td><td class="diff-core">Attest &amp; attach</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Validate an SBOM you were handed</h4>
+          <p>When a vendor or upstream ships you an SBOM, verify it is well-formed and non-empty before trusting it. Validate against the CycloneDX schema and check the component count:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">validate-sbom.sh</span><span class="lang">bash</span></div>
+            <pre><code># Schema-validate a CycloneDX doc and assert it actually has components
+cyclonedx validate --input-file sbom.json --fail-on-errors
+
+count=$(jq '.components | length' sbom.json)
+echo "components: $count"
+[ "$count" -gt 0 ] || { echo "empty SBOM — reject"; exit 1; }
+
+# Every component should carry a purl (unambiguous identity)
+jq -e '[.components[] | select(.purl == null)] | length == 0' sbom.json \
+  || echo "WARN: components without purls cannot be reliably scanned"</code></pre>
+          </div>
+          <p>Then feed it to a scanner: <code>grype sbom:sbom.json</code> or <code>trivy sbom sbom.json</code> cross-references the purls against vulnerability databases. See <a href="sca.html">Software Composition Analysis</a> for the scanning side.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Generate at build time, from the built artifact.</strong> Run <code>syft &lt;image&gt;</code> or <code>cdxgen</code> against the same artifact you ship, after dependencies are resolved. This captures the real transitive closure plus base-image packages — not an idealized manifest.</li>
+            <li><strong>Pick one primary format, emit both if cheap.</strong> Use CycloneDX for security workflows or SPDX for license/compliance; most tools emit either. Consistency matters more than the choice.</li>
+            <li><strong>Attach and sign it.</strong> Bind the SBOM to the artifact — attach it as an OCI referrer or a signed <a href="slsa-attestation.html">attestation</a> with <code>cosign attest</code> — so consumers can find the <em>right</em> SBOM and trust it hasn't been swapped. See <a href="signing.html">Artifact Signing</a>.</li>
+            <li><strong>Consume it in the same pipeline.</strong> Scan the SBOM and gate on severity and license policy. An SBOM that no step reads adds no security.</li>
+            <li><strong>Use VEX to cut noise.</strong> A Vulnerability Exploitability eXchange document lets you assert "CVE-X is present but <em>not exploitable</em> here" so scanners stop paging you about unreachable code — without deleting the component from the inventory.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We have an SBOM" is not "we are secure"</div>
+            The most common broken fix is treating SBOM generation as the finish line. An SBOM built from a manifest (not a lockfile), taken of the source tree instead of the shipped image, or generated once and never regenerated is <em>worse</em> than none: it manufactures false confidence. An SBOM is only as good as it is complete, current, and connected to a scanner. Regenerate it on every build, because every dependency bump changes the answer.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>SBOMs have no dedicated CWE — they are a control, not a vulnerability class. The weakness they address is <strong>not knowing your own inventory</strong>, which maps to <a href="https://cwe.mitre.org/data/definitions/1104.html" target="_blank" rel="noopener">CWE-1104: Use of Unmaintained Third Party Components</a> and OWASP's <strong>A06:2021 – Vulnerable and Outdated Components</strong>. The whole point of an SBOM is to make A06 tractable at scale.</p>
+          <ul>
+            <li><strong>Log4Shell (CVE-2021-44228, Dec 2021)</strong> is the canonical case. The critical bug was in Log4j, a Java logging library buried transitively inside countless apps. Organizations that had SBOMs could query "where do we use log4j-core &lt; 2.15?" in minutes; everyone else spent days manually scanning build servers. This incident is widely credited with turning SBOMs from a niche idea into a mainstream requirement.</li>
+            <li><strong>US Executive Order 14028 (May 2021)</strong> directed federal software suppliers to provide SBOMs, and the NTIA published "minimum elements" (supplier, component name, version, unique identifiers, dependency relationships, author, timestamp). This moved SBOMs from optional to contractual for a large slice of the industry.</li>
+            <li><strong>The xz-utils backdoor (CVE-2024-3094, 2024)</strong> showed the limits: a malicious maintainer shipped a backdoor in a legitimate, widely-trusted package. An SBOM would have told you the compromised version was present — necessary for response — but could not have flagged it as malicious on its own. SBOM plus provenance (<a href="slsa-attestation.html">SLSA</a>) plus scanning is the layered answer.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why is an SBOM generated from <code>package.json</code> worse than useless during an incident?</summary>
+            <div class="answer">Because most vulnerabilities live in <em>transitive</em> dependencies — packages your direct dependencies pulled in, which never appear in <code>package.json</code>. A manifest-only SBOM lists just your direct deps, so when a CVE lands in a deep transitive package, your SBOM says you're clean while the vulnerable code is very much shipped. It creates false confidence. Always generate from the resolved lockfile or, better, from the built artifact.</div>
+          </details>
+          <details class="quiz">
+            <summary>What is the practical difference between SPDX and CycloneDX?</summary>
+            <div class="answer">They describe the same thing — the components in a build — in different serializations. SPDX (ISO/IEC 5962) originated in license compliance and is strong on legal metadata and provenance. CycloneDX (an OWASP project) originated in security and is strong on vulnerability workflows, including native VEX support. Most tools can emit either; pick based on your primary consumer (auditors → SPDX, security scanning → CycloneDX) and be consistent.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your scanner reports 40 CVEs against your SBOM, but most are in code paths you never call. How do you reduce the noise without hiding real risk?</summary>
+            <div class="answer">Use VEX (Vulnerability Exploitability eXchange). VEX lets you make a signed assertion that a given CVE is present but <em>not exploitable</em> in your context — for example, the vulnerable function is never reached. The component stays in the SBOM (so you keep an accurate inventory), but the scanner suppresses the finding. This is very different from deleting the component or ignoring the report, both of which lose the inventory you need for the next incident.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every release pipeline generates an SBOM at build time (<code>syft</code>, <code>cdxgen</code>, or equivalent), not by hand.</span></li>
+            <li><span>The SBOM is taken from the built artifact/image after dependencies are resolved, so it captures the full transitive closure and base-image packages.</span></li>
+            <li><span>Component count is sanity-checked to be well above the direct-dependency count (transitive layer present).</span></li>
+            <li><span>Components carry unambiguous identifiers (purls) and versions, not just names.</span></li>
+            <li><span>The SBOM is attached to the artifact and signed/attested so consumers get the right, untampered document.</span></li>
+            <li><span>A later CI step actually consumes the SBOM — scans it for CVEs and enforces license policy with a failing gate.</span></li>
+            <li><span>The SBOM is regenerated on every build, not stored once and reused.</span></li>
+            <li><span>VEX is used to suppress non-exploitable findings rather than deleting components from the inventory.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>An SBOM is a complete, machine-readable inventory of every component in a build — especially the transitive dependencies where most vulnerabilities hide.</li>
+            <li>SPDX and CycloneDX are two standard serializations of the same idea; choose by primary consumer and stay consistent.</li>
+            <li>Generate it from the <strong>built artifact</strong> after resolution, sign it, and — critically — <strong>feed it to a scanner and a policy gate</strong>. An SBOM no tool reads is theater.</li>
+            <li>A manifest-only or stale SBOM is worse than none: it manufactures false confidence. Regenerate on every build.</li>
+            <li>SBOM is the map, not the whole defense — pair it with <a href="sca.html">SCA scanning</a> and <a href="slsa-attestation.html">build provenance</a>.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cyclonedx.org/specification/overview/" target="_blank" rel="noopener">CycloneDX spec</a> · <a href="https://spdx.dev/use/specifications/" target="_blank" rel="noopener">SPDX spec</a> · <a href="https://www.cisa.gov/sbom" target="_blank" rel="noopener">CISA SBOM</a> · <a href="https://cwe.mitre.org/data/definitions/1104.html" target="_blank" rel="noopener">CWE-1104</a> · <a href="https://owasp.org/Top10/A06_2021-Vulnerable_and_Outdated_Components/" target="_blank" rel="noopener">OWASP A06:2021</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

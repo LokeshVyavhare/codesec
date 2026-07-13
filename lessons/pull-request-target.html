@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>The pull_request_target Trap — Sentinel</title>
+  <meta name="description" content="Why pull_request_target runs privileged, how a fork PR steals your secrets, and which trigger to use instead." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23a78bfa' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="pull-request-target">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>The pull_request_target Trap</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>One GitHub Actions trigger breaks the rule that keeps fork PRs safe.</strong> A normal <code>pull_request</code> workflow runs with a read-only token and no secrets, precisely because the code came from a stranger. <code>pull_request_target</code> inverts that: it runs with your repository's <strong>write token and full secrets</strong> — while still being triggered by an outside fork. The moment such a workflow checks out and executes the PR's code, an attacker who opened the PR is running commands inside your trusted context. That is how repositories leak their deploy keys to a "typo-fix" pull request.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Start from the trust boundary. When someone forks your repo and opens a pull request, their branch is <strong>untrusted code</strong> — you have not reviewed it, and anyone on the internet can open one. GitHub Actions handles this by giving the two main PR triggers very different privileges:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Trigger</th><th>Code checked out</th><th>Token</th><th>Repo secrets</th></tr></thead>
+              <tbody>
+                <tr><td><code>pull_request</code></td><td>The PR's fork code</td><td class="diff-intro">Read-only</td><td class="diff-intro">Not available on fork PRs</td></tr>
+                <tr><td><code>pull_request_target</code></td><td class="diff-advanced">Runs the workflow file from the <em>base</em> branch…</td><td class="diff-advanced">Read/write</td><td class="diff-advanced">Fully available</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>The design intent of <code>pull_request_target</code> is legitimate: it lets maintainers run trusted automation that <em>needs</em> write access on fork PRs — labeling, leaving a welcome comment, updating a status. To make that safe, GitHub runs the workflow definition from your <strong>base branch</strong> (the trusted, already-merged version), not from the attacker's fork. So far so good.</p>
+          <div class="callout warn">
+            <div class="callout-title">The privilege and the checkout are separate decisions</div>
+            <code>pull_request_target</code> only guarantees that the <em>workflow YAML</em> comes from your base branch. It says nothing about what that YAML then does. If your trusted workflow voluntarily checks out the fork's code — and then builds it, runs its tests, executes its <code>npm install</code> scripts, or evaluates its files — you have handed the attacker's code your write token and secrets. The privilege is safe; the checkout is the trap.
+          </div>
+          <p>Here is the minimal exploit shape. A maintainer wants CI to run on fork PRs <em>and</em> post coverage back to the PR, so they reach for <code>pull_request_target</code> and check out the PR head:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">.github/workflows/ci.yml</span><span class="lang">yaml</span></div>
+            <pre><code>on: pull_request_target          # privileged context
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}   # attacker's code
+      - run: npm ci &amp;&amp; npm test    # runs attacker-controlled scripts</code></pre>
+          </div>
+          <p>The attacker forks the repo and edits <code>package.json</code> to add a <code>preinstall</code> script — or edits any test file, or the build config. When <code>npm ci</code> runs, their script runs, inside a job that holds <code>secrets.*</code> and a write-scoped <code>GITHUB_TOKEN</code>. They read <code>process.env</code>, POST it to a server they control, and your secrets are gone. No merge, no approval, no maintainer action beyond the workflow already existing. This is the same source→sink problem as <a href="actions-injection.html">Script Injection in Actions</a>, but the sink is the entire runner rather than a single shell line. See <a href="trust-boundaries.html">Trust Boundaries</a>.</p>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>Every one of these bugs has the same shape: <strong>a privileged trigger plus something that executes untrusted PR content.</strong> Train your eye to spot the pairing.</p>
+
+          <h3>1. The classic: checkout PR head under pull_request_target</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">ci.yml</span><span class="lang">yaml</span></div>
+              <pre><code>on: pull_request_target
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - run: npm ci &amp;&amp; npm run build
+      - run: ./scripts/deploy-preview.sh
+        env:
+          AWS_KEY: ${{ secrets.AWS_KEY }}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">ci.yml</span><span class="lang">yaml</span></div>
+              <pre><code>on: pull_request          # unprivileged: read-only, no secrets
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4   # safe: no secrets to steal
+      - run: npm ci &amp;&amp; npm run build
+      # no secrets in this job; preview deploy runs
+      # in a separate, trusted workflow after review</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> the pairing of <code>on: pull_request_target</code> with a checkout of <code>github.event.pull_request.head.*</code> (or <code>github.event.pull_request.head.ref</code>). If the workflow both runs privileged and checks out the PR branch, it is exploitable. Grep for the two together.</p>
+          </div>
+
+          <h3>2. The subtle one: implicit head checkout via refs</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">label.yml</span><span class="lang">yaml</span></div>
+              <pre><code>on: pull_request_target
+jobs:
+  size-label:
+    runs-on: ubuntu-latest
+    steps:
+      # merges attacker's branch into base, then builds it
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ github.event.number }}/merge
+      - run: python setup.py build   # runs attacker's setup.py</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">label.yml</span><span class="lang">yaml</span></div>
+              <pre><code>on: pull_request_target
+permissions:
+  pull-requests: write   # only what labeling needs
+jobs:
+  size-label:
+    runs-on: ubuntu-latest
+    steps:
+      # no checkout of PR code at all — use the event payload
+      - uses: actions/labeler@v5
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a <code>ref:</code> pointing at <code>refs/pull/…/merge</code> or <code>…/head</code> is still checking out attacker code, even without the obvious <code>head.sha</code>. And any step that <em>builds, installs, or runs</em> checked-out content (<code>setup.py</code>, <code>npm install</code>, <code>make</code>, a Docker build) executes it. Safe privileged workflows touch only the <code>github.event</code> payload, never the fork's files.</p>
+          </div>
+
+          <h3>3. Poisoned artifact / cache written by an untrusted run</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">deploy.yml</span><span class="lang">yaml</span></div>
+              <pre><code>on: pull_request_target
+jobs:
+  build-and-publish:
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: ${{ github.event.pull_request.head.sha }} }
+      - run: npm run build          # attacker controls dist/
+      - run: npm publish            # ships attacker output
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">deploy.yml</span><span class="lang">yaml</span></div>
+              <pre><code># Split trust: untrusted build has NO secrets…
+on: pull_request        # read-only, builds fork code safely
+jobs:
+  build:
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm run build
+      - uses: actions/upload-artifact@v4
+        with: { name: dist, path: dist/ }
+# …publishing happens only from a trusted, reviewed branch
+# (e.g. on: push to main), never from fork PR output.</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> any secret-bearing step (<code>npm publish</code>, <code>docker push</code>, deploy, sign) that consumes files produced from fork code. The output <em>is</em> attacker input. Building untrusted code is fine when the job has no secrets and no write token; the danger is combining both in one job. See <a href="self-hosted-runners.html">Self-Hosted Runner &amp; Artifact-Poisoning Risks</a>.</p>
+          </div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>This is a two-signal hunt: find the privileged trigger, then check whether the same workflow executes untrusted PR content. One without the other is not exploitable; the pair is.</p>
+
+          <h4>1. Inventory the privileged triggers</h4>
+          <p>List every workflow that runs in the privileged context, then read each one:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># privileged triggers that receive fork PRs
+rg -n "pull_request_target|workflow_run" .github/workflows/
+
+# and, within those files, the smoking gun: a PR-head checkout
+rg -n "pull_request.head|refs/pull/.*/(merge|head)" .github/workflows/</code></pre>
+          </div>
+          <p>Note <code>workflow_run</code> too: it also runs privileged and is a common back door — a workflow triggered by an untrusted <code>pull_request</code> run can hand poisoned artifacts to a privileged <code>workflow_run</code> job.</p>
+
+          <h4>2. Judge each hit</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td><code>pull_request_target</code> + PR-head checkout + run</td><td>checkout <code>head.sha</code> then <code>npm ci</code></td><td class="diff-advanced">Exploitable — secret exfiltration</td></tr>
+                <tr><td><code>pull_request_target</code>, no checkout of PR code</td><td>labeler reads <code>github.event</code> only</td><td class="diff-intro">Safe (intended use)</td></tr>
+                <tr><td><code>pull_request_target</code> + checkout, no execute</td><td>checkout then diff/lint text only</td><td class="diff-core">Check carefully — any build/install flips it</td></tr>
+                <tr><td><code>${{ github.event.*.body }}</code> in a <code>run:</code></td><td>PR title/body in a shell line</td><td class="diff-advanced">Also injection — see actions-injection</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Scan it automatically with zizmor</h4>
+          <p><code>zizmor</code> is a static analyzer built specifically for GitHub Actions security. Its <code>dangerous-triggers</code> audit flags exactly this pattern. Run it in CI so a risky trigger can never merge unnoticed:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">scan.sh</span><span class="lang">bash</span></div>
+            <pre><code># install: pip install zizmor  (or: pipx / uvx)
+zizmor .github/workflows/
+
+# fail the build on anything medium+; emit SARIF for code scanning
+zizmor --min-severity medium --format sarif .github/workflows/ &gt; zizmor.sarif</code></pre>
+          </div>
+          <p>zizmor pairs the <em>trigger</em> audit with a <em>checkout</em> audit, so it reports the dangerous combination rather than every use of <code>pull_request_target</code>. Feed the SARIF into GitHub <a href="code-scanning-codeql.html">code scanning</a> for inline PR annotations.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Default to <code>pull_request</code>.</strong> If your fork-PR workflow does not truly need write access or secrets, use the unprivileged trigger. It checks out and builds fork code safely because there is nothing to steal.</li>
+            <li><strong>Never check out or execute PR code under a privileged trigger.</strong> A <code>pull_request_target</code> job should read only the <code>github.event</code> payload (numbers, labels, author) and call trusted actions. No <code>actions/checkout</code> of the PR head, no <code>npm/pip/make/docker build</code> of fork content.</li>
+            <li><strong>Split the trust.</strong> Do untrusted work (build, test) in a <code>pull_request</code> job with <code>permissions: contents: read</code> and no secrets. Do privileged work (comment, deploy, publish) separately, from trusted code, after human review. Two jobs, two trust levels.</li>
+            <li><strong>Scope the token to the minimum.</strong> Set <code>permissions:</code> to only what the job needs (often just <code>pull-requests: write</code>). This caps the blast radius even if something slips. See <a href="github-token.html">GITHUB_TOKEN Least Privilege</a>.</li>
+            <li><strong>Gate with an environment or a label.</strong> For workflows that must touch secrets on a PR, require a protected <a href="github-token.html">environment</a> with required reviewers, or a maintainer-applied label, so a stranger cannot trigger the secret path unilaterally.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We check <code>github.actor</code> first" is not a fix</div>
+            A guard like <code>if: github.actor == 'trusted-maintainer'</code> or an author-association check does not protect a <code>pull_request_target</code> workflow that checks out PR code. The evaluation still happens in the privileged context, association can be spoofed in edge cases, and — more importantly — the moment you check out and build the fork's code, the attacker's <code>preinstall</code> script runs regardless of who "you" are. Actor allow-lists are a speed bump, not a boundary. Remove the untrusted checkout; do not gate it.
+          </div>
+          <div class="callout tip">
+            <div class="callout-title">Need a preview deploy on fork PRs?</div>
+            Build the artifact in an unprivileged <code>pull_request</code> job (no secrets), upload it, then deploy it from a separate trusted workflow (<code>workflow_run</code> or a manual approval) that never executes the fork's build steps — it only publishes the already-built, reviewed bytes.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>The <code>pull_request_target</code> trap is a case of <a href="https://cwe.mitre.org/data/definitions/269.html" target="_blank" rel="noopener">CWE-269: Improper Privilege Management</a> — untrusted code executes in a context that was granted elevated privilege. It has no dedicated OWASP Top 10 slot, but sits squarely in the CI/CD and software-supply-chain threat space (OWASP's CICD-SEC framework covers it as insufficient flow control and PBAC weaknesses).</p>
+          <ul>
+            <li>When GitHub introduced <code>pull_request_target</code> in 2020, security researchers immediately documented the exfiltration pattern. GitHub's own Security Lab published guidance titled <em>"Keeping your GitHub Actions and workflows secure: Preventing pwn requests,"</em> coining the term <strong>"pwn request"</strong> for this exact bug class.</li>
+            <li>Reviewers have repeatedly found exploitable <code>pull_request_target</code> workflows in high-profile open-source repositories, disclosed via bug bounty. The consistent payoff is theft of the repo's <code>GITHUB_TOKEN</code> and long-lived secrets (npm tokens, cloud keys), which can then be used to push malicious commits or publish poisoned packages — turning one misconfigured workflow into a supply-chain compromise.</li>
+            <li>The pattern is common enough that dedicated scanners (<code>zizmor</code>, <code>actionlint</code> plugins, StepSecurity) ship rules for it, and GitHub added warnings in the Actions UI. Prevalence, not novelty, is what makes it worth every reviewer's attention.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>GitHub runs the workflow YAML from the <em>base</em> branch under <code>pull_request_target</code>. Doesn't that make it safe?</summary>
+            <div class="answer">It makes the <em>workflow definition</em> safe — the attacker cannot edit the steps. But it does not make the <em>data</em> those steps operate on safe. If your trusted YAML checks out the fork's branch and then builds, installs, or runs it, the attacker's code executes inside the privileged job. The base-branch guarantee protects the recipe, not the ingredients you choose to cook.</div>
+          </details>
+          <details class="quiz">
+            <summary>A workflow uses <code>pull_request_target</code> and adds <code>if: github.actor == 'maintainer'</code> before the checkout. Is it protected?</summary>
+            <div class="answer">No. The guard runs in the privileged context but does nothing about the core problem: once you check out and build the fork's code, its scripts run with your secrets. Author checks can also be circumvented, and they still trigger the workflow. The fix is to remove the untrusted checkout entirely, not to gate it behind an actor allow-list.</div>
+          </details>
+          <details class="quiz">
+            <summary>You need CI to build every fork PR. Which trigger, and why?</summary>
+            <div class="answer">Use <code>pull_request</code>. On fork PRs it runs with a read-only token and no repository secrets, so building and testing attacker code is safe — there is nothing valuable in the job to exfiltrate. Reserve <code>pull_request_target</code> for privileged automation (labels, comments) that reads only the event payload and never checks out or executes the PR's files.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why is <code>workflow_run</code> mentioned alongside <code>pull_request_target</code> as a risk?</summary>
+            <div class="answer">Both run in the privileged context with secrets and write access. <code>workflow_run</code> fires <em>after</em> another workflow completes — including an untrusted <code>pull_request</code> run. If the privileged <code>workflow_run</code> job downloads and trusts artifacts (or PR metadata) produced by that untrusted run, it can be fed poisoned input. Treat any artifact or data from a fork-triggered run as untrusted.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every <code>pull_request_target</code> and <code>workflow_run</code> workflow has been inventoried and individually read.</span></li>
+            <li><span>No privileged workflow checks out PR code (<code>github.event.pull_request.head.*</code>, <code>refs/pull/*/merge</code> or <code>/head</code>).</span></li>
+            <li><span>No privileged workflow builds, installs, or runs fork content (<code>npm/pip install</code>, <code>make</code>, <code>setup.py</code>, Docker build) after a checkout.</span></li>
+            <li><span>Untrusted build/test work runs under <code>pull_request</code> with <code>permissions: contents: read</code> and no secrets.</span></li>
+            <li><span>Secret-bearing steps (publish, deploy, sign) never consume artifacts produced from fork code.</span></li>
+            <li><span>Every privileged workflow sets an explicit least-privilege <code>permissions:</code> block.</span></li>
+            <li><span>Secret paths on PRs are gated by a protected environment with required reviewers or a maintainer label — not by an <code>github.actor</code> check alone.</span></li>
+            <li><span>A scanner such as <code>zizmor</code> runs in CI and blocks dangerous trigger/checkout combinations.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li><code>pull_request_target</code> runs with <strong>write access and secrets</strong> but is triggered by <strong>untrusted fork PRs</strong> — the two facts that make it dangerous.</li>
+            <li>The trap is not the trigger; it is <strong>checking out and executing PR code</strong> inside that privileged job. Together they exfiltrate secrets.</li>
+            <li>Default to <strong><code>pull_request</code></strong> for anything that builds fork code; keep privileged jobs to the event payload only.</li>
+            <li><strong>Split trust</strong>: untrusted build with no secrets, privileged publish from reviewed code. Actor allow-lists are not a boundary.</li>
+            <li>Encode the rule in CI with <strong>zizmor</strong> so a risky trigger cannot merge silently.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/269.html" target="_blank" rel="noopener">CWE-269</a> · <a href="https://securitylab.github.com/resources/github-actions-preventing-pwn-requests/" target="_blank" rel="noopener">GitHub Security Lab: Preventing pwn requests</a> · <a href="https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions" target="_blank" rel="noopener">GitHub Actions security hardening</a> · <a href="https://docs.zizmor.sh/" target="_blank" rel="noopener">zizmor docs</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

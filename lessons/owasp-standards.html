@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OWASP Top 10, API Top 10, ASVS &amp; CWE Top 25 — Sentinel</title>
+  <meta name="description" content="A field guide to the security standards that structure this course — what each one is for, how they overlap, and when to reach for which." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%235b9dff' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="owasp-standards">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>OWASP Top 10, API Top 10, ASVS &amp; CWE Top 25</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>The security world runs on a handful of lists, and they are not interchangeable.</strong> Some are <em>awareness</em> rankings that tell you what goes wrong most often; one is a <em>requirements checklist</em> you can hold code to line by line. If you know which question each standard answers, you stop arguing about "is this a Top 10 issue?" and start using the right list for the job — awareness for triage, requirements for review, a maturity model for the program.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>These standards feel similar because they all say "security," but they answer different questions. Keep four categories straight and the confusion disappears.</p>
+          <ul>
+            <li><strong>Awareness list — <a href="https://owasp.org/www-project-top-ten/" target="_blank" rel="noopener">OWASP Top 10</a>.</strong> Ten <em>categories</em> of the most impactful web risks, ranked from real-world data. It is a conversation starter and a training syllabus — <em>not</em> a checklist. You cannot be "Top 10 compliant"; a category like <em>A01: Broken Access Control</em> covers dozens of distinct CWEs.</li>
+            <li><strong>Awareness list, narrower — <a href="https://owasp.org/API-Security/" target="_blank" rel="noopener">OWASP API Security Top 10</a>.</strong> The same idea aimed at APIs, where the failure modes differ: object-level authorization, property-level authorization, and unrestricted resource consumption dominate instead of, say, cross-site scripting.</li>
+            <li><strong>Requirements checklist — <a href="https://owasp.org/www-project-application-security-verification-standard/" target="_blank" rel="noopener">OWASP ASVS</a>.</strong> The Application Security Verification Standard is the one you can actually <em>test against</em>. Hundreds of numbered, verifiable requirements (e.g. "V2.1.1 — passwords are at least 12 characters"), grouped into levels L1–L3 by how much assurance you need. This is the checklist the rest of this course quietly leans on.</li>
+            <li><strong>Weakness taxonomy ranking — <a href="https://cwe.mitre.org/top25/" target="_blank" rel="noopener">CWE Top 25</a>.</strong> MITRE's annual ranking of the most dangerous <em>software weakness types</em> (CWE-79, CWE-89, …), scored by how often they appear in real CVEs and how severe they are. Where OWASP thinks in risk categories, CWE Top 25 thinks in precise bug classes.</li>
+          </ul>
+          <div class="callout note">
+            <div class="callout-title">Awareness vs. verification is the key split</div>
+            OWASP Top 10 and CWE Top 25 tell you <em>what tends to go wrong</em>. ASVS tells you <em>what "done" looks like</em>. You use the first to prioritize and to teach; you use the second to decide whether a specific feature is actually secure. Confusing the two is why teams "cover the Top 10" and still ship broken auth.</p>
+          </div>
+          <p>They overlap by design. A single bug can carry a CWE id, roll up into an OWASP category, and be forbidden by an ASVS requirement all at once:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Standard</th><th>Answers</th><th>Shape</th><th>Example entry</th></tr></thead>
+              <tbody>
+                <tr><td>OWASP Top 10</td><td>What web risks matter most?</td><td>10 ranked categories</td><td>A03:2021 – Injection</td></tr>
+                <tr><td>API Top 10</td><td>What breaks in APIs?</td><td>10 ranked categories</td><td>API1:2023 – BOLA</td></tr>
+                <tr><td>ASVS</td><td>Is this feature verifiably secure?</td><td>~300 testable requirements, L1–L3</td><td>V2.1.1 – 12-char minimum</td></tr>
+                <tr><td>CWE Top 25</td><td>Which bug classes are most dangerous?</td><td>25 ranked weakness types</td><td>CWE-89 – SQL Injection</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>For the taxonomy details behind CWE and how it differs from a CVE, see <a href="cve-cwe-cvss.html">Reading CVE, CWE &amp; CVSS</a>. For the broader map of standards beyond OWASP — NIST SSDF, MASVS, SLSA — see <a href="standards-map.html">Standards Map</a>.</p>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>Standards are only useful if they change the code. Here, each pair is a concrete requirement from a list above, shown as the violation and the compliant version. Learn to read a requirement id and see the shape it forbids.</p>
+
+          <h3>ASVS V2.1 — password verification (a requirement, not a vibe)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">signup.py</span><span class="lang">python</span></div>
+              <pre><code>def valid_password(pw: str) -&gt; bool:
+    # 8 chars, forced complexity, and a hard cap — all ASVS anti-patterns
+    if not (8 &lt;= len(pw) &lt;= 16):
+        return False
+    return (any(c.isdigit() for c in pw)
+            and any(c.isupper() for c in pw)
+            and any(c in "!@#$%" for c in pw))</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">signup.py</span><span class="lang">python</span></div>
+              <pre><code>def valid_password(pw: str) -&gt; bool:
+    # ASVS V2.1: &ge;12 chars, allow long passphrases,
+    # no composition rules, screen against known-breached lists
+    if len(pw) &lt; 12 or len(pw) &gt; 128:
+        return False
+    return pw not in BREACHED_PASSWORDS</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a max length below ~64, forced character-class rules, or forbidden pastes. ASVS deliberately reverses the folk wisdom: <em>length</em> beats <em>complexity</em>, so short-with-symbols fails the standard while a long passphrase passes. Cross-check with <a href="password-storage.html">Password Storage</a> for how the hash is stored.</div>
+
+          <h3>API Top 10 — API1:2023 Broken Object Level Authorization (BOLA)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">invoices.js</span><span class="lang">javascript</span></div>
+              <pre><code>app.get("/api/invoices/:id", auth, async (req, res) =&gt; {
+  // authenticated, but never checks the invoice belongs to req.user
+  const inv = await Invoice.findById(req.params.id);
+  res.json(inv);              // any logged-in user reads any invoice
+});</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">invoices.js</span><span class="lang">javascript</span></div>
+              <pre><code>app.get("/api/invoices/:id", auth, async (req, res) =&gt; {
+  const inv = await Invoice.findById(req.params.id);
+  if (!inv || inv.ownerId !== req.user.id)
+    return res.status(404).end();   // scope every object to the caller
+  res.json(inv);
+});</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a resource fetched by an id from the URL, returned without comparing it to the caller's identity. Authentication (<code>auth</code>) is present; <em>authorization</em> is missing. This is the single most common API bug — grep every <code>findById(req.params…)</code>. See <a href="access-control.html">Access Control</a>.</div>
+
+          <h3>API Top 10 — API3:2023 Broken Object Property Level Authorization (mass assignment)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">profile.js</span><span class="lang">javascript</span></div>
+              <pre><code>app.patch("/api/me", auth, async (req, res) =&gt; {
+  // blindly trusts the whole body — attacker adds { "role": "admin" }
+  const u = await User.findByIdAndUpdate(req.user.id, req.body);
+  res.json(u);
+});</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">profile.js</span><span class="lang">javascript</span></div>
+              <pre><code>app.patch("/api/me", auth, async (req, res) =&gt; {
+  const { displayName, bio } = req.body;   // explicit allow-list
+  const u = await User.findByIdAndUpdate(
+    req.user.id, { displayName, bio });
+  res.json(u);
+});</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a request body handed whole to an update/create call (<code>update(req.body)</code>, <code>new Model(req.body)</code>). Privileged fields like <code>role</code> or <code>isVerified</code> ride along. The fix is an explicit allow-list of writable properties, exactly as API3:2023 requires.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>A standards review is a <strong>coverage</strong> exercise: enumerate what the app does, then check each item against the relevant list. For an API, the API Top 10 maps almost perfectly onto "walk every route."</p>
+
+          <h4>1. Inventory the surface</h4>
+          <p>List every endpoint so you can score each against BOLA/BFLA/mass-assignment:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># enumerate route handlers across common web stacks
+rg -n "@(app|router)\.(get|post|put|patch|delete)\(|@(Get|Post|Put|Patch|Delete)Mapping|@app\.route|def (get|post|put|patch|delete)\b" \
+  --type-add 'web:*.{js,ts,py,java,go,rb}' -tweb</code></pre>
+          </div>
+          <p>Then, for each hit, ask the ASVS/API-Top-10 questions: is the caller authenticated? Is the <em>object</em> scoped to them? Is the request body allow-listed?</p>
+
+          <h4>2. Grep the high-signal anti-patterns</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Pattern</th><th>Maps to</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td><code>findById(req.params.id)</code> with no owner check</td><td>API1 BOLA</td><td class="diff-advanced">Likely bug</td></tr>
+                <tr><td><code>update(req.body)</code>, <code>new Model(req.body)</code></td><td>API3 mass assignment</td><td class="diff-advanced">Likely bug</td></tr>
+                <tr><td>Password rule with <code>len &lt;= 16</code> / forced classes</td><td>ASVS V2.1</td><td class="diff-core">Non-compliant</td></tr>
+                <tr><td>Placeholder-bound query, owner-scoped read</td><td>ASVS V4/V5</td><td class="diff-intro">Good</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Run the mapped ruleset</h4>
+          <p>Semgrep publishes a registry ruleset aligned to the OWASP Top 10 categories — a fast first pass that tags findings with the category they roll up to:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">scan.sh</span><span class="lang">bash</span></div>
+            <pre><code># community rules grouped by OWASP Top 10 category
+semgrep --config p/owasp-top-ten --sarif --output owasp.sarif .
+
+# narrower: just the injection + access-control families
+semgrep --config p/owasp-top-ten --severity ERROR .</code></pre>
+          </div>
+          <p>Treat the scan as a coverage prompt, not a verdict: it finds pattern-matchable issues (injection, hard-coded secrets), but BOLA and business logic still need a human reading each route. See <a href="semgrep.html">Writing Semgrep Rules</a> and <a href="reviewing-authz.html">Reviewing Authorization</a>.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Pick the list that matches the job.</strong> Triaging or training? Reach for the OWASP Top 10 or CWE Top 25. Verifying a feature is secure? Use ASVS requirements as pass/fail acceptance criteria in the PR.</li>
+            <li><strong>Turn ASVS into acceptance tests.</strong> A requirement like V2.1.1 becomes a unit test (<code>assert not valid_password("Ab1!")</code>). Once encoded, the standard enforces itself on every change — the same instinct as writing a Semgrep rule.</li>
+            <li><strong>Set a level, not "all of it."</strong> ASVS L1 is a baseline for any app; L2 suits most apps holding user data; L3 is for high-value systems. Declare your target level so "secure enough" is a decision, not a guess.</li>
+            <li><strong>Use the ranking to sequence, not to scope.</strong> CWE Top 25 and the OWASP ranking tell you where to spend a limited review budget first — they do not tell you the low-ranked items are safe to skip.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We're OWASP Top 10 compliant" is a category error</div>
+            The Top 10 is an <em>awareness ranking</em>, not a specification — there is nothing to be compliant <em>with</em>. A vendor claiming Top 10 compliance is either selling you a scanner's checkbox or misunderstanding the standard. If you need a bar to certify against, that is precisely what ASVS exists for. Conflating the two lets real requirements fall through the gap.
+          </div>
+          <div class="callout tip">
+            <div class="callout-title">Above the code: SAMM</div>
+            OWASP <a href="https://owaspsamm.org/" target="_blank" rel="noopener">SAMM</a> (Software Assurance Maturity Model) governs the <em>program</em>, not the code — are you doing threat modeling, secure design, and verification at all, and how consistently? Use it to grow the practice; use ASVS to grade the artifact.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>This lesson has no single CWE — it is the meta-layer that organizes the others. But the standards themselves are built from real data, and their movements tell you where risk is concentrating.</p>
+          <ul>
+            <li><strong>Broken Access Control rose to #1</strong> in the OWASP Top 10 2021 (from #5 in 2017) — it appeared in more tested applications than any other category. It is the umbrella over weaknesses like <a href="https://cwe.mitre.org/data/definitions/639.html" target="_blank" rel="noopener">CWE-639</a> (authorization bypass via user-controlled key), the class behind the API1 BOLA lab above.</li>
+            <li><strong>The CWE Top 25 is a computed ranking,</strong> not an opinion: MITRE scores each weakness by how frequently it appears in that year's CVEs and how severe those CVEs are (via CVSS), then publishes the ordered list. Long-standing entries like <a href="https://cwe.mitre.org/data/definitions/79.html" target="_blank" rel="noopener">CWE-79</a> (XSS) and <a href="https://cwe.mitre.org/data/definitions/89.html" target="_blank" rel="noopener">CWE-89</a> (SQL injection) persist near the top year after year because the vulnerable pattern stays convenient.</li>
+            <li><strong>The lists diverge by platform.</strong> The API Security Top 10 (latest edition 2023) keeps BOLA at API1 and object-property authorization at API3 — failure modes that barely register on the web-app Top 10, which is why an API team using the wrong list under-tests its most common bug.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>A teammate says the app is "compliant with the OWASP Top 10." What is wrong with that claim?</summary>
+            <div class="answer">The OWASP Top 10 is an awareness ranking of risk categories, not a specification with pass/fail requirements — there is nothing concrete to be compliant with. Each category (e.g. Broken Access Control) spans many distinct weaknesses, so "we covered it" is unverifiable. If you need a standard to certify against, that role belongs to ASVS, whose numbered requirements are individually testable.</div>
+          </details>
+          <details class="quiz">
+            <summary>You need to decide whether a new profile-edit endpoint is secure enough to ship. Which standard do you reach for, and why?</summary>
+            <div class="answer">ASVS. It is the only one of these that is a verification checklist: you can walk its access-control and validation requirements and mark each pass or fail against the actual endpoint (is the object scoped to the caller? is the body allow-listed?). The Top 10 and CWE Top 25 help you know <em>what to look for</em>, but they do not define "done."</div>
+          </details>
+          <details class="quiz">
+            <summary>Why does the API Security Top 10 exist separately from the web-app OWASP Top 10?</summary>
+            <div class="answer">APIs fail differently. Their dominant risks are object- and property-level authorization (BOLA, mass assignment) and unrestricted resource consumption — categories that are minor or absent on the web-app list, which emphasizes things like XSS. Reviewing an API against the wrong list means under-testing its most common and most damaging bug class.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>The right list is chosen for the task: awareness/ranking (Top 10, CWE Top 25) for triage; ASVS for verifying a feature.</span></li>
+            <li><span>A target ASVS level (L1/L2/L3) is declared for the app, matching its data sensitivity.</span></li>
+            <li><span>Every API route has been inventoried and scored against the API Top 10 (auth present, object scoped, body allow-listed).</span></li>
+            <li><span>Object reads compare the resource owner to the caller (no BOLA); no <code>findById(req.params…)</code> returns unscoped.</span></li>
+            <li><span>Update/create calls use an explicit property allow-list, not the whole request body (no mass assignment).</span></li>
+            <li><span>Password and validation rules meet ASVS V2.1 (length over complexity, no low max, breached-list screening).</span></li>
+            <li><span>Key ASVS requirements are encoded as automated tests or Semgrep rules so they re-check on every PR.</span></li>
+            <li><span>No claim of "Top 10 compliance" stands in for real verification against a requirements standard.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>The lists answer different questions: OWASP Top 10 and CWE Top 25 are <strong>awareness rankings</strong>; ASVS is a <strong>verification checklist</strong>; SAMM grades the <strong>program</strong>.</li>
+            <li>You cannot be "Top 10 compliant" — use it to prioritize and teach. Use <strong>ASVS requirements</strong> when you need a pass/fail bar for real code.</li>
+            <li>APIs fail differently: reach for the <strong>API Security Top 10</strong>, where BOLA and mass assignment dominate.</li>
+            <li>A single bug lands in all of them at once — a CWE id, an OWASP category, and a violated ASVS requirement — so the standards <strong>reinforce</strong>, not compete.</li>
+            <li>Encode the requirements as tests and rules so the standard enforces itself on every change.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://owasp.org/www-project-top-ten/" target="_blank" rel="noopener">OWASP Top 10</a> · <a href="https://owasp.org/API-Security/" target="_blank" rel="noopener">OWASP API Security Top 10</a> · <a href="https://owasp.org/www-project-application-security-verification-standard/" target="_blank" rel="noopener">OWASP ASVS</a> · <a href="https://cwe.mitre.org/top25/" target="_blank" rel="noopener">CWE Top 25</a> · <a href="https://owaspsamm.org/" target="_blank" rel="noopener">OWASP SAMM</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

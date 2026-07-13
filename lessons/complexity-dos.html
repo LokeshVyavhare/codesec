@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Hash-Collision DoS, Zip Bombs &amp; Resource Exhaustion — Sentinel</title>
+  <meta name="description" content="When input controls worst-case complexity: hash-flooding, decompression bombs, and unbounded resource use — and the limits that stop them." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23a3e635' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="complexity-dos">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Hash-Collision DoS, Zip Bombs &amp; Resource Exhaustion</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Some code is fast on normal input and catastrophically slow — or catastrophically large — on input an attacker chooses.</strong> A request that is a few kilobytes on the wire can consume gigabytes of memory or pin a CPU core for minutes. There is no injected code and no leaked secret; the "exploit" is simply arithmetic. The defence is not cleverer algorithms but <em>limits</em>: cap the size, the count, and the time, and pick data structures whose worst case an attacker cannot trigger.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Every algorithm has an average case and a worst case. In an interview you reason about the average; in security you must reason about the worst, because the attacker supplies the input and will steer you straight into it. Three shapes of this bug dominate real systems.</p>
+
+          <h3>1. Algorithmic complexity: hash-flooding</h3>
+          <p>A hash table gives O(1) lookups <em>on average</em>. It does so by scattering keys across buckets with a hash function. But if many keys hash to the <em>same</em> bucket, that bucket degrades into a linked list and each insert becomes O(n) — so filling the table becomes O(n²). For years, language runtimes used a fixed, public hash function for strings. An attacker who knows the function can pre-compute thousands of distinct strings that all collide, then send them as JSON keys or form fields. Parsing a 2&nbsp;MB POST body suddenly costs hundreds of millions of comparisons and the server stalls. This is <strong>CWE-407</strong>, and it hit PHP, Python, Java, Ruby, and Node in a coordinated 2011 disclosure.</p>
+
+          <h3>2. Decompression bombs (zip bombs)</h3>
+          <p>Compression trades CPU for size. A file of ten million zero bytes compresses to a few kilobytes. Reverse that and a tiny upload expands to gigabytes the instant you decompress it — a <strong>decompression bomb</strong>. The classic <code>42.zip</code> is 42&nbsp;KB on disk and expands to 4.5&nbsp;<em>petabytes</em> through nested layers. The same trap lives in gzip request bodies, XML entity expansion, and image and PDF decoders — anywhere you inflate attacker data before checking its final size.</p>
+
+          <h3>3. Unbounded resource consumption</h3>
+          <p>The general case (<strong>CWE-400</strong>): any loop, allocation, or recursion whose bound comes from input. <code>?limit=100000000</code> that becomes an array size. A GraphQL query nested a thousand levels deep. A regex that backtracks exponentially (see <a href="redos.html">ReDoS</a>). The unifying picture is a <strong>trust boundary</strong>: a size that crossed from an untrusted source now controls how much work — or memory — your process does, with no ceiling in between.</p>
+
+          <div class="callout note">
+            <div class="callout-title">Amplification is the tell</div>
+            Look for a large <em>ratio</em> between the size of the input and the work it causes. One request → millions of operations. A few kilobytes → gigabytes of RAM. When cost is not roughly proportional to input size, an attacker can buy a lot of your resources cheaply. See <a href="trust-boundaries.html">Trust Boundaries</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The bug is rarely a wrong answer — the code is correct, just unbounded. Train your eye on <strong>input controlling a count, a size, or a decompression.</strong></p>
+
+          <h3>Python — decompressing an upload without a ceiling</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">upload.py</span><span class="lang">python</span></div>
+              <pre><code>import zipfile
+
+def extract(path, dest):
+    with zipfile.ZipFile(path) as z:
+        # trusts the archive's own size claims — none checked
+        z.extractall(dest)</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">upload.py</span><span class="lang">python</span></div>
+              <pre><code>import zipfile
+
+MAX_TOTAL = 100 * 1024 * 1024      # 100 MB cap
+MAX_FILES = 1000
+
+def extract(path, dest):
+    with zipfile.ZipFile(path) as z:
+        infos = z.infolist()
+        if len(infos) &gt; MAX_FILES:
+            raise ValueError("too many entries")
+        total = sum(i.file_size for i in infos)
+        if total &gt; MAX_TOTAL:            # declared uncompressed size
+            raise ValueError("archive too large")
+        for i in infos:
+            with z.open(i) as src:       # stream + count actual bytes
+                _copy_capped(src, dest, i.filename, MAX_TOTAL)</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>extractall</code>, <code>read()</code>, or <code>decompress()</code> on attacker data with no size check first. Cap the entry count <em>and</em> the total uncompressed bytes — and enforce the byte cap while streaming, because a malicious archive can lie about <code>file_size</code>.</div>
+
+          <h3>Node.js — a client-controlled limit becomes an allocation</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">list.js</span><span class="lang">javascript</span></div>
+              <pre><code>app.get("/items", (req, res) =&gt; {
+  const limit = Number(req.query.limit) || 20;
+  // ?limit=100000000 → giant query + giant array in memory
+  const rows = db.prepare("SELECT * FROM items LIMIT ?").all(limit);
+  res.json(rows);
+});</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">list.js</span><span class="lang">javascript</span></div>
+              <pre><code>const MAX_LIMIT = 100;
+app.get("/items", (req, res) =&gt; {
+  let limit = Number(req.query.limit) || 20;
+  if (!Number.isInteger(limit) || limit &lt; 1) limit = 20;
+  limit = Math.min(limit, MAX_LIMIT);        // clamp to a ceiling
+  const rows = db.prepare("SELECT * FROM items LIMIT ?").all(limit);
+  res.json(rows);
+});</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a request value flowing into <code>LIMIT</code>, a loop bound, <code>new Array(n)</code>, <code>Buffer.alloc(n)</code>, or a page size with only a <em>default</em> and no <em>maximum</em>. A default protects the empty case; only a clamp protects against the hostile one.</div>
+
+          <h3>Node.js — hash-flooding via a public hash function</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">group.js</span><span class="lang">javascript</span></div>
+              <pre><code>// keys come straight from parsed JSON the client sent
+function tally(records) {
+  const counts = {};                 // plain object as a map
+  for (const r of records)
+    counts[r.key] = (counts[r.key] || 0) + 1;
+  return counts;                      // crafted colliding keys → O(n^2)
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">group.js</span><span class="lang">javascript</span></div>
+              <pre><code>const MAX_KEYS = 10000;
+function tally(records) {
+  if (records.length &gt; MAX_KEYS) throw new Error("too many records");
+  const counts = new Map();          // Map: insertion-ordered, seeded hashing
+  for (const r of records)
+    counts.set(r.key, (counts.get(r.key) || 0) + 1);
+  return counts;
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> attacker-controlled strings used as keys of a plain object or map in unbounded quantity. Cap the count, prefer a <code>Map</code>, and keep your runtime patched — modern engines seed their string hash (SipHash) so keys cannot be pre-computed. The cap protects you when the runtime does not.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>This is not a single-sink hunt like injection. You are looking for <strong>work or memory sized by input without a ceiling.</strong> Read every decompression call and every place a request value becomes a count, a size, or a depth.</p>
+
+          <h4>1. Inventory the amplifiers</h4>
+          <p>Grep for decompression, bulk allocation, and unbounded reads, then trace each back to see if input reaches it:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># decompression + unbounded allocation/read sinks
+rg -n "extractall|ZipFile|GZIPInputStream|gzip|inflate|zlib|\.decompress\(|new byte\[|Buffer\.alloc|new Array\(|make\(\[\]" \
+  --type-add 'code:*.{py,js,ts,java,go,rb,php}' -tcode</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Decompress before size check</td><td><code>z.extractall()</code>, <code>gunzip(body)</code></td><td class="diff-advanced">Bomb risk</td></tr>
+                <tr><td>Input sizes an allocation/loop</td><td><code>new Array(req.query.n)</code></td><td class="diff-advanced">Unbounded</td></tr>
+                <tr><td>Default but no maximum</td><td><code>limit = n || 20</code></td><td class="diff-core">Clamp it</td></tr>
+                <tr><td>Attacker strings as map keys</td><td><code>obj[userKey]</code> at scale</td><td class="diff-core">Cap + seeded hash</td></tr>
+                <tr><td>Read whole body into memory</td><td><code>req.body</code>, <code>read()</code> no limit</td><td class="diff-core">Stream + cap</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode a rule</h4>
+          <p>Turn "decompress without a limit" into a Semgrep rule so it fires on every PR:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">zipbomb.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: python-zip-extractall-no-limit
+    languages: [python]
+    severity: WARNING
+    message: &gt;
+      extractall() decompresses without checking entry count or
+      total uncompressed size. Enforce caps before extracting.
+    patterns:
+      - pattern: $Z.extractall(...)
+      - pattern-not-inside: |
+          if ... &gt; $MAX:
+            ...
+          $Z.extractall(...)</code></pre>
+          </div>
+          <p>See <a href="semgrep.html">Writing Semgrep Rules</a>. Complement static rules with a load test that sends a zip bomb and a giant <code>?limit=</code> — a resource bug is trivial to reproduce and easy to regress.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Cap every dimension.</strong> Request body size, upload size, decompressed size, entry count, array/page limits, JSON depth and node count, recursion depth. Every input that scales work needs an explicit maximum, enforced <em>before</em> the work begins.</li>
+            <li><strong>Clamp, don't just default.</strong> A default value handles the missing case; <code>Math.min(n, MAX)</code> (or a reject) handles the hostile case. You need both.</li>
+            <li><strong>Stream and count, don't buffer.</strong> Decompress and read through a wrapper that aborts once a running byte counter passes the cap. Never trust a size the archive or header declares about itself.</li>
+            <li><strong>Choose attacker-resistant structures.</strong> Use runtimes with seeded/randomized string hashing (modern Python, Node, Java, Go all do this), and prefer <code>Map</code> over plain objects for untrusted keys.</li>
+            <li><strong>Bound wall-clock time.</strong> Per-request timeouts and worker memory limits are the backstop that caps blast radius when a limit was missed. See <a href="security-principles.html">Security Principles</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We check the Content-Length / the declared size" is not a fix</div>
+            A gzip request advertises its <em>compressed</em> length; a zip entry advertises whatever size its header claims. Both are attacker-controlled and both lie. The 42&nbsp;KB bomb passes a Content-Length check and then expands to petabytes. The only trustworthy number is the count of bytes <em>you have actually produced</em> — enforce the cap on that running total while you decompress, and abort the moment it is exceeded.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>These bugs map to <a href="https://cwe.mitre.org/data/definitions/407.html" target="_blank" rel="noopener">CWE-407: Inefficient Algorithmic Complexity</a> and the broader <a href="https://cwe.mitre.org/data/definitions/400.html" target="_blank" rel="noopener">CWE-400: Uncontrolled Resource Consumption</a>. There is no dedicated OWASP Top 10 category, though unbounded resource use underpins several API Security risks; see <a href="api-top-10.html">API Security Top 10</a>.</p>
+          <ul>
+            <li>The <strong>2011 hash-flooding disclosure</strong> (presented at 28C3 by Klink and Wälde) showed that a single crafted POST body could exhaust CPU on PHP, Java, Python, Ruby, ASP.NET, and Node because all used deterministic string hashes. The fix across runtimes was to seed the hash with per-process randomness (SipHash) — a defence that only works if you stay patched.</li>
+            <li><strong>Decompression bombs</strong> are a decades-old class: <code>42.zip</code> (42&nbsp;KB → ~4.5&nbsp;PB) and the "billion laughs" XML entity-expansion attack both weaponize the same size-amplification idea. Image and PDF decoders have repeatedly shipped memory-exhaustion bugs from oversized declared dimensions.</li>
+            <li><strong>GraphQL</strong> gave complexity attacks a new home: deeply nested or heavily aliased queries multiply resolver work from one small request. Depth limiting, cost analysis, and pagination caps are the standard defences — see <a href="graphql.html">GraphQL Security</a>.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why is checking an upload's declared uncompressed size not enough to stop a zip bomb?</summary>
+            <div class="answer">Because the declared size lives in the archive, and the archive is attacker-controlled — a malicious entry can claim it is 1&nbsp;KB and then stream gigabytes. The only number you can trust is the count of bytes you have actually decompressed. Enforce the cap on a running byte counter while streaming, and abort the instant it is exceeded, rather than trusting any size the file reports about itself.</div>
+          </details>
+          <details class="quiz">
+            <summary>An endpoint uses <code>limit = Number(req.query.limit) || 50</code>. Is that safe?</summary>
+            <div class="answer">No. The <code>|| 50</code> only supplies a default when <code>limit</code> is missing or zero. A request with <code>?limit=100000000</code> passes straight through and sizes a query and an in-memory array. You need a clamp — <code>Math.min(limit, MAX)</code> after validating it is a positive integer — so there is an actual ceiling, not just a floor.</div>
+          </details>
+          <details class="quiz">
+            <summary>Modern runtimes randomize their string hash. Does that mean hash-flooding is solved and I can ignore it?</summary>
+            <div class="answer">Mostly for the hash-collision variant specifically — SipHash-style seeding means an attacker cannot pre-compute colliding keys. But it only helps if you are patched, and it does nothing for the general problem of processing an unbounded number of keys or records. Keep the count cap regardless: it defends against both an unpatched runtime and plain volumetric abuse.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every decompression call (<code>extractall</code>, <code>gunzip</code>, <code>inflate</code>, image/PDF decode) enforces an entry-count and total-byte cap <em>before and during</em> expansion.</span></li>
+            <li><span>Size/byte limits are checked against bytes actually produced, never against sizes the input declares about itself.</span></li>
+            <li><span>Every request value that sizes a loop, allocation, query <code>LIMIT</code>, or page is clamped to a maximum, not merely given a default.</span></li>
+            <li><span>Request bodies and uploads have an enforced maximum size, and large inputs are streamed rather than buffered whole.</span></li>
+            <li><span>Untrusted strings used as map keys are bounded in count, and the runtime uses seeded/randomized string hashing (and is patched).</span></li>
+            <li><span>Nested/recursive input (JSON, XML, GraphQL) has depth and node-count limits so it cannot exhaust the stack or CPU.</span></li>
+            <li><span>Per-request timeouts and worker memory limits exist as a backstop for any cap that was missed.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>The vulnerability is <strong>input controlling worst-case cost</strong> — a small request buying a large amount of CPU or memory. No injected code required.</li>
+            <li>Three recurring shapes: <strong>hash-flooding</strong> (O(1)→O(n²)), <strong>decompression bombs</strong> (bytes→gigabytes), and <strong>unbounded counts/sizes</strong> from input.</li>
+            <li>The fix is <strong>limits</strong>: cap size, count, depth, and time — and <strong>clamp</strong>, don't just default.</li>
+            <li>Never trust a size the input declares about itself; cap the bytes you have actually produced, and keep runtimes patched for seeded hashing.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/407.html" target="_blank" rel="noopener">CWE-407</a> · <a href="https://cwe.mitre.org/data/definitions/400.html" target="_blank" rel="noopener">CWE-400</a> · <a href="https://owasp.org/www-community/attacks/Denial_of_Service" target="_blank" rel="noopener">OWASP: Denial of Service</a> · <a href="redos.html">ReDoS</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

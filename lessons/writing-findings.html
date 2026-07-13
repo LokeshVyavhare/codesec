@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Writing Findings: Severity, Repro &amp; Fixes — Sentinel</title>
+  <meta name="description" content="A finding nobody can act on is wasted work; how to structure reports, assign defensible severity, and write reproductions and fixes that get bugs closed." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%2334d399' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="writing-findings">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Writing Findings: Severity, Repro &amp; Fixes</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>A bug you found but nobody fixed is a bug you did not find.</strong> The report is the product of a security review, not a side effect of it. A good finding tells one engineer exactly what is wrong, how bad it is, how to see it for themselves, and what to change — in the time it takes to read a paragraph. Everything else is noise that gets your work triaged into "won't do".</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Think about who reads a finding and what they need. A developer needs to reproduce the bug and know what line to change. A team lead needs a defensible severity to slot it against every other thing competing for the sprint. A risk owner needs the business impact in one sentence. If your report forces any of them to schedule a meeting to understand it, you have added friction, and friction is where findings go to die.</p>
+          <p>So a finding is a small, self-contained argument with a fixed shape. Every strong one answers the same six questions:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Field</th><th>The question it answers</th></tr></thead>
+              <tbody>
+                <tr><td>Title</td><td>What is wrong, in one line, at what location?</td></tr>
+                <tr><td>Severity</td><td>How urgent is this relative to everything else?</td></tr>
+                <tr><td>Location</td><td>Exact file, line, function, endpoint, or commit.</td></tr>
+                <tr><td>Impact</td><td>What can an attacker actually <em>do</em>? Who gets hurt?</td></tr>
+                <tr><td>Reproduction</td><td>The concrete steps that prove it, copy-pasteable.</td></tr>
+                <tr><td>Remediation</td><td>The specific change that closes it, with a secure example.</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>Severity deserves its own discipline because it is the field people argue about and the field that decides whether anyone acts. Do not eyeball it. Break it into two axes — <strong>impact</strong> (how bad if exploited) and <strong>likelihood</strong> (how easy to reach and trigger) — and be explicit about both. Reachability changes everything: the same SQL injection is Critical on an unauthenticated public endpoint and Low behind an admin-only feature flag that three trusted staff can hit. The industry-standard way to make this defensible is a <a href="cve-cwe-cvss.html">CVSS</a> vector, which forces you to state each assumption so a reviewer can dispute the assumption rather than your gut.</p>
+          <div class="callout note">
+            <div class="callout-title">A finding is an argument, not an accusation</div>
+            Your job is to make the fix the path of least resistance. That means doing the reader's thinking for them: the impact sentence, the repro they can paste, the exact diff. A finding that says only "insecure" makes the developer do the analysis you were paid to do.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The "code" here is the finding itself. The same defects that make code weak — vagueness, unstated assumptions, no reproduction — make reports weak. Train your eye on the shape of a bad write-up the way you train it on a bad query.</p>
+
+          <h3>The impact line: hand-waving vs. concrete harm</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">finding.md</span><span class="lang">markdown</span></div>
+              <pre><code>## SQL Injection
+
+The search feature is vulnerable to SQL injection.
+This is a serious security issue and should be
+fixed as soon as possible. Best practices should
+be followed.</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">finding.md</span><span class="lang">markdown</span></div>
+              <pre><code>## SQL injection in product search (api/search.py:42)
+
+An unauthenticated user can read the entire `users`
+table, including password hashes, via the `q`
+parameter. `q` is concatenated into a raw SQL query
+(see line 42). This exposes all customer PII and
+enables credential-stuffing against other services.</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> words like "best practices", "serious", and "as soon as possible" with no subject. If the impact sentence does not name <em>who</em> can do <em>what</em> to <em>which data</em>, it is a placeholder, not a finding. Delete every adjective and check that a fact remains.</div>
+
+          <h3>Severity: an adjective vs. a defensible vector</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">finding.md</span><span class="lang">markdown</span></div>
+              <pre><code>**Severity: High**
+
+It's high because SQL injection is always
+critical and everyone knows it's dangerous.</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">finding.md</span><span class="lang">markdown</span></div>
+              <pre><code>**Severity: Critical (9.8)**
+CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H
+
+Network-reachable (AV:N), no auth (PR:N), no user
+interaction (UI:N). Full read/write of the DB
+(C:H/I:H). Reachable pre-login, so likelihood is
+high. If it were admin-only, PR:H would drop this
+to ~7.2 (High).</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a severity word with no reasoning behind it, or a rating that never mentions reachability. Ask "what one fact would lower this?" — a good severity already answers that. See <a href="triage.html">Triage &amp; Prioritization</a>.</div>
+
+          <h3>Reproduction &amp; fix: "trust me" vs. copy-pasteable proof</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">finding.md</span><span class="lang">markdown</span></div>
+              <pre><code>### Repro
+Just send a malicious payload to the search
+endpoint and you'll see it's injectable.
+
+### Fix
+Sanitize the input.</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">finding.md</span><span class="lang">markdown</span></div>
+              <pre><code>### Repro (returns all rows, proving injection)
+curl 'https://app.test/api/search?q=x%27+OR+%271%27%3D%271'
+
+### Fix — parameterize (api/search.py:42)
+- q = f"SELECT * FROM products WHERE name = '{q}'"
++ cur.execute(
++   "SELECT * FROM products WHERE name = %s", (q,))</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a repro nobody can run ("send a malicious payload") and a fix nobody can apply ("sanitize the input"). A real repro is a command or request you paste; a real fix is a diff or a named API, not a verb. If you cannot write the exact fix, say so and propose the pattern — never leave it as "sanitize".</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Here the "source" under review is your own backlog of findings. Weak reports are a defect class you can hunt for and lint, exactly like weak code. Two habits catch most of them.</p>
+
+          <h4>1. Audit the report set for missing required fields</h4>
+          <p>If your findings live as Markdown or YAML in a repo (or you export them from a tracker), grep for the ones missing a mandatory section. This surfaces the "we'll fill it in later" reports before they reach a developer:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># list finding files that lack a Reproduction, Severity, or Fix section
+rg -L --files-without-match -e '## *Repro' -e '## *Severity' -e '## *(Fix|Remediation)' findings/*.md
+
+# flag placeholder severities and vague fixes that slipped through
+rg -n -i 'severity:\s*(tbd|unknown|\?)|sanitize the input|best pract' findings/</code></pre>
+          </div>
+
+          <h4>2. Validate every CVSS vector, don't trust the label</h4>
+          <p>The severity <em>word</em> and the severity <em>vector</em> drift apart constantly — someone bumps "Medium" to "High" in a meeting but never edits the vector. Parse the vector and recompute the score so the label cannot lie. Feed the vector string to a real calculator:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># Paste any CVSS:3.1 vector into FIRST's official calculator to confirm the score
+# https://www.first.org/cvss/calculator/3.1#CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H
+# Or compute locally in CI with the reference lib:
+python -c "import cvss; print(cvss.CVSS3('CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H').scores())"
+# -> (9.8, 9.8, 9.8)   base / temporal / environmental</code></pre>
+          </div>
+          <div class="callout tip">
+            <div class="callout-title">Make the template do the work</div>
+            The most reliable quality control is a required-fields template in your issue tracker or repo. If a finding physically cannot be filed without a location, an impact sentence, a repro, and a CVSS vector, the weak ones never get created. Wire the two greps above into CI so a finding with a placeholder fails the build.
+          </div>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <p>The secure pattern for a finding is a fixed skeleton every report follows, so the reader always knows where to look:</p>
+          <ul>
+            <li><strong>One finding, one issue.</strong> Do not bundle five bugs into one report — each needs its own severity, its own fix, and its own path to closed. Split them so they can be triaged and tracked independently. See <a href="remediation-tracking.html">Remediation Tracking</a>.</li>
+            <li><strong>Location before prose.</strong> Lead the title with <code>file:line</code>, the endpoint, or the commit SHA. A developer should be able to jump to the code before reading a sentence.</li>
+            <li><strong>Impact in one plain sentence.</strong> "An unauthenticated attacker can X, exposing Y." No jargon, no adjectives — a fact the risk owner can weigh.</li>
+            <li><strong>A runnable repro.</strong> A <code>curl</code>, a request, a unit test, a screenshot with the exact input. If it needs setup, list the setup.</li>
+            <li><strong>A specific remediation with a secure example.</strong> Show the diff or name the exact API. Add defense-in-depth as a secondary note, not as the primary fix.</li>
+            <li><strong>Defense in depth for the reviewer.</strong> Note residual risk and any compensating controls so a risk owner can make an informed decision, not just a binary one.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">Broken "fix": inflating severity to force attention</div>
+            When findings get ignored, the tempting move is to mark everything Critical so someone finally acts. It backfires. The first time a "Critical" turns out to be a self-XSS reachable only by the victim, every future rating you write is discounted. Your credibility <em>is</em> the enforcement mechanism. Rate honestly, let the reachability facts speak, and escalate through process — not through inflated numbers. The mirror-image failure is burying a real Critical under ten cosmetic Lows; keep the signal-to-noise high in both directions.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>There is no single CWE for a badly written report — the weakness is process, not code. But the tools you lean on to make findings defensible are standards worth knowing. Severity is scored with <strong>CVSS</strong> (the <a href="https://www.first.org/cvss/" target="_blank" rel="noopener">FIRST CVSS specification</a>, currently v4.0 with v3.1 still in wide use). Root cause is classified with a <strong>CWE</strong> from the <a href="https://cwe.mitre.org/data/definitions/699.html" target="_blank" rel="noopener">MITRE CWE catalog</a>, which lets a triager see patterns across many findings. OWASP publishes a <a href="https://owasp.org/www-community/OWASP_Risk_Rating_Methodology" target="_blank" rel="noopener">Risk Rating Methodology</a> that separates likelihood from impact the same way this lesson does.</p>
+          <ul>
+            <li><strong>Consistency is the whole game.</strong> Studies of CVSS scoring repeatedly find that different analysts rate the same vulnerability differently — the value is not the exact number but that the <em>vector</em> exposes every assumption, so two people can find precisely where they disagree instead of arguing about the word "High".</li>
+            <li><strong>Bug-bounty programs live or die on report quality.</strong> Every major platform (HackerOne, Bugcrowd, GitHub Security Advisories) publishes report guidelines that ask for exactly these fields — clear impact, a reproducible PoC, and affected versions — because a triager who cannot reproduce a bug in minutes closes it as "not applicable". The economics reward findings that do the reader's work.</li>
+            <li><strong>The reproduction is the difference between a fix and a dispute.</strong> A finding with a copy-pasteable PoC gets fixed; the same bug described as "the endpoint is injectable" gets bounced back for clarification and stalls for weeks. When you find a real bug in the wild, follow <a href="disclosure.html">coordinated disclosure</a> and give the maintainer everything they need to confirm it fast.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why attach a CVSS vector instead of just writing "Severity: High"?</summary>
+            <div class="answer">Because the word is an opinion and the vector is an argument. The vector states every assumption — network-reachable, no auth, full data impact — so a reviewer who disagrees can point at the exact metric (maybe it needs auth, so PR:N is wrong) instead of arguing about the label. It makes severity <em>reproducible</em>: two people can compute the same score from the same facts, and disagreements localize to a single letter rather than a vibe.</div>
+          </details>
+          <details class="quiz">
+            <summary>A developer replies "I can't reproduce this." What is usually missing from your finding, and why does it matter?</summary>
+            <div class="answer">A concrete, runnable reproduction — the exact request, input, or unit test, plus any required setup or preconditions (specific user role, seed data, config flag). "Send a malicious payload" is not a repro. If the reader cannot see the bug themselves in a couple of minutes, they cannot confirm the fix worked either, so the finding stalls or gets closed as "not applicable". The repro is what converts your claim into their evidence.</div>
+          </details>
+          <details class="quiz">
+            <summary>Findings keep getting ignored, so a colleague suggests marking them all Critical. Why is that a bad fix?</summary>
+            <div class="answer">It spends the one currency you can't buy back: credibility. The first inflated "Critical" that turns out to be low-impact teaches every reader to discount your ratings, which hurts the <em>next</em> real Critical. Honest, reachability-based severity is what makes people act on your reports without re-checking them. If real findings are being ignored, fix that through process and SLAs (see <a href="remediation-tracking.html">Remediation Tracking</a>), not by lying with numbers.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>The title states what is wrong and where (<code>file:line</code>, endpoint, or commit) in one line.</span></li>
+            <li><span>The impact is one plain sentence naming who can do what to which data — no adjectives standing in for facts.</span></li>
+            <li><span>Severity carries a CVSS vector (or equivalent), and the reasoning references reachability, not just the vulnerability class.</span></li>
+            <li><span>The severity label and the CVSS vector agree — recompute the score to confirm.</span></li>
+            <li><span>The reproduction is copy-pasteable (a request, command, or test) and lists any required preconditions.</span></li>
+            <li><span>The remediation is a specific change — a diff or named API and a secure example — not a verb like "sanitize".</span></li>
+            <li><span>Each report covers exactly one finding, so it can be triaged and tracked to closure on its own.</span></li>
+            <li><span>No inflated ratings and no real issue buried under cosmetic ones — the severity distribution is honest in both directions.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>The report is the deliverable. A bug you found but nobody could act on is wasted work.</li>
+            <li>Every strong finding answers six questions: <strong>what, how bad, where, what impact, how to reproduce, how to fix</strong>.</li>
+            <li>Make severity defensible with a <strong>CVSS vector</strong> that separates impact from likelihood and exposes every assumption — reachability decides the number.</li>
+            <li>A repro is a command you can paste; a fix is a diff you can apply. "Sanitize the input" is neither.</li>
+            <li>Rate honestly. Your credibility is the mechanism that gets findings fixed — do not spend it on inflated severities.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://www.first.org/cvss/" target="_blank" rel="noopener">FIRST CVSS Specification</a> · <a href="https://owasp.org/www-community/OWASP_Risk_Rating_Methodology" target="_blank" rel="noopener">OWASP Risk Rating Methodology</a> · <a href="https://cwe.mitre.org/data/definitions/699.html" target="_blank" rel="noopener">MITRE CWE Catalog</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Vulnerability_Disclosure_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Vulnerability Disclosure Cheat Sheet</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

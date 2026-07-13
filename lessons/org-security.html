@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Org &amp; Enterprise: SSO, SCIM &amp; IP Allowlists — Sentinel</title>
+  <meta name="description" content="Scaling security beyond one repo: enforcing SSO and SCIM provisioning, IP allowlists, and 2FA across a whole GitHub organization." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23a78bfa' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="org-security">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Org &amp; Enterprise: SSO, SCIM &amp; IP Allowlists</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>One hardened repo does not make a secure organization.</strong> At org scale the weakest link is <em>identity</em>: who can authenticate, whether they still should, and from where. SSO decides who gets in, SCIM decides when they get cut off, and 2FA and IP allowlists shrink the ways an attacker can ride in on a stolen credential. Get these org-wide policies wrong and every repo inherits the hole at once.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>A GitHub organization is a container of repos, teams, and members. Each member authenticates with a <em>personal</em> GitHub account — an identity your company does not own. That is the core tension: your source code lives behind a login your IT department cannot directly disable. Org security is the set of policies that bolt a corporate identity boundary onto those personal accounts.</p>
+          <p>Three mechanisms do the heavy lifting, and it helps to see them as three separate questions:</p>
+          <ul>
+            <li><strong>SSO / SAML — "Can this person authenticate at all?"</strong> When you enable SAML single sign-on, a member's personal account must complete a login at your identity provider (Okta, Entra ID, Google) before it can touch org resources. You have moved the gate to a system you control.</li>
+            <li><strong>SCIM — "Should this person still have access?"</strong> SAML only checks identity at login time. SCIM (System for Cross-domain Identity Management) is the provisioning API that lets your IdP <em>create and revoke</em> access automatically. When HR disables someone in the IdP, SCIM deprovisions their org membership. Without it, deprovisioning is a manual checklist that eventually gets missed.</li>
+            <li><strong>Network &amp; factor policy — "By what means can they get in?"</strong> IP allowlists restrict access to known corporate/VPN ranges. A 2FA (two-factor) requirement forces every member to hold a second factor, so a leaked password alone is not enough.</li>
+          </ul>
+          <div class="callout note">
+            <div class="callout-title">This is a trust boundary, drawn at the org edge</div>
+            The same source → sink lens from the rest of the course applies here: the "source" is an outside human or a stolen credential, and the "sink" is your code and CI. SSO, SCIM, 2FA, and IP allowlists are the checks placed on that boundary. See <a href="trust-boundaries.html">Trust Boundaries</a> and the token-level view in <a href="github-access-model.html">Access Model</a>.
+          </div>
+          <p>The subtle failure mode is that these controls interact. SSO without <em>enforcement</em> is optional. SSO without SCIM lets ghosts linger. An IP allowlist that forgets automation locks out your own CI while the attacker, tunnelling through a compromised laptop, sails past. You have to reason about the policy set as a whole.</p>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>Org policy is configuration, not application code — but it is still reviewable text. Whether you manage it in the GitHub UI, the API, or Terraform, the weaknesses have a shape you can learn to see. These examples use the Terraform GitHub provider and the <code>gh</code> API, the forms most likely to live in a repo you review.</p>
+
+          <h3>1. SSO configured but not enforced</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">org.tf</span><span class="lang">terraform</span></div>
+              <pre><code>resource "github_organization_settings" "acme" {
+  billing_email = "it@acme.com"
+  # SAML app connected in the UI, but membership
+  # is NOT restricted to SSO-authenticated identities.
+  # Members can still use plain user/password + PAT.
+}
+# No enforcement => SSO is "available", not required.</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">org.tf</span><span class="lang">terraform</span></div>
+              <pre><code>resource "github_organization_settings" "acme" {
+  billing_email = "it@acme.com"
+}
+# Enforce SSO for every member, PAT, and SSH key.
+# (Set in Org &gt; Settings &gt; Authentication security:
+#  "Require SAML SSO authentication for all members".)
+# Every PAT/SSH key must then be SSO-authorized to
+# reach org resources.</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a connected SAML app is not the same as <em>required</em> SSO. In review, ask "is enforcement on?" Check the org's authentication settings for <em>Require SAML SSO</em>, and confirm that PATs and SSH keys must be SSO-authorized. Connected-but-optional SSO is a classic false sense of security.</div>
+
+          <h3>2. Manual offboarding instead of SCIM</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">offboard.sh</span><span class="lang">bash</span></div>
+              <pre><code># Runbook step, run by hand when someone leaves.
+# Easy to forget; runs late; misses outside collaborators.
+gh api -X DELETE "orgs/acme/members/$USERNAME"
+# IdP account disabled, but the GitHub membership
+# and their authorized PATs can linger for weeks.</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">provisioning.md</span><span class="lang">config</span></div>
+              <pre><code># SCIM enabled: the IdP is the source of truth.
+# Deactivating the user in Okta/Entra calls SCIM,
+# which revokes org membership AND their SSO
+# credential authorizations automatically.
+#
+# Terraform manages team membership by *group*, so
+# access is derived, never hand-maintained:
+resource "github_team_members" "platform" {
+  team_id = github_team.platform.id
+  # members synced from the IdP group via SCIM
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> offboarding described as a manual runbook step is a finding. Ask "when Okta disables an account, what happens in GitHub within the hour — automatically?" If the answer is "someone runs a script," ghosts will accumulate. Also check <em>outside collaborators</em>: SCIM covers members, not collaborators, so those need their own review.</div>
+
+          <h3>3. IP allowlist that forgets automation</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">allowlist.sh</span><span class="lang">bash</span></div>
+              <pre><code># Allowlist ON, only the office /24 permitted.
+gh api -X POST "orgs/acme/settings/ip-allow-list" \
+  -f value="203.0.113.0/24" -F is_active=true
+# GitHub Actions / Apps blocked too => team disables
+# the whole allowlist "to unblock CI." Now it's off.</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">allowlist.sh</span><span class="lang">bash</span></div>
+              <pre><code># Enroll the corporate/VPN ranges you actually use...
+gh api -X POST "orgs/acme/settings/ip-allow-list" \
+  -f value="203.0.113.0/24" -F is_active=true
+# ...and let installed GitHub Apps through by their
+# own published IPs, so CI is not collateral damage:
+gh api -X PATCH "orgs/acme" \
+  -F ip_allow_list_for_installed_apps_enabled=true</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> an allowlist that breaks CI gets switched off in a week. In review, confirm the allowlist covers real access paths (VPN egress, not just the office) <em>and</em> that "enable for installed GitHub Apps" is on so automation is not collateral damage. A disabled control is worth less than an honest note that says you have none.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Org policy rarely lives in one file, so the review is part config-audit, part API-audit. When policy is managed as code (Terraform, Pulumi, scripts), grep for the settings that <em>should</em> be present and flag their absence. Absence is the vulnerability here — an unset control is an open door.</p>
+
+          <h4>1. Inventory policy-as-code sinks</h4>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># Find where org policy is declared, then read each hit.
+rg -n "github_organization_settings|github_team_members|ip-allow-list|two_factor_requirement|scim|saml" \
+  --type-add 'iac:*.{tf,tfvars,yml,yaml,sh,json}' -tiac</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>What it means</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>SAML app connected, no "require SSO"</td><td>SSO is optional; local auth still works</td><td class="diff-advanced">Enforcement gap</td></tr>
+                <tr><td>Offboarding = manual script</td><td>No SCIM; deprovisioning gets missed</td><td class="diff-advanced">Ghost accounts</td></tr>
+                <tr><td>2FA "encouraged" not required</td><td>Password-only members exist</td><td class="diff-advanced">Credential-stuffing target</td></tr>
+                <tr><td>Team membership hand-listed</td><td>Drifts from IdP groups over time</td><td class="diff-core">Review sync source</td></tr>
+                <tr><td>Outside collaborators present</td><td>Outside SCIM/SSO scope</td><td class="diff-core">Enumerate &amp; justify each</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Audit live state with the API</h4>
+          <p>Configuration files show <em>intent</em>; the API shows <em>reality</em>. Verify the org actually enforces what the code claims:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">audit-org.sh</span><span class="lang">bash</span></div>
+            <pre><code># Is 2FA required org-wide, and is SSO enforced?
+gh api "orgs/acme" \
+  --jq '{twoFactorRequired: .two_factor_requirement_enabled,
+         ssoEnforced: .members_can_create_repositories}'
+
+# List members whose SSO identity is NOT linked
+# (i.e. they can still bypass your IdP):
+gh api "orgs/acme/team/all/members" --paginate \
+  --jq '.[].login' | sort -u
+# Cross-check against the IdP's active-user export.
+# Anyone in GitHub but not in the IdP is a ghost.</code></pre>
+          </div>
+          <p>For deeper posture reporting, GitHub Enterprise exposes the org <strong>audit log</strong> via API — query it for <code>org.update_default_repository_permission</code>, <code>org.disable_two_factor_requirement</code>, and SSO/SCIM events to catch a control being weakened after the fact.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Enforce, don't offer.</strong> Turn "Require SAML SSO for all members" on, and require every PAT and SSH key to be SSO-authorized. Connecting a SAML app without enforcement buys you almost nothing.</li>
+            <li><strong>Make the IdP the source of truth.</strong> Enable SCIM so provisioning and — critically — <em>deprovisioning</em> are automatic. Drive team membership from IdP groups, not hand-maintained lists, so access can never drift from employment status.</li>
+            <li><strong>Require 2FA org-wide,</strong> ideally with phishing-resistant factors (WebAuthn/passkeys or hardware keys) rather than SMS. This is the single highest-leverage control against credential theft.</li>
+            <li><strong>Layer network policy carefully.</strong> Use IP allowlists scoped to VPN egress, and enable the "for installed GitHub Apps" option so automation is not collateral damage. See <a href="branch-protection.html">Branch Protection</a> for the per-repo controls these org policies backstop.</li>
+            <li><strong>Least privilege at the org, too.</strong> Set the default repository permission to <em>read</em> (or none), keep the count of org owners small, and review outside collaborators on a schedule.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We turned on SSO" is not the same as "SSO is enforced"</div>
+            The most common org-security failure is a SAML app that is <em>connected but optional</em>. Members keep using password-plus-PAT auth that never touches your IdP, so disabling someone in Okta does nothing. Worse, some teams grant a broad blanket <em>bypass</em> exemption "for the bots" and forget it covers humans too. Enforcement — required SSO, required SCIM deprovisioning, required 2FA — is the control. Availability is not.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>This lesson has no single CWE badge because it is a <em>policy posture</em>, not one code bug — but the failure modes map cleanly to well-known weakness classes. Optional-when-it-should-be-required auth is <a href="https://cwe.mitre.org/data/definitions/1390.html" target="_blank" rel="noopener">CWE-1390: Weak Authentication</a>; ghost accounts that survive offboarding are <a href="https://cwe.mitre.org/data/definitions/613.html" target="_blank" rel="noopener">CWE-613: Insufficient Session/Credential Expiration</a>; and the underlying pattern of skipping an available control is <a href="https://cwe.mitre.org/data/definitions/1273.html" target="_blank" rel="noopener">CWE-1273</a>-style missing-restriction thinking. In OWASP terms this sits under <strong>A07:2021 – Identification and Authentication Failures</strong> and <strong>A01:2021 – Broken Access Control</strong>, applied at organization scale.</p>
+          <ul>
+            <li>The dominant real-world pattern is not an exotic exploit — it is <strong>stale access</strong>: contractors and departed employees whose GitHub org membership outlives their employment because deprovisioning was manual. SCIM exists precisely to close this window.</li>
+            <li>Attacks on developer platforms increasingly target <strong>the identity layer</strong>, not the code: phishing a maintainer's credential, then abusing a PAT that was never SSO-scoped. Enforced SSO plus phishing-resistant 2FA is what breaks that chain.</li>
+            <li>Because org policy applies to <em>every</em> repo at once, a single misconfiguration (default permission set to write, 2FA not required) is a force multiplier — which is exactly why it is worth auditing as carefully as any single vulnerability.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Your org has a SAML app connected in GitHub. A former employee, disabled in Okta yesterday, pushes to a repo today using a personal access token. How?</summary>
+            <div class="answer">SSO was connected but not <em>enforced</em>. Because "Require SAML SSO" was off, the member's account never depended on the IdP, and their PAT was never required to be SSO-authorized. Disabling them in Okta had no effect on GitHub. The fix is enforcement plus SCIM, so that deactivating the IdP account automatically revokes org membership and credential authorizations.</div>
+          </details>
+          <details class="quiz">
+            <summary>What does SCIM give you that SAML SSO alone does not?</summary>
+            <div class="answer">SAML checks identity at <em>login time</em>; it says nothing about the lifecycle of the account. SCIM is the provisioning channel that lets the IdP create and, crucially, <em>revoke</em> access automatically. Without SCIM, deprovisioning is a manual step that eventually gets skipped, leaving ghost accounts. SSO decides "can they log in right now"; SCIM decides "should this account exist at all."</div>
+          </details>
+          <details class="quiz">
+            <summary>A team enables an IP allowlist and CI immediately breaks. Why, and what is the right fix?</summary>
+            <div class="answer">GitHub Actions and installed GitHub Apps make requests from IP ranges that are not in your office/VPN allowlist, so they get blocked. The wrong fix — the common one — is to disable the whole allowlist "to unblock CI," removing the control entirely. The right fix is to enable "IP allowlist for installed GitHub Apps," which admits Apps by their own published ranges, and to make sure the allowlist includes real access paths like VPN egress, not just the office.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>SAML SSO is not just connected but <strong>required</strong> for all members, and PATs and SSH keys must be SSO-authorized.</span></li>
+            <li><span>SCIM provisioning is enabled so the IdP automatically deprovisions members when accounts are disabled.</span></li>
+            <li><span>Two-factor authentication is required org-wide, preferably with phishing-resistant factors (WebAuthn/hardware keys).</span></li>
+            <li><span>Team membership is driven from IdP groups, not hand-maintained lists that can drift from employment status.</span></li>
+            <li><span>IP allowlists (if used) cover real access paths and have "enable for installed GitHub Apps" turned on so CI is not blocked.</span></li>
+            <li><span>The org default repository permission is set to read/none, and the number of org owners is small and justified.</span></li>
+            <li><span>Outside collaborators are enumerated and justified, since they fall outside SSO/SCIM scope.</span></li>
+            <li><span>The audit log is monitored for events that weaken policy (2FA requirement disabled, default permission raised, SSO bypass granted).</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>At org scale the weakest link is <strong>identity</strong>: who can authenticate, whether they still should, and from where.</li>
+            <li><strong>Connected is not enforced.</strong> Optional SSO, encouraged 2FA, and manual offboarding are the three most common — and most costly — gaps.</li>
+            <li>SSO answers "can they log in," <strong>SCIM answers "should this account exist"</strong> — you need both to kill ghost accounts.</li>
+            <li>Org policy applies to every repo at once, so one misconfiguration is a force multiplier; audit live API state, not just intent in config.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://docs.github.com/en/organizations/managing-saml-single-sign-on-for-your-organization/about-identity-and-access-management-with-saml-single-sign-on" target="_blank" rel="noopener">GitHub: SAML SSO &amp; SCIM</a> · <a href="https://docs.github.com/en/organizations/keeping-your-organization-secure/managing-allowed-ip-addresses-for-your-organization/managing-allowed-ip-addresses-for-your-organization" target="_blank" rel="noopener">GitHub: IP allowlists</a> · <a href="https://owasp.org/Top10/A07_2021-Identification_and_Authentication_Failures/" target="_blank" rel="noopener">OWASP A07:2021</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Authentication Cheat Sheet</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

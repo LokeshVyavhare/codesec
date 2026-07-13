@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>HTTP Request Smuggling &amp; Desync — Sentinel</title>
+  <meta name="description" content="When a front-end and back-end parse the same HTTP request differently, an attacker can smuggle a second request past the front door. How CL.TE and TE.CL desync works, and how to shut it at the edge." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f2545b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="request-smuggling">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>HTTP Request Smuggling &amp; Desync</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Two servers, one byte stream, two different answers to the question "where does this request end?"</strong> A front-end proxy and a back-end server both read the same TCP connection, but they disagree about a request's length. The attacker exploits that gap to hide a <em>second</em> request inside the first. The front-end waves it through as body bytes; the back-end treats it as a fresh request — one that never passed the front door's auth, rate limits, or routing rules. The result is cache poisoning, credential theft, and requests attributed to other users.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>HTTP/1.1 keeps one TCP connection open and pipelines many requests back to back. It is a stream of bytes with no marker between requests, so each server must decide where one body ends and the next request begins. There are exactly two ways to signal a body's length, and the whole vulnerability lives between them:</p>
+          <ul>
+            <li><strong><code>Content-Length: 8</code></strong> — the body is the next 8 bytes.</li>
+            <li><strong><code>Transfer-Encoding: chunked</code></strong> — the body is a series of hex-sized chunks, ending with a <code>0</code> chunk and a blank line.</li>
+          </ul>
+          <p>The spec (RFC 9112) is clear: if <em>both</em> headers are present, <code>Transfer-Encoding</code> wins and <code>Content-Length</code> is ignored. But most deployments chain a front-end (CDN, load balancer, reverse proxy) in front of a back-end app server. If those two resolve the ambiguity differently, they carve the stream into requests at different boundaries. That disagreement is a <strong>desync</strong>.</p>
+          <p>Consider a request that carries both headers. The front-end honors <code>Content-Length</code>; the back-end honors <code>Transfer-Encoding</code>. This is the classic <strong>CL.TE</strong> case:</p>
+          <div class="code" data-lang="http">
+            <div class="code-bar"><span class="lang">http</span></div>
+            <pre><code>POST /search HTTP/1.1
+Host: shop.example
+Content-Length: 6
+Transfer-Encoding: chunked
+
+0
+
+GET /admin HTTP/1.1
+Foo: x</code></pre>
+          </div>
+          <p>The front-end reads <code>Content-Length: 6</code>, forwards exactly 6 body bytes — <code>0\r\n\r\n</code> — and calls the request complete. The back-end reads <code>Transfer-Encoding: chunked</code>, sees the <code>0</code> chunk, ends the body there, and treats everything after — <code>GET /admin ...</code> — as the <em>start of the next request on that connection.</em> That smuggled <code>GET /admin</code> gets <strong>prepended to whatever the next real user sends</strong>, corrupting their request or handing them a response meant for the admin path.</p>
+          <p><strong>TE.CL</strong> is the mirror image: the front-end honors chunked, the back-end honors <code>Content-Length</code>. Modern variants desync on one header — an obfuscated <code>Transfer-Encoding</code> that one parser accepts and the other rejects (<code>TE.TE</code>), or an HTTP/2 request downgraded to HTTP/1.1 that re-introduces the ambiguity at the translation layer (<strong>H2.CL / H2.TE</strong>).</p>
+          <div class="callout note">
+            <div class="callout-title">The trust boundary is the connection, not the request</div>
+            The front-end is supposed to be the trust boundary: it authenticates, rate-limits, and routes. Smuggling smuggles a request <em>past</em> that boundary by hiding it in a body the front-end already approved. The back-end then executes it with the front-end's implied blessing. This is the same "the internal network is not a trust boundary" lesson from <a href="microservice-trust.html">Microservice Trust</a> — applied to the reverse proxy hop.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>You rarely write the byte-level parser yourself — the bug lives in proxy config and framing hygiene. So the "code" here is deployment config and request-handling, and the tell is <strong>ambiguity left un-normalized between two hops.</strong></p>
+
+          <h3>1. A proxy that forwards ambiguous framing (nginx / config)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">edge.conf</span><span class="lang">nginx</span></div>
+              <pre><code>server {
+  listen 80;
+  # Old proxy speaks HTTP/1.1 upstream and
+  # forwards headers verbatim — including a
+  # request that has BOTH Content-Length and
+  # Transfer-Encoding. Front and back disagree.
+  location / {
+    proxy_pass http://app_backend;
+    proxy_http_version 1.1;
+  }
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">edge.conf</span><span class="lang">nginx</span></div>
+              <pre><code>server {
+  listen 80;
+  location / {
+    proxy_pass http://app_backend;
+    proxy_http_version 1.1;
+    # Reject the ambiguity before it desyncs.
+    # A request with both framing headers, or a
+    # malformed one, is dropped at the edge.
+    proxy_set_header Connection "";
+  }
+}
+# And in http{}: run a proxy that normalizes
+# framing (rejects CL+TE, strips bad TE) and
+# terminates the client connection per request.</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a reverse proxy that forwards client requests upstream without normalizing framing. Grep the edge config for <code>proxy_pass</code>/<code>upstream</code> and ask: does this component reject a request carrying <em>both</em> <code>Content-Length</code> and <code>Transfer-Encoding</code>? If it forwards verbatim, front and back can disagree. The durable fix lives at the proxy/CDN layer, not in app code.</p></div>
+
+          <h3>2. Hand-rolled framing in application code (Go)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">gateway.go</span><span class="lang">go</span></div>
+              <pre><code>// Custom gateway: reads the body using whichever
+// length header is present, preferring CL if set.
+func bodyLen(h http.Header) int {
+    if cl := h.Get("Content-Length"); cl != "" {
+        n, _ := strconv.Atoi(cl)
+        return n              // ignores Transfer-Encoding!
+    }
+    return readChunked(h)
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">gateway.go</span><span class="lang">go</span></div>
+              <pre><code>// If both framing headers are present, the request
+// is ambiguous by definition — reject it, do not
+// pick a winner. Never trust a raw Atoi either.
+func validateFraming(h http.Header) error {
+    _, hasCL := h["Content-Length"]
+    _, hasTE := h["Transfer-Encoding"]
+    if hasCL &amp;&amp; hasTE {
+        return errBadFraming   // 400, close conn
+    }
+    return nil
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> any code that <em>picks a winner</em> when both length signals are present, or that tolerates duplicate/whitespace-obfuscated <code>Transfer-Encoding</code> headers. The safe stance is not "prefer TE over CL" — it is "ambiguous means reject." Look for <code>Atoi</code>/<code>parseInt</code> on <code>Content-Length</code> with no cross-check against <code>Transfer-Encoding</code>.</p></div>
+
+          <h3>3. Connection reuse that lets a smuggle land (Node)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">proxy.js</span><span class="lang">javascript</span></div>
+              <pre><code>// Pooled keep-alive to the backend. A desynced
+// request poisons the pooled socket, so the NEXT
+// user's request is prefixed by the attacker's.
+const agent = new http.Agent({
+  keepAlive: true,
+  maxSockets: 50            // sockets shared across users
+});
+proxy.web(req, res, { agent });</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">proxy.js</span><span class="lang">javascript</span></div>
+              <pre><code>// Reject ambiguous framing up front; and prefer
+// HTTP/2 to the backend (single binary framing,
+// no CL/TE ambiguity) so a poisoned CL/TE stream
+// cannot be reconstructed downstream.
+if (req.headers['content-length'] &amp;&amp;
+    req.headers['transfer-encoding']) {
+  res.writeHead(400); return res.end();
+}
+// http2 backend connection, or close-per-request
+proxy.web(req, res, { agent: http2Agent });</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a shared keep-alive pool to the back-end is what makes smuggling <em>impactful</em> — the smuggled bytes sit on a socket another user reuses. Reused upstream connections are not a bug alone, but combined with un-normalized framing they turn one request into cross-user compromise. In review, pair "does it reject CL+TE?" with "is the poisoned socket shared?"</p></div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Request smuggling is a <strong>seam</strong> vulnerability: it lives between two components, so no single file "contains" it. Review targets are (1) every hop where one HTTP parser hands off to another, and (2) any code that reads request framing by hand.</p>
+
+          <h4>1. Inventory the hops and the framing code</h4>
+          <p>Map the request path — CDN → LB → proxy → app — and grep for hand-rolled framing and proxy wiring:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># framing headers read/written by hand + proxy config
+rg -n -i "transfer-encoding|content-length|proxy_pass|proxy_http_version|createProxy|httputil\.ReverseProxy|keepAlive|proxy_set_header" \
+  --type-add 'cfg:*.{conf,yaml,yml,toml}' -tcfg -tjs -tts -tgo -tpy</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Both framing headers tolerated</td><td>reads CL, ignores TE (or vice-versa)</td><td class="diff-advanced">Desync — reject instead</td></tr>
+                <tr><td>Obfuscated TE accepted</td><td><code>Transfer-Encoding: chunked</code> with trailing space / duplicate header</td><td class="diff-advanced">TE.TE desync</td></tr>
+                <tr><td>HTTP/2 → HTTP/1.1 downgrade</td><td>proxy re-serializes h2 to h1 upstream</td><td class="diff-core">Check CL/TE rebuild</td></tr>
+                <tr><td>Old/mismatched proxy + server</td><td>legacy nginx/HAProxy + modern app or vice-versa</td><td class="diff-core">Version-pair review</td></tr>
+                <tr><td>Framing rejected, conn closed on doubt</td><td>400 on CL+TE</td><td class="diff-intro">Safe</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Confirm it dynamically with Burp</h4>
+          <p>Static review finds the risky seams; a desync is confirmed by timing. Burp Suite's <strong>HTTP Request Smuggler</strong> extension automates the canonical probe: send a request whose smuggled prefix forces the back-end to wait for bytes that never arrive. If the connection hangs for the full timeout, one parser is counting a body the other already ended — a live desync.</p>
+          <div class="code" data-lang="http">
+            <div class="code-bar"><span class="file">CL.TE timing probe</span><span class="lang">http</span></div>
+            <pre><code>POST / HTTP/1.1
+Host: target
+Content-Length: 4
+Transfer-Encoding: chunked
+
+1
+A
+X
+
+# Front-end (CL:4) forwards "1\r\nA\r\n"; back-end
+# (TE) reads chunk "1"+"A", then waits for the next
+# chunk that never comes -&gt; response hangs = desync.</code></pre>
+          </div>
+          <div class="callout tip">
+            <div class="callout-title">Probe safely</div>
+            The timing technique detects desync <em>without</em> smuggling into another user's request. Only run active probes against systems you are authorized to test, and prefer time-based detection over payloads that could poison a shared production connection.
+          </div>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>End-to-end HTTP/2.</strong> HTTP/2 carries an explicit binary length in every frame — no CL-vs-TE ambiguity to disagree about. Speaking h2 from edge to origin removes the bug class outright; the remaining risk is the <em>downgrade</em> boundary, so eliminate h2→h1 re-serialization where you can.</li>
+            <li><strong>Normalize framing at the edge.</strong> Configure the front-end to <em>reject</em> any request carrying both <code>Content-Length</code> and <code>Transfer-Encoding</code>, or a malformed/duplicated/obfuscated <code>Transfer-Encoding</code>. Reject; do not "fix up" — rewriting ambiguity just moves the disagreement downstream.</li>
+            <li><strong>Make front-end and back-end agree.</strong> The bug is a <em>disagreement</em>: use the same well-maintained HTTP parser at both hops, keep both patched, and avoid pairing a lax legacy proxy with a strict modern server.</li>
+            <li><strong>Don't reuse the upstream connection across users.</strong> A fresh back-end connection per client request (or a close on any framing doubt) means a poisoned socket cannot reach the next victim — capping blast radius even if a desync slips through.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We block bad requests with a WAF regex" is not a fix</div>
+            You cannot pattern-match your way out of a parser disagreement. The dangerous request is <em>valid HTTP</em> to at least one of your servers — the exploit is precisely that the two parsers see different bytes. A front-end WAF reads the request the front-end's way, so the smuggled portion is invisible to it (it looks like opaque body). Blocklisting <code>Transfer-Encoding</code> values or the string <code>chunked</code> also breaks legitimate traffic and is trivially obfuscated. Fix the framing, don't filter the symptom.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Request smuggling is catalogued as <a href="https://cwe.mitre.org/data/definitions/444.html" target="_blank" rel="noopener">CWE-444: Inconsistent Interpretation of HTTP Requests ('HTTP Request Smuggling')</a>. It has no dedicated OWASP Top 10 category; it most naturally maps to A05:2021 – Security Misconfiguration (mismatched, mis-tuned proxy/server pairs) and enables consequences across the list.</p>
+          <ul>
+            <li>The modern era began with James Kettle's 2019 research <em>"HTTP Desync Attacks: Request Smuggling Reborn"</em>, which introduced the reliable timing-based detection technique and demonstrated it against major CDNs and cloud front-ends. His 2021 follow-up extended the class to <strong>HTTP/2 downgrade</strong> smuggling.</li>
+            <li>The impact is not theoretical: real bug-bounty reports have used desync to poison caches so unrelated users are served an attacker-controlled response, to capture other users' requests (session cookies and credentials included), and to bypass front-end access controls and reach internal admin paths.</li>
+            <li>It is a <strong>prevalence-by-architecture</strong> bug: almost every internet-facing app has a proxy in front of an origin, and any version-mismatch between those hops can reintroduce it — so re-test after infrastructure changes, not just at first review.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why is a request with both <code>Content-Length</code> and <code>Transfer-Encoding</code> dangerous, when the RFC clearly says "prefer Transfer-Encoding"?</summary>
+            <div class="answer">Because the danger is not which header is <em>correct</em> — it is that your two servers might resolve it <em>differently</em>. A legacy proxy, a CDN edge, and an app server may each implement the rule leniently or differently. If the front-end obeys CL and the back-end obeys TE, they slice the stream at different points, and the gap is a smuggled request. The safe rule is to reject the ambiguous request outright, not to trust the whole chain prefers the same header.</div>
+          </details>
+          <details class="quiz">
+            <summary>The smuggled bytes go to the <em>back-end</em>, which the attacker can't reach directly. So who actually gets hurt?</summary>
+            <div class="answer">Usually another user. The smuggled prefix sits on a keep-alive connection to the back-end. The next legitimate request that reuses that socket gets the attacker's bytes prepended — so the victim's request is corrupted or redirected, or its response (with cookies/CSRF token) is captured. Smuggling weaponizes <em>connection reuse</em>: the attacker poisons a shared pipe and a stranger drinks from it. That is why per-request upstream connections blunt the impact.</div>
+          </details>
+          <details class="quiz">
+            <summary>You added a WAF rule at the front-end to block suspicious bodies. Does that stop smuggling?</summary>
+            <div class="answer">No. The WAF parses the request the same way the front-end does — so the smuggled second request looks like opaque body bytes to it, exactly as it looks to the front-end. The whole point of the attack is that the two parsers disagree; a filter that shares one parser's view is blind to the other's. Real fixes address the framing itself: end-to-end HTTP/2, rejecting CL+TE at the edge, and matching/patching the parsers at both hops.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every proxy → origin hop is mapped, and each component's HTTP parser (and version) is known.</span></li>
+            <li><span>The front-end rejects requests that carry both <code>Content-Length</code> and <code>Transfer-Encoding</code> rather than picking a winner.</span></li>
+            <li><span>Obfuscated, duplicated, or whitespace-mangled <code>Transfer-Encoding</code> headers are rejected, not normalized and forwarded.</span></li>
+            <li><span>No hand-rolled framing code reads one length header while ignoring the other (grep <code>Content-Length</code>/<code>Transfer-Encoding</code> parsing).</span></li>
+            <li><span>HTTP/2 is used end-to-end where possible; any h2→h1 downgrade at a hop is reviewed for CL/TE reconstruction.</span></li>
+            <li><span>Front-end and back-end run compatible, patched HTTP implementations — no lax-legacy-plus-strict-modern mismatch.</span></li>
+            <li><span>Upstream connections are not blindly reused across users, or the front-end closes the connection on any framing doubt.</span></li>
+            <li><span>A timing-based desync probe (e.g. Burp HTTP Request Smuggler) was run against the deployed chain after infra changes.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Smuggling is a <strong>parser disagreement</strong>: two servers slice one byte stream into requests at different points, and the gap is a hidden request.</li>
+            <li>The classic vectors are <strong>CL.TE</strong> and <strong>TE.CL</strong> — a request carrying both length headers that the front-end and back-end resolve differently.</li>
+            <li>The blast radius comes from <strong>shared keep-alive connections</strong>: a poisoned socket hands the attacker's bytes to the next user.</li>
+            <li>The durable fixes are <strong>end-to-end HTTP/2</strong> and <strong>rejecting ambiguous framing at the edge</strong> — never a WAF regex.</li>
+            <li>It is a <strong>seam bug</strong>: it hides between components, so review the hops and re-test after any infrastructure change.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/444.html" target="_blank" rel="noopener">CWE-444</a> · <a href="https://portswigger.net/web-security/request-smuggling" target="_blank" rel="noopener">PortSwigger Web Security Academy: Request Smuggling</a> · <a href="https://www.rfc-editor.org/rfc/rfc9112#name-message-body-length" target="_blank" rel="noopener">RFC 9112 §6.3 — Message Body Length</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

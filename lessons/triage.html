@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>When Tools Lie: Triage, False Positives &amp; Prioritization — Sentinel</title>
+  <meta name="description" content="Every scanner floods you; disciplined triage and honest prioritization are the skills that turn a wall of alerts into fixed bugs." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%2334d399' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="triage">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>When Tools Lie: Triage, False Positives &amp; Prioritization</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>A scanner is a smoke detector, not a firefighter.</strong> It reports where smoke <em>might</em> be, and it reports a lot. Left unsorted, that flood trains a team to ignore alerts — the worst possible outcome, because the one real fire hides in the noise. Triage is the discipline of turning raw findings into a short, ranked, trustworthy list of things to actually fix. Get it wrong and you either drown in false positives or ship the exploitable bug you skimmed past.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Every automated scanner makes an <strong>approximation</strong>. A SAST tool like Semgrep or CodeQL models your code and asks "could tainted data reach this dangerous sink?" It errs toward saying <em>yes</em>, because a missed bug (a <strong>false negative</strong>) is invisible and a spurious alert (a <strong>false positive</strong>) is merely annoying. Vendors tune for recall over precision. The consequence lands on your desk: a report that is mostly noise with real signal buried inside.</p>
+          <p>Four buckets sort every finding. Learn them cold:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Bucket</th><th>Meaning</th><th>What you do</th></tr></thead>
+              <tbody>
+                <tr><td><strong>True positive</strong></td><td>The bug is real and reachable</td><td>Fix it; rank by exploitability</td></tr>
+                <tr><td><strong>False positive</strong></td><td>The tool is wrong — no real weakness</td><td>Suppress with a documented reason</td></tr>
+                <tr><td><strong>True but unexploitable</strong></td><td>Technically present, no viable path</td><td>Lower priority; note why, don't ignore</td></tr>
+                <tr><td><strong>False negative</strong></td><td>A real bug the tool missed</td><td>Why you still review by hand</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>The middle two are where judgement lives. A SQL-injection alert on a query built from a hard-coded constant is a false positive: the "tainted" value never came from a user. A path-traversal finding behind an admin-only feature flag that is compiled out in production is true-but-unexploitable. Neither should be fixed with the same urgency as an unauthenticated injection on your login page — but only one is safe to silence.</p>
+          <div class="callout note">
+            <div class="callout-title">Precision, recall, and why the flood exists</div>
+            <em>Recall</em> is the share of real bugs the tool catches; <em>precision</em> is the share of its alerts that are real. Scanners are tuned for high recall, so precision suffers. Independent evaluations of SAST tools routinely show large fractions of findings are not exploitable in context. That is not a broken tool — it is the design trade-off, and triage is how you pay it back.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>Triage happens against real code, not abstract severities. Here the "fix" is often a correct <em>verdict</em> plus a change that makes the verdict permanent — either a real remediation or an honest, auditable suppression. Train your eye on when an alert is genuinely dead versus merely inconvenient.</p>
+
+          <h3>1. A false positive — suppress it honestly (Python + Semgrep)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">report.py</span><span class="lang">python</span></div>
+              <pre><code># Semgrep flags: "f-string in execute() — SQL injection"
+def daily_report(conn):
+    table = "sales_2024"            # constant, not user input
+    q = f"SELECT count(*) FROM {table}"
+    # A blanket "# nosemgrep" here hides EVERY future
+    # rule on this line — including a real one added later.
+    return conn.execute(q)  # nosemgrep</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">report.py</span><span class="lang">python</span></div>
+              <pre><code>def daily_report(conn):
+    table = "sales_2024"            # constant, not user input
+    q = f"SELECT count(*) FROM {table}"
+    # Scoped to ONE rule, with a reason a reviewer can audit.
+    # nosemgrep: python-sqli-fstring  # table is a compile-time constant
+    return conn.execute(q)</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a bare, rule-less suppression comment (<code>#&nbsp;nosemgrep</code>, <code>// codeql[js/sql-injection]</code> with no note, <code>@SuppressWarnings("all")</code>). A blanket suppression silences future rules too. A good suppression names the <em>specific</em> rule and states <em>why</em> it is a false positive, so the next reviewer can re-check the claim.</div>
+
+          <h3>2. True but unexploitable — rank, don't fix first (JavaScript / SCA)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">panic-patch.txt</span><span class="lang">text</span></div>
+              <pre><code>SCA alert: lodash &lt; 4.17.21  —  CVE prototype pollution  —  CVSS 9.8
+Reaction: drop everything, emergency-patch prod tonight.
+
+But: the only import is in scripts/build-icons.js,
+a dev-time build helper. It never runs in the deployed
+service and takes no attacker-controlled input.
+Panic spent the incident budget on a non-issue.</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">triage-note.md</span><span class="lang">markdown</span></div>
+              <pre><code>lodash 4.17.11 → prototype-pollution advisory (CVSS 9.8)
+- Reachability: dev/build dependency only, not in runtime bundle
+- EPSS: low; not on CISA KEV
+- Verdict: TRUE, LOW priority. Schedule with routine bumps.
+- Action: `npm audit fix` in next maintenance PR; add
+  regression note so it can't creep into runtime deps.</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a scary CVSS number with no <em>reachability</em> check. Ask three questions before you rank: is the vulnerable code path actually called? does attacker-controlled data reach it? what does exploitation buy the attacker here? A 9.8 in a dev-only build script outranks nothing on your public API. See <a href="epss-kev-advisories.html">Prioritizing with EPSS &amp; KEV</a> and <a href="sca.html">Software Composition Analysis</a>.</div>
+
+          <h3>3. The buried true positive — don't skim (Java)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">FileController.java</span><span class="lang">java</span></div>
+              <pre><code>// Alert #438 of 512. Fatigue says "probably noise". It is not.
+@GetMapping("/files")
+public byte[] get(@RequestParam String name) throws IOException {
+    // name reaches the filesystem directly — real path traversal
+    return Files.readAllBytes(Paths.get("/data/", name));
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">FileController.java</span><span class="lang">java</span></div>
+              <pre><code>@GetMapping("/files")
+public byte[] get(@RequestParam String name) throws IOException {
+    Path base = Paths.get("/data/").toRealPath();
+    Path target = base.resolve(name).normalize().toRealPath();
+    if (!target.startsWith(base)) throw new AccessDeniedException(name);
+    return Files.readAllBytes(target);
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> alert fatigue. When a tool cries wolf 500 times, the 501st — a genuine, unauthenticated, request-parameter-to-sink flow — gets waved through. Triage in <em>severity-first</em> order and confirm the taint path by hand before you dismiss. The cost of one skimmed true positive is the whole point of the exercise.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Triage is not just reacting to a dashboard — it is actively auditing the scanner's output and the suppressions that hide it. Two moves matter most: inventory what has been silenced, and prove a taint path before you trust the tool's verdict either way.</p>
+
+          <h4>1. Inventory every suppression in the tree</h4>
+          <p>Suppressions are technical debt with a security label. Grep them so nothing hides forever:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># every inline suppression across common scanners/languages
+rg -n "nosemgrep|nosec|codeql\[|SuppressWarnings|# type: ignore|eslint-disable|noqa" \
+   --type-add 'code:*.{py,js,ts,java,go,rb,php}' -tcode</code></pre>
+          </div>
+          <p>Read each hit. A suppression without a rule id and a reason is itself a finding: it may be masking a live bug. Track these the same way you track open vulnerabilities — see <a href="remediation-tracking.html">Risk Acceptance &amp; Tracking</a>.</p>
+
+          <h4>2. Sort and de-duplicate the SARIF, don't eyeball it</h4>
+          <p>Most scanners emit SARIF. Rank findings by severity and collapse duplicates before a human ever looks, so triage starts with signal, not volume:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># highest-severity findings first, from a SARIF report
+jq -r '.runs[].results
+       | sort_by(.properties.severity // .level)
+       | reverse[]
+       | "\(.level)\t\(.ruleId)\t\(.locations[0].physicalLocation.artifactLocation.uri)"' \
+   results.sarif | sort -u</code></pre>
+          </div>
+
+          <h4>3. Cut false positives at the source with taint mode</h4>
+          <p>The most durable triage is a better rule. A syntactic pattern ("f-string in <code>execute()</code>") fires on constants too; a <strong>taint</strong> rule only fires when data flows from a real source to the sink, killing whole classes of false positive:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">sqli-taint.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: python-sqli-taint
+    languages: [python]
+    severity: ERROR
+    mode: taint
+    message: user input reaches a SQL execute() — parameterize it
+    pattern-sources:
+      - pattern: flask.request.$ANY
+    pattern-sinks:
+      - pattern: $CUR.execute(...)
+    # constants and sanitized values never light up → far less noise</code></pre>
+          </div>
+          <p>See <a href="semgrep.html">Writing Semgrep Rules</a> and <a href="taint-mapping.html">Taint Mapping</a>. Feed confirmed false positives back into your rules; every one you encode is a batch of future noise you never triage again.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Rank by exploitability × impact, not by CVSS alone.</strong> A base score describes the bug in the abstract. Your job is the bug <em>here</em>: is the path reachable, is the input attacker-controlled, what does compromise yield? Layer real-world signal on top — <a href="epss-kev-advisories.html">EPSS</a> for likelihood, the CISA KEV catalog for known-exploited bugs. See also <a href="cve-cwe-cvss.html">CVE, CWE &amp; CVSS</a>.</li>
+            <li><strong>Confirm before you fix or dismiss.</strong> Reproduce a true positive; trace the taint path for a suspected false positive. A verdict without evidence is a guess, and guesses rot into either wasted work or a shipped vulnerability.</li>
+            <li><strong>Suppress narrowly and with a reason.</strong> Scope every suppression to a single rule, attach a one-line justification, and prefer suppressions that live in code review history over a global ignore file nobody reads. A suppression is a claim; make it auditable.</li>
+            <li><strong>Close the loop with rules and tests.</strong> Turn confirmed false positives into refined rules; turn confirmed true positives into regression tests so the bug cannot silently return. See <a href="remediation-tracking.html">Remediation Tracking</a>.</li>
+            <li><strong>Write the finding so someone can act.</strong> Ranking is worthless if the fix guidance is vague. See <a href="writing-findings.html">Writing Findings</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">The broken "fix": suppress-to-green</div>
+            The most dangerous triage anti-pattern is bulk-suppressing to make the dashboard show zero. Adding <code>--exit-zero</code>, a repo-wide ignore list, or a blanket <code>@SuppressWarnings("all")</code> does not remove risk — it removes your <em>visibility</em> of risk, and it silences every future finding on those paths, including real ones. Green because you fixed the bugs is safety. Green because you hid them is a breach with a countdown.
+          </div>
+          <div class="callout warn">
+            <div class="callout-title">The other broken "fix": fix-everything-now</div>
+            Treating all findings as P1 is its own failure. It burns the team out, trains them to distrust the tool, and spends the same effort on a dev-only build script as on an unauthenticated RCE. Prioritization is triage; refusing to prioritize is just fatigue with extra steps.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Triage is a methodology, not a single weakness, so it has no CWE of its own — but the buckets you sort into are CWEs. Every finding you keep should map to one (for example <a href="https://cwe.mitre.org/data/definitions/89.html" target="_blank" rel="noopener">CWE-89</a> SQL injection or <a href="https://cwe.mitre.org/data/definitions/22.html" target="_blank" rel="noopener">CWE-22</a> path traversal), and the errors triage guards against are themselves catalogued: dismissing a real bug is a downstream <a href="https://cwe.mitre.org/data/definitions/1164.html" target="_blank" rel="noopener">CWE-1164</a> (irrelevant/ignored code and alerts) failure, and over-suppression is how <a href="https://cwe.mitre.org/data/definitions/1006.html" target="_blank" rel="noopener">bad coding practices</a> survive review. On the process side, OWASP's DevSecOps and SAMM guidance treats <strong>triage and false-positive management</strong> as a first-class activity, not an afterthought.</p>
+          <ul>
+            <li><strong>Alert fatigue is a documented, measured problem.</strong> Studies of static-analysis adoption consistently find that high false-positive rates are the top reason teams abandon a tool. When most alerts are noise, humans stop reading them — and the one true positive dies in the queue. The failure is organizational, not just technical.</li>
+            <li><strong>Reachability changes the answer, not just the priority.</strong> Modern SCA tooling adds reachability analysis precisely because a large share of dependency CVEs are never invoked by the host application. A CVSS 9.8 in unreachable code is real and low-priority at the same time; conflating "severe" with "urgent" is the classic triage error.</li>
+            <li><strong>Suppressions are audit trails.</strong> Frameworks like SARIF and platforms like GitHub code scanning record who dismissed an alert, when, and why (false positive, won't fix, used in tests). That history is what lets a later reviewer re-open a bad dismissal — which is exactly why a bare, reasonless suppression is a liability.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>An SCA tool reports a CVSS 9.8 in a transitive dependency. What do you check before deciding how urgent it is?</summary>
+            <div class="answer">Reachability and impact, not the score. Is the vulnerable function actually called from your code? Does attacker-controlled input reach it? What does exploitation yield in <em>your</em> deployment? Layer on EPSS (likelihood of exploitation) and the CISA KEV catalog (known to be exploited in the wild). A 9.8 in a dev-only build script that never runs in production is genuinely low urgency; a medium-scored bug on your login path may be your top priority.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why is a bare <code>// nosemgrep</code> (no rule id, no reason) worse than no suppression at all?</summary>
+            <div class="answer">It silences <em>every</em> rule on that line, now and in the future — including a real vulnerability a new rule would have caught. And it carries no justification, so no reviewer can tell whether the original dismissal was correct. A good suppression names the specific rule and states why the finding is a false positive, turning a silent hole into an auditable claim someone can re-check.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your dashboard is finally green because you added a repo-wide ignore file. Is the codebase safer?</summary>
+            <div class="answer">No — you traded visibility for a number. Green from fixing bugs is safety; green from hiding them is a breach on a timer. Worse, a blanket ignore suppresses future findings too, so real bugs introduced later never surface. The right move is to triage each finding to a documented verdict: fix, narrowly suppress with a reason, or accept the risk explicitly and track it.</div>
+          </details>
+          <details class="quiz">
+            <summary>How do you keep a confirmed false positive from wasting a reviewer's time next month?</summary>
+            <div class="answer">Encode the verdict. If the rule was too broad (e.g. firing on constants), refine it into taint mode so it only fires on real source-to-sink flows. If suppression is genuinely needed, scope it to the one rule with a justification. Either way the knowledge lives in the tooling, not in one engineer's memory, and the same noise never gets re-triaged.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Findings are triaged in severity-first order, so alert fatigue can't bury a high-impact true positive at the bottom of the queue.</span></li>
+            <li><span>Every kept finding has a confirmed verdict — true positive, false positive, or true-but-unexploitable — backed by a reachability or taint-path check, not a guess.</span></li>
+            <li><span>Priority is set by exploitability × impact in context, enriched with EPSS and CISA KEV, not by CVSS base score alone.</span></li>
+            <li><span>Every suppression names a specific rule id and states a reason a later reviewer can audit; no blanket or reasonless silencing exists.</span></li>
+            <li><span>The tree has been grepped for inline suppressions (<code>nosemgrep</code>, <code>nosec</code>, <code>SuppressWarnings</code>, <code>eslint-disable</code>) and each is justified or removed.</span></li>
+            <li><span>No "suppress-to-green" shortcuts (repo-wide ignore files, <code>--exit-zero</code>) are hiding live risk behind a passing dashboard.</span></li>
+            <li><span>Confirmed false positives are fed back into refined/taint rules, and confirmed true positives get regression tests so neither returns silently.</span></li>
+            <li><span>Accepted risks are tracked with an owner and a review date, not silently dismissed.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Scanners optimize for recall, so they flood you with false positives by design; triage is how you pay that trade-off back into a short, trustworthy list.</li>
+            <li>Sort every finding into true positive, false positive, or true-but-unexploitable — and never confuse "severe" (CVSS) with "urgent" (exploitable here, now).</li>
+            <li>Confirm before you fix or dismiss: reproduce true positives, trace the taint path for suspected false positives.</li>
+            <li>Suppress narrowly and auditably; a bare, reasonless suppression is a silent hole and hides future bugs too.</li>
+            <li>Encode verdicts back into rules and tests so the same noise — and the same bug — never comes back.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://owasp.org/www-project-devsecops-guideline/" target="_blank" rel="noopener">OWASP DevSecOps Guideline</a> · <a href="https://owasp.org/www-project-software-assurance-maturity-model/" target="_blank" rel="noopener">OWASP SAMM</a> · <a href="https://www.first.org/epss/" target="_blank" rel="noopener">FIRST EPSS</a> · <a href="https://www.cisa.gov/known-exploited-vulnerabilities-catalog" target="_blank" rel="noopener">CISA KEV Catalog</a> · <a href="https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html" target="_blank" rel="noopener">SARIF 2.1.0 spec</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

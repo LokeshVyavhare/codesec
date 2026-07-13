@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Prioritizing with EPSS, KEV &amp; Advisories — Sentinel</title>
+  <meta name="description" content="Severity alone does not tell you what to fix first — EPSS, the CISA KEV catalog, and advisories add the exploitation reality." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%235b9dff' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="epss-kev-advisories">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Prioritizing with EPSS, KEV &amp; Advisories</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>A CVSS score tells you how bad a vulnerability could be — not how likely anyone is to actually attack it.</strong> If you patch strictly by severity, you drown in "critical" findings while the one bug being exploited in the wild sits in your backlog. Three public signals fix that: <strong>EPSS</strong> estimates the probability a bug gets exploited soon, the <strong>CISA KEV catalog</strong> lists bugs known to be exploited right now, and <strong>advisories</strong> tell you what is actually affected in your code. Combine them and your patch queue starts matching reality.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>The <a href="cve-cwe-cvss.html">CVE / CWE / CVSS</a> lesson gives you the vocabulary: a CVE is the unique ID, a CWE is the weakness class, and a CVSS base score (0.0–10.0) rates intrinsic severity. The trap is treating that base score as a to-do priority. It is not. CVSS answers <em>"if exploited, how much damage?"</em> — it says nothing about whether exploitation is happening. And the scores cluster high: a large fraction of all published CVEs score 7.0 or above, so "fix everything ≥ 7" is the same as "fix everything," which is not a plan.</p>
+          <p>You need a second axis: <strong>likelihood of exploitation</strong>. Three data sources supply it.</p>
+          <ul>
+            <li><strong>EPSS (Exploit Prediction Scoring System)</strong>, maintained by FIRST.org, publishes a daily probability from 0 to 1 that a given CVE will be exploited in the next 30 days. It is a data-driven model trained on real exploitation telemetry, so a score of 0.94 means "very likely to be attacked soon" and 0.002 means "almost certainly not." Every scored CVE also gets a <em>percentile</em>, which is handy for thresholds.</li>
+            <li><strong>CISA KEV (Known Exploited Vulnerabilities catalog)</strong> is a curated list of CVEs with confirmed, in-the-wild exploitation. Membership is binary and authoritative: if a CVE is in KEV, attackers <em>are</em> using it. It carries no probability — it is past the point of prediction.</li>
+            <li><strong>Advisories</strong> — GitHub Security Advisories (GHSA), vendor bulletins, and distro trackers — tell you the affected version ranges, the fixed version, and whether the vulnerable code path is even reachable in your usage. This is what turns a global CVE into a decision about <em>your</em> repository.</li>
+          </ul>
+          <div class="callout note">
+            <div class="callout-title">Two axes, not one</div>
+            Think of every finding as a point on a grid: <strong>impact</strong> (CVSS) on one axis, <strong>likelihood</strong> (EPSS / KEV) on the other. The urgent quadrant is high-impact <em>and</em> high-likelihood. KEV membership overrides everything — it is likelihood confirmed as 100%. This is the same discipline you apply when you <a href="triage.html">triage scanner output</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>You rarely "see" this bug in application logic — you see it in the <strong>prioritization code and policy</strong> that decides what gets patched. The tell is always the same: a decision made from severity alone, with no exploitation signal in the inputs.</p>
+
+          <h3>Triage script: sorting the backlog</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">triage.py</span><span class="lang">python</span></div>
+              <pre><code># "Fix the highest CVSS first." Feels right, is wrong.
+def order_backlog(findings):
+    # each finding: {"cve", "cvss", ...}
+    return sorted(findings,
+                  key=lambda f: f["cvss"],
+                  reverse=True)</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">triage.py</span><span class="lang">python</span></div>
+              <pre><code>def priority(f):
+    # KEV = actively exploited → always first.
+    if f["in_kev"]:
+        return (3, f["cvss"])
+    # then likely-to-be-exploited (EPSS probability).
+    if f["epss"] &gt;= 0.5:
+        return (2, f["cvss"])
+    if f["cvss"] &gt;= 7.0:
+        return (1, f["cvss"])
+    return (0, f["cvss"])
+
+def order_backlog(findings):
+    return sorted(findings, key=priority, reverse=True)</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a sort or ranking whose <code>key</code> reads only <code>cvss</code> / <code>severity</code>. Real prioritization keys on <code>in_kev</code> and <code>epss</code> first, and uses CVSS only to break ties within a likelihood band.</div>
+
+          <h3>CI gate: what blocks the build</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">gate.sh</span><span class="lang">bash</span></div>
+              <pre><code># Fails on every High/Critical. Devs learn to ignore it.
+count=$(jq '[.vulnerabilities[]
+  | select(.cvss &gt;= 7.0)] | length' scan.json)
+if [ "$count" -gt 0 ]; then
+  echo "Blocking: $count high-severity findings"
+  exit 1
+fi</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">gate.sh</span><span class="lang">bash</span></div>
+              <pre><code># Hard-block on real risk; warn (don't block) on the rest.
+block=$(jq '[.vulnerabilities[]
+  | select(.in_kev == true
+        or (.epss // 0) &gt;= 0.5)] | length' scan.json)
+warn=$(jq '[.vulnerabilities[]
+  | select(.cvss &gt;= 7.0)] | length' scan.json)
+echo "::warning::$warn high-severity (review, not blocking)"
+if [ "$block" -gt 0 ]; then
+  echo "Blocking: $block KEV/high-EPSS findings"
+  exit 1
+fi</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a build gate keyed to a bare <code>cvss</code> / <code>severity</code> threshold. A gate that <em>blocks everyone</em> gets muted by everyone. Block on the exploitation signal (KEV, high EPSS); demote pure-severity findings to a non-blocking warning.</div>
+
+          <h3>Dependency policy: enriching a finding</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">policy.yml</span><span class="lang">yaml</span></div>
+              <pre><code># SCA policy: severity is the only input.
+fail_on:
+  severity: [critical, high]
+# every transitive High blocks the merge → alert fatigue
+</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">policy.yml</span><span class="lang">yaml</span></div>
+              <pre><code>fail_on:
+  known_exploited: true      # any CISA KEV entry
+  epss_score: 0.5            # or high predicted likelihood
+  reachable: true            # advisory says our code path is affected
+warn_on:
+  severity: [critical, high] # visible, but not a merge blocker
+</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> an SCA / dependency policy whose <code>fail_on</code> lists only <code>severity</code>. Modern scanners expose <code>known_exploited</code>, <code>epss</code>, and reachability fields — if the policy ignores them, it is prioritizing by impact alone. See <a href="sca.html">Software Composition Analysis</a>.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>You are hunting for <strong>decisions made from severity alone</strong> — in CI configs, triage scripts, scanner policies, and dashboards. Inventory the places a threshold gets applied, then check whether an exploitation signal is anywhere in the inputs.</p>
+
+          <h4>1. Inventory the severity-only gates</h4>
+          <p>Grep the repo (and infra/policy files) for bare severity thresholds and sort keys:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># severity thresholds / sorts with no KEV or EPSS nearby
+rg -n --type-add 'cfg:*.{yml,yaml,sh,py,js,ts,json,tf}' -tcfg \
+  -e 'cvss\s*[&gt;=]=?\s*[0-9]' \
+  -e 'severity.*(critical|high)' \
+  -e 'fail[_-]?on' \
+  -e 'sort.*(cvss|severity)'
+# then, for each hit, confirm whether KEV/EPSS is used at all:
+rg -nli 'kev|known.?exploited|epss' .   # few/no hits = severity-only shop</code></pre>
+          </div>
+
+          <h4>2. Judge each gate</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Bare severity gate</td><td><code>fail_on: severity: [high]</code></td><td class="diff-advanced">Noisy — will be ignored</td></tr>
+                <tr><td>CVSS-only sort</td><td><code>sort(key=lambda f: f.cvss)</code></td><td class="diff-advanced">Mis-prioritizes</td></tr>
+                <tr><td>KEV / EPSS in the inputs</td><td><code>select(.in_kev or .epss&gt;=.5)</code></td><td class="diff-intro">Sound</td></tr>
+                <tr><td>Reachability-aware</td><td>advisory + call-path check</td><td class="diff-intro">Best signal</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Enrich with the real data sources</h4>
+          <p>Both signals are free public APIs — verify a finding directly. EPSS comes from FIRST.org; KEV is a single JSON feed from CISA:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">enrich.sh</span><span class="lang">bash</span></div>
+            <pre><code>CVE=CVE-2021-44228
+
+# EPSS probability + percentile for one CVE
+curl -s "https://api.first.org/data/v1/epss?cve=$CVE" \
+  | jq '.data[] | {cve, epss, percentile}'
+
+# Is it in the CISA KEV catalog?
+curl -s https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json \
+  | jq --arg c "$CVE" '.vulnerabilities[] | select(.cveID==$c)
+        | {cveID, dateAdded, dueDate}'</code></pre>
+          </div>
+          <p>Most SCA scanners (Trivy, Grype, and dependency dashboards) can now annotate findings with EPSS and a KEV flag directly — prefer wiring those fields into your gate over scraping the APIs by hand.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Rank on two axes.</strong> Keep impact (CVSS) and likelihood (EPSS/KEV) as separate inputs. The patch queue is ordered by likelihood band first, severity second — never severity alone.</li>
+            <li><strong>Make KEV a hard override.</strong> Anything in the CISA KEV catalog is exploited today. It jumps the queue regardless of its CVSS. Federal agencies are bound to fix KEV entries by set deadlines; treat that as a sensible default policy even if you are not bound by it.</li>
+            <li><strong>Set an EPSS threshold, then tune it.</strong> A common starting line is EPSS ≥ 0.5 (or a high percentile) for "act now." Watch your own false-positive rate and adjust — the goal is a short, credible list, not a comprehensive one.</li>
+            <li><strong>Confirm reachability from the advisory.</strong> Read the GHSA/vendor advisory for the affected version range and vulnerable function. A "critical" in a dependency you don't call the vulnerable path of is lower priority than the advisory's headline suggests. This is the core of good <a href="triage.html">triage</a>.</li>
+            <li><strong>Re-score on a schedule.</strong> EPSS updates daily and KEV grows continuously. A finding that was low-likelihood last week can spike when an exploit drops. Recompute priority regularly, not once at discovery.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">Broken "fix": EPSS instead of patching</div>
+            A low EPSS score is <em>not</em> a reason to close a finding as "won't fix." EPSS predicts near-term exploitation likelihood; it is not a statement that the bug is harmless or unreachable. A quiet vulnerability can be weaponized the day a proof-of-concept is published — which is exactly when its EPSS jumps. Use EPSS to <strong>sequence</strong> work, never to <strong>silence</strong> it. Likewise, "not in KEV" means "not yet observed being exploited," not "safe."
+          </div>
+          <div class="callout warn">
+            <div class="callout-title">Don't drop CVSS entirely</div>
+            Likelihood without impact is just as blind as impact without likelihood. A high-EPSS bug on an internal, low-value, non-sensitive service may still rank below a moderate-EPSS bug on your auth service. Keep both axes; let context and asset value weight them.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>This is a <strong>process</strong> weakness, not a code CWE — but its consequences are concrete, and the data backs the approach.</p>
+          <ul>
+            <li><strong>Most CVEs are never exploited.</strong> Independent research on exploitation data (Cyentia/Kenna and the FIRST EPSS special interest group) consistently finds that only a small minority of published CVEs are ever exploited in the wild. Prioritizing purely by severity therefore spends most of your effort on bugs no one will ever attack.</li>
+            <li><strong>CISA KEV exists because of this exact problem.</strong> CISA launched the Known Exploited Vulnerabilities catalog in November 2021 under Binding Operational Directive 22-01, directing U.S. federal agencies to remediate cataloged vulnerabilities by assigned due dates — a deliberate shift from "score-based" to "exploitation-based" prioritization. The catalog is public and updated continuously.</li>
+            <li><strong>Log4Shell (CVE-2021-44228)</strong> is the canonical case: a CVSS 10.0 in Apache Log4j, added to KEV almost immediately, with EPSS pinned near the top of its range as mass exploitation began within days of disclosure. Severity, KEV, and EPSS all screamed at once — and organizations that could rank by exploitation signal patched the reachable instances first instead of chasing every High in their scanner.</li>
+          </ul>
+          <div class="callout note">
+            <div class="callout-title">Where this sits in the ecosystem</div>
+            EPSS and KEV do not replace CVSS or the OWASP standards — they are the <em>likelihood</em> layer you add on top. CVSS says how bad; the advisory says whether you're affected; EPSS and KEV say whether anyone cares to attack it. You need all three to decide what to touch this sprint.
+          </div>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Two findings: CVE-A is CVSS 9.8 with EPSS 0.01 and not in KEV; CVE-B is CVSS 6.5 and listed in CISA KEV. Which do you fix first?</summary>
+            <div class="answer">CVE-B. KEV membership means it is being exploited in the wild <em>right now</em> — that is confirmed likelihood, and it overrides the higher intrinsic severity of CVE-A. CVE-A is a serious bug on paper but has a very low predicted chance of near-term exploitation, so it can be sequenced behind the one attackers are actually using.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why is a CI gate that fails the build on every CVSS ≥ 7.0 finding often worse than no gate at all?</summary>
+            <div class="answer">Because a large share of all CVEs score 7.0 or higher, the gate fires constantly and blocks routine work. Teams respond by muting it, adding blanket suppressions, or ignoring the output entirely — so the one finding that matters gets lost in the noise. A gate that blocks only on KEV/high-EPSS and <em>warns</em> on raw severity stays credible and keeps developers reading it.</div>
+          </details>
+          <details class="quiz">
+            <summary>A dependency's CVE has EPSS 0.002. Is it safe to close the ticket as "won't fix"?</summary>
+            <div class="answer">No. A low EPSS score means low <em>predicted near-term</em> exploitation — not that the bug is harmless or unreachable. EPSS is a sequencing tool: it tells you this can wait behind more urgent work, not that it can be ignored forever. Scores can spike the moment a public exploit appears, so keep it in the backlog and re-score regularly.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every CI gate and merge policy has been inventoried for bare <code>severity</code> / <code>cvss</code> thresholds.</span></li>
+            <li><span>Prioritization ranks on two axes — impact (CVSS) <em>and</em> likelihood (EPSS/KEV) — never severity alone.</span></li>
+            <li><span>CISA KEV membership is a hard override that jumps a finding to the top of the queue.</span></li>
+            <li><span>An EPSS threshold (or percentile) is defined for "act now," and it is tuned against the real false-positive rate.</span></li>
+            <li><span>Advisories are read for affected version ranges and reachability before a finding's priority is set.</span></li>
+            <li><span>Low EPSS is used to sequence work, never to close a finding as "won't fix."</span></li>
+            <li><span>Priority is recomputed on a schedule, since EPSS updates daily and KEV grows continuously.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>CVSS measures <strong>impact</strong>, not urgency; ranking by severity alone buries the findings that matter.</li>
+            <li><strong>EPSS</strong> adds predicted likelihood (a daily 0–1 probability); <strong>KEV</strong> adds confirmed, in-the-wild exploitation; <strong>advisories</strong> tell you whether your code is even affected.</li>
+            <li>KEV membership is a hard override — exploited today beats theoretically-worse tomorrow.</li>
+            <li>Use likelihood to <strong>sequence</strong> the queue, not to silence findings; re-score regularly, because the picture changes daily.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://www.first.org/epss/" target="_blank" rel="noopener">FIRST EPSS</a> · <a href="https://www.cisa.gov/known-exploited-vulnerabilities-catalog" target="_blank" rel="noopener">CISA KEV Catalog</a> · <a href="https://www.cisa.gov/news-events/directives/bod-22-01-reducing-significant-risk-known-exploited-vulnerabilities" target="_blank" rel="noopener">CISA BOD 22-01</a> · <a href="https://github.com/advisories" target="_blank" rel="noopener">GitHub Security Advisories</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

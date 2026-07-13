@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>The Secure-Boot Chain — Sentinel</title>
+  <meta name="description" content="How a device proves each boot stage before running it, and the gaps that let unsigned code in." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f472b6' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="secure-boot">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>The Secure-Boot Chain</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Secure boot is a relay race of trust.</strong> A tiny piece of immutable code, burned into silicon, verifies the next stage before running it; that stage verifies the one after, and so on up to the OS. Break the chain anywhere — a stage that forgets to check a signature, checks it but runs the code anyway, or trusts a key an attacker can supply — and unsigned code executes with full control of the device. The bugs are rarely in the crypto. They are in the plumbing around it.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Every program is loaded by an earlier program that decides whether to trust it. Follow the chain backwards and you reach a first link that nothing else loaded — code already there when the chip powered on. That is the <strong>root of trust</strong>. On most devices it is <em>mask ROM</em> or <em>boot ROM</em>: code fixed in silicon at manufacture, physically unwritable. Because an attacker cannot change it, it can be trusted to make the first decision.</p>
+          <p>The root of trust holds a <strong>public key</strong> — or a hash of one — belonging to the device vendor. The vendor keeps the matching private key secret and uses it to <em>sign</em> the next stage. Boot then proceeds as a chain:</p>
+          <div class="code" data-lang="text">
+            <div class="code-bar"><span class="lang">boot chain</span></div>
+            <pre><code>Boot ROM  ──verify sig──▶  Bootloader (SPL/U-Boot)  ──verify sig──▶  Kernel  ──verify──▶  rootfs
+  ▲                             the ROM's public key                signed by vendor
+  └─ immutable, trusts a key hash burned into one-time-programmable fuses</code></pre>
+          </div>
+          <p>Each arrow is the same operation: <em>hash the next stage, verify the signature over that hash against a trusted key, and only jump if the check passes.</em> The trust boundary is the jump — before it is verification, after it runs with the stage's privilege. Two properties make this sound:</p>
+          <ul>
+            <li><strong>The key anchor is immutable.</strong> The public key (or its hash) that the ROM trusts lives in one-time-programmable (OTP) fuses or ROM — not in the image. If the image could supply the anchor, an attacker would supply their own key and sign with it.</li>
+            <li><strong>The chain is unbroken.</strong> No stage loads or executes anything it did not verify. A single unverified hand-off — a splash image, a device-tree blob, a config file, a recovery path — is a door.</li>
+          </ul>
+          <div class="callout note">
+            <div class="callout-title">Verification is a trust boundary</div>
+            Every stage transition is a <strong>source → sink</strong>: the next-stage image is untrusted <em>source</em> (it lives in rewritable flash an attacker may control), and the CPU's program counter is the <em>sink</em>. Secure boot is the check that must sit on that boundary. See <a href="trust-boundaries.html">Trust Boundaries</a> and <a href="code-signing.html">Code Signing</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>Secure-boot bugs live in C bootloader code and build config. Three tells: a verify result computed but not enforced, a trust anchor read from the image, and a version checked but not persisted. Train your eye on all three.</p>
+
+          <h3>1. Verify, then run anyway</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">load_stage.c</span><span class="lang">c</span></div>
+              <pre><code>int boot_next(image_t *img) {
+    verify_signature(img);      /* return value ignored! */
+    jump_to(img-&gt;entry);        /* runs even if verify failed */
+    return 0;
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">load_stage.c</span><span class="lang">c</span></div>
+              <pre><code>int boot_next(image_t *img) {
+    if (verify_signature(img) != SIG_OK)
+        return halt_secure();   /* fail closed: never jump */
+    jump_to(img-&gt;entry);
+    return 0;
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a <code>verify_*</code> / <code>authenticate_*</code> call whose return value is discarded, or a branch that falls through to the jump anyway. Also watch inverted senses — treating a <code>0</code>-means-success return as failure boots every image. Any error path must stop.</div>
+
+          <h3>2. Trust anchor taken from the image</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">verify.c</span><span class="lang">c</span></div>
+              <pre><code>/* pubkey is embedded in the image header we are checking */
+pubkey_t *pk = &amp;img-&gt;header.pubkey;
+return rsa_verify(pk, img-&gt;sig, sha256(img-&gt;body));
+/* attacker ships their own key + a matching signature */</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">verify.c</span><span class="lang">c</span></div>
+              <pre><code>pubkey_t *pk = &amp;img-&gt;header.pubkey;
+/* anchor: the key MUST match the hash burned in OTP fuses */
+if (sha256(pk) != otp_read_key_hash())
+    return SIG_UNTRUSTED;
+return rsa_verify(pk, img-&gt;sig, sha256(img-&gt;body));</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> the key, key hash, or certificate used to verify comes from the same blob being verified, with no comparison against an immutable anchor (OTP fuse, ROM constant, TPM PCR). A signature is only as trustworthy as the key that checks it — and that key must be unwritable, never read from attacker-controlled flash.</div>
+
+          <h3>3. Version checked but not persisted (rollback)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">antirollback.c</span><span class="lang">c</span></div>
+              <pre><code>/* accepts any correctly-signed image, old or new */
+if (verify_signature(img) == SIG_OK)
+    jump_to(img-&gt;entry);
+/* v1.0 was signed too — and it has the bug we patched */</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">antirollback.c</span><span class="lang">c</span></div>
+              <pre><code>if (verify_signature(img) != SIG_OK) return halt_secure();
+uint32_t floor = otp_read_min_version();   /* monotonic counter */
+if (img-&gt;version &lt; floor) return halt_secure();
+if (img-&gt;version &gt; floor) otp_burn_min_version(img-&gt;version);
+jump_to(img-&gt;entry);</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a signature check with no version floor, or a version compared against a value in <em>rewritable</em> flash rather than a monotonic counter / OTP fuse. A validly-signed but vulnerable old image is still valid — downgrade brings the bug back. The floor must only ever increase, in hardware.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Secure-boot review is a <strong>hand-off audit</strong>: list every point where one stage loads or jumps to the next, then prove that a verification with a trusted anchor sits on that boundary and fails closed. See <a href="taint-mapping.html">Taint Mapping</a>.</p>
+
+          <h4>1. Inventory the verification sinks and the jumps</h4>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># every signature/hash check and every hand-off to the next stage
+rg -n "verify|authenticate|rsa_verify|ecdsa|sha256|memcmp|jump_to|boot_jump|enter_kernel|\(\*entry\)" \
+   --type-add 'boot:*.{c,h,S}' -tboot</code></pre>
+          </div>
+          <p>For each <code>jump_to</code>, confirm a verify guards <em>every</em> path that reaches it — an unverified recovery or USB-download path is a gap.</p>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Verify result ignored</td><td><code>verify(img); jump_to(...)</code></td><td class="diff-advanced">Boots anything</td></tr>
+                <tr><td>Anchor from image</td><td>pubkey read from header, no OTP compare</td><td class="diff-advanced">Attacker signs own key</td></tr>
+                <tr><td>Hash compare with <code>memcmp</code></td><td><code>memcmp(a,b,32)</code> on a digest</td><td class="diff-core">Non-constant-time; prefer a verified compare</td></tr>
+                <tr><td>No version floor</td><td>signed check, no monotonic counter</td><td class="diff-core">Downgradeable</td></tr>
+                <tr><td>Unverified aux data</td><td>DTB / splash / config loaded before verify</td><td class="diff-core">Parser attack surface</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the "verify result ignored" tell as a Semgrep rule</h4>
+          <p>This fires when a verify result is not used in a condition before the jump:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">secureboot-unchecked-verify.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: secureboot-verify-result-ignored
+    languages: [c]
+    severity: ERROR
+    message: &gt;
+      verify_signature() result is discarded; the next stage may run
+      unauthenticated. Branch on the result and fail closed.
+    patterns:
+      - pattern: |
+          verify_signature(...);
+          ...
+          jump_to(...);
+      - pattern-not: |
+          if (verify_signature(...) != SIG_OK) { ... }
+          ...
+          jump_to(...);</code></pre>
+          </div>
+          <p>See <a href="semgrep.html">Writing Semgrep Rules</a> to extend this into taint mode from flash read to <code>jump_to</code>.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Anchor in hardware.</strong> The trusted public-key hash lives in OTP fuses or ROM, never in the image; verify the embedded key against that anchor before trusting any signature it makes.</li>
+            <li><strong>Verify before execute, every stage.</strong> Include the aux data — device tree, splash, config, environment. Parse nothing you have not verified; an unauthenticated parser is attack surface.</li>
+            <li><strong>Fail closed.</strong> Every error path halts or drops into locked recovery. Never fall through to the jump, and never let a debug branch skip verification in production.</li>
+            <li><strong>Anti-rollback in hardware.</strong> Store a monotonic minimum-version counter in fuses; reject any signed image below it and advance on upgrade. Single checks also need physical hardening — see <a href="fault-injection.html">Fault Injection</a>.</li>
+            <li><strong>Blow the production fuses.</strong> Many SoCs enforce secure boot only once a "secure/closed" fuse is burned and JTAG is disabled. An unblown fuse makes the whole chain advisory. See <a href="debug-interfaces.html">Debug Interfaces</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"Verify, then log a warning and continue" is not secure boot</div>
+            A flow that checks the signature but boots the image regardless — printing <code>WARNING: unsigned image</code> and continuing — enforces nothing. Same for shipping with the enforcement fuse unblown, or leaving test/development signing keys trusted in production. Verification only counts if a failed check <strong>stops the boot</strong>.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>The weakness class is <a href="https://cwe.mitre.org/data/definitions/1326.html" target="_blank" rel="noopener">CWE-1326: Missing Immutable Root of Trust in Hardware</a>, and it travels with <a href="https://cwe.mitre.org/data/definitions/347.html" target="_blank" rel="noopener">CWE-347 (Improper Verification of Cryptographic Signature)</a> and <a href="https://cwe.mitre.org/data/definitions/1329.html" target="_blank" rel="noopener">CWE-1329 (downgrade exposure)</a>. There is no OWASP Top 10 entry — this lives in the hardware and firmware world.</p>
+          <ul>
+            <li><strong>BootHole (CVE-2020-10713)</strong> was a buffer overflow in GRUB2's parsing of its <code>grub.cfg</code> config file. Because that config was read <em>after</em> GRUB was verified but was itself unsigned, an attacker who could edit it ran arbitrary code with UEFI Secure Boot still enabled — a textbook unverified-aux-data hand-off.</li>
+            <li>Several game consoles and mobile SoCs have been unlocked through bugs in <strong>immutable boot ROM</strong> — for example USB-recovery parsing flaws that run before the signature check. Because the flaw is in mask ROM it cannot be patched in the field: the root of trust must be small, simple, and heavily reviewed.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why must the root of trust be immutable, and where does it usually live?</summary>
+            <div class="answer">Because it makes the first trust decision with nothing behind it to check its work. If an attacker could modify it, they could make it trust anything. It lives in mask/boot ROM fixed at manufacture, with the trusted public-key hash in one-time-programmable fuses. Both are unwritable after production, so the attacker cannot substitute their own key or code at the anchor.</div>
+          </details>
+          <details class="quiz">
+            <summary>A bootloader verifies the kernel signature using a public key it reads from the kernel image header. What is wrong?</summary>
+            <div class="answer">The trust anchor is attacker-controllable. Whoever can rewrite flash can replace the kernel <em>and</em> the embedded key, then sign with the private key they now own — the signature verifies perfectly against their own key. The fix is to check the embedded key against an immutable anchor (a hash burned in OTP) before trusting it.</div>
+          </details>
+          <details class="quiz">
+            <summary>Secure boot is enabled and every stage is signed. Why can a downgrade still be a vulnerability?</summary>
+            <div class="answer">Old images were signed by the same vendor key, so they still verify. If version 1.0 had an exploitable bug that 1.1 fixed, an attacker can flash the genuine, still-valid 1.0 and the bug returns. The defense is anti-rollback: a monotonic minimum-version counter in hardware fuses that rejects any image below the floor and only ever advances.</div>
+          </details>
+          <details class="quiz">
+            <summary>What is the difference between <em>measured</em> boot and <em>verified</em> boot?</summary>
+            <div class="answer">Verified (secure) boot <strong>refuses to run</strong> a stage that fails verification — it is a gate. Measured boot <strong>records</strong> each stage's hash (for example into TPM PCRs) so a later party can attest to what ran, but does not itself stop unsigned code. Measurement is not a substitute for a failed-check halt.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>The root of trust is immutable (boot ROM) and the trusted key hash is in OTP fuses, not in any rewritable image.</span></li>
+            <li><span>Every stage verifies the next before executing it — including device tree, config, splash, and environment data.</span></li>
+            <li><span>No public key, certificate, or key hash used for verification is read from the image being verified without an immutable-anchor comparison.</span></li>
+            <li><span>Every verification result is enforced in a branch and every error path fails closed (halt / locked recovery), never falls through to the jump.</span></li>
+            <li><span>The success/failure sense of each <code>verify_*</code> return value is correct (no inverted checks that boot on failure).</span></li>
+            <li><span>Anti-rollback is enforced against a hardware monotonic counter, and the floor advances on upgrade.</span></li>
+            <li><span>Production units ship with the secure/closed fuse blown, debug interfaces disabled, and no test/development signing keys trusted.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Secure boot is a chain of verify-then-execute steps anchored in an <strong>immutable root of trust</strong>; break any link and unsigned code runs.</li>
+            <li>The bugs are in the plumbing, not the crypto: <strong>ignored verify results, anchors read from the image, unverified aux data</strong>.</li>
+            <li>Always <strong>fail closed</strong> — a failed check must stop the boot; warnings-and-continue enforces nothing.</li>
+            <li>A signed <em>old</em> image is still valid, so <strong>anti-rollback</strong> needs a hardware version floor.</li>
+            <li>Verification is a gate; measurement is only a record and does not prevent execution.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/1326.html" target="_blank" rel="noopener">CWE-1326</a> · <a href="https://cwe.mitre.org/data/definitions/347.html" target="_blank" rel="noopener">CWE-347</a> · <a href="https://source.android.com/docs/security/features/verifiedboot" target="_blank" rel="noopener">Android Verified Boot</a> · <a href="https://uefi.org/specs/UEFI/2.10/32_Secure_Boot_and_Driver_Signing.html" target="_blank" rel="noopener">UEFI Secure Boot spec</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

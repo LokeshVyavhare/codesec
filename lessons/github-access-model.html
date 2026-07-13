@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Access Model: Fine-Grained PATs, Deploy Keys &amp; SSH — Sentinel</title>
+  <meta name="description" content="Every token is a key to your code. How to choose PAT types, scope deploy keys and SSH, and hand automation the narrowest credential that works." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23a78bfa' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="github-access-model">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Access Model: Fine-Grained PATs, Deploy Keys &amp; SSH</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>A GitHub token is a key to your source code, and most keys are cut far too broad.</strong> A single classic Personal Access Token can carry <code>repo</code> access to <em>every</em> repository its owner can touch — so one leaked string in a log, a laptop, or a CI variable becomes org-wide read/write. The whole discipline is <strong>least privilege for machines</strong>: pick the credential type that can be scoped to exactly one repo and one verb, and never issue the powerful-by-default option out of convenience.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Humans authenticate to GitHub with a password plus 2FA. <strong>Everything else</strong> — a CI job cloning a repo, a script opening a PR, a deploy server pulling code — authenticates with a <em>token or key</em>. A token is just a bearer string: whoever holds it <em>is</em> the identity it represents, for as long as it is valid. There is no second factor on a bearer token. That is why the only real control you have is <strong>what the token is allowed to do</strong> and <strong>where it can be used</strong>.</p>
+          <p>GitHub gives you several credential types, and they differ enormously in blast radius:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Credential</th><th>Scope of access</th><th>Blast radius if leaked</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Classic PAT</strong></td><td>Coarse scopes (<code>repo</code>, <code>admin:org</code>) across <em>all</em> repos the user can reach</td><td class="diff-advanced">Huge — acts as the whole user</td></tr>
+                <tr><td><strong>Fine-grained PAT</strong></td><td>Chosen repos only, per-resource permissions (e.g. Contents: read)</td><td class="diff-core">Bounded to selected repos + verbs</td></tr>
+                <tr><td><strong>Deploy key</strong></td><td>A single repository (SSH keypair on that repo)</td><td class="diff-intro">One repo, read-only by default</td></tr>
+                <tr><td><strong>GitHub App</strong></td><td>Installed repos, per-permission, short-lived tokens</td><td class="diff-intro">Narrow + auto-expiring</td></tr>
+                <tr><td><strong>User SSH key</strong></td><td>Everything the user account can do (git only)</td><td class="diff-advanced">Acts as the whole user</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>The mechanism to internalize: a credential is a <strong>trust boundary crossing</strong>. On one side is your automation; on the other is your source code. The credential is the gate. A classic PAT or a user SSH key makes that gate as wide as a human's entire account. A deploy key or fine-grained PAT makes it a doorway sized to one job. See <a href="trust-boundaries.html">Trust Boundaries</a>.</p>
+          <div class="callout note">
+            <div class="callout-title">The default is the trap</div>
+            The convenient choice — "just make a PAT" — is the classic PAT with <code>repo</code> scope. It is powerful, org-wide, and often set to never expire. The secure choices (fine-grained PAT, deploy key, GitHub App) take a few more clicks. Convenience is exactly how over-privileged machine credentials proliferate. This is <a href="https://cwe.mitre.org/data/definitions/250.html" target="_blank" rel="noopener">CWE-250: Execution with Unnecessary Privileges</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>These bugs live in configuration and glue code, not application logic. The tell is always the same: <strong>a credential broader than the task needs.</strong> Train your eye on scope, not syntax.</p>
+
+          <h3>CI checkout: a broad PAT vs. a scoped read token</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">deploy.yml</span><span class="lang">yaml</span></div>
+              <pre><code>steps:
+  # PAT_TOKEN is a CLASSIC PAT with full `repo`
+  # scope — read/write to every repo the owner sees
+  - uses: actions/checkout@v4
+    with:
+      token: ${{ secrets.PAT_TOKEN }}
+  - run: ./publish.sh   # only needs to READ this repo</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">deploy.yml</span><span class="lang">yaml</span></div>
+              <pre><code>steps:
+  # No PAT at all: the built-in GITHUB_TOKEN,
+  # scoped down to read-only on THIS repo only
+  - uses: actions/checkout@v4
+  # (job-level) permissions: { contents: read }
+  - run: ./publish.sh</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a <code>token:</code> or <code>secrets.*_PAT</code> passed to <code>checkout</code> when the automatic <code>GITHUB_TOKEN</code> would do. A human PAT in CI is almost always over-scoped and never expires. Prefer the built-in token with explicit <code>permissions:</code>. See <a href="github-token.html">GITHUB_TOKEN Least Privilege</a>.</p></div>
+
+          <h3>Deploy access: personal SSH key vs. a read-only deploy key</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">provision.sh</span><span class="lang">bash</span></div>
+              <pre><code># Copies a developer's personal SSH key onto a
+# deploy box. That key can push to EVERY repo the
+# developer can reach — the server now can too.
+scp ~/.ssh/id_ed25519 deploy@host:~/.ssh/
+ssh deploy@host 'git clone git@github.com:acme/app.git'</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">provision.sh</span><span class="lang">bash</span></div>
+              <pre><code># Generate a dedicated keypair for THIS repo and
+# add the PUBLIC half as a read-only deploy key
+# (Settings ▸ Deploy keys, "Allow write access" OFF).
+ssh-keygen -t ed25519 -f ./deploy_app -N ''
+gh repo deploy-key add ./deploy_app.pub -R acme/app
+# private key -> the box; scoped to one repo, read-only</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a personal/user SSH key (<code>id_rsa</code>, <code>id_ed25519</code>) copied onto a shared server or into an image. A user key inherits the whole account. A deploy key is bound to <em>one</em> repository and is read-only unless you explicitly enable write.</p></div>
+
+          <h3>Fine-grained PAT: over-broad grant vs. minimal grant</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">token-request.md</span><span class="lang">text</span></div>
+              <pre><code>Fine-grained PAT
+  Resource owner:  acme
+  Repository access: All repositories
+  Permissions:
+    Contents:        Read and write
+    Administration:  Read and write
+  Expiration: No expiration</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">token-request.md</span><span class="lang">text</span></div>
+              <pre><code>Fine-grained PAT
+  Resource owner:  acme
+  Repository access: Only select ▸ acme/changelog-bot
+  Permissions:
+    Contents:        Read and write   # opens PRs here
+  Expiration: 30 days   (rotate via reminder)</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> "All repositories", an <code>Administration</code> grant the task never uses, or "No expiration". A fine-grained PAT that touches every repo has thrown away its one advantage. Grant one repo, the minimum permissions, and a real expiry.</p></div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Credential review is an <strong>inventory-then-narrow</strong> hunt: find every place a token or key enters the system, then ask "is this broader than the job requires?" The dangerous credentials rarely appear in application code — they hide in workflows, provisioning scripts, Dockerfiles, and secret stores.</p>
+
+          <h4>1. Inventory the sinks</h4>
+          <p>Grep the repo for tokens passed to git operations, PAT-style secret names, and SSH private keys committed or copied around:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># tokens handed to checkout/clone, PAT-named secrets, and raw private keys
+rg -n "token:\s*\$\{\{|secrets\.[A-Z_]*PAT|x-access-token|ghp_|github_pat_|BEGIN OPENSSH PRIVATE KEY|id_(rsa|ed25519)\b" \
+  --glob '!**/node_modules/**' -g '*.{yml,yaml,sh,ts,js,tf,Dockerfile}'</code></pre>
+          </div>
+          <p>Every hit is a place to ask: which credential type is this, and what is its scope? A <code>ghp_</code> prefix is a classic PAT (broad); <code>github_pat_</code> is fine-grained (check its repo list); a raw private key file is a user or deploy key (check which).</p>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Classic PAT in CI</td><td><code>token: ${{ secrets.GH_PAT }}</code></td><td class="diff-advanced">Over-scoped; prefer GITHUB_TOKEN or App</td></tr>
+                <tr><td>Fine-grained PAT, all repos</td><td>Repository access: <code>All repositories</code></td><td class="diff-core">Narrow to select repos</td></tr>
+                <tr><td>User SSH key on a server</td><td><code>scp ~/.ssh/id_* host:</code></td><td class="diff-advanced">Use a per-repo deploy key</td></tr>
+                <tr><td>Deploy key with write on</td><td>"Allow write access" checked</td><td class="diff-core">Read-only unless it must push</td></tr>
+                <tr><td>No expiration</td><td>Token/App key never rotates</td><td class="diff-core">Set an expiry + rotation</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the pattern as a Semgrep rule</h4>
+          <p>Turn the "human PAT in a workflow" tell into a rule so it fires on every future PR:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">no-pat-in-checkout.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: pat-instead-of-github-token
+    languages: [yaml]
+    severity: WARNING
+    message: &gt;
+      A Personal Access Token is passed to checkout. Prefer the
+      built-in GITHUB_TOKEN with explicit least-privilege
+      permissions, or a GitHub App installation token.
+    patterns:
+      - pattern-regex: 'token:\s*\$\{\{\s*secrets\.[A-Z_]*(PAT|TOKEN)\s*\}\}'
+      - pattern-not-regex: 'secrets\.GITHUB_TOKEN'</code></pre>
+          </div>
+          <p>For live secrets rather than config shape, run a scanner such as <code>gitleaks detect --no-git</code> or GitHub's own <a href="secret-scanning.html">secret scanning with push protection</a>, which recognizes <code>ghp_</code>/<code>github_pat_</code> patterns and can block the push before the token ever lands in history. See <a href="semgrep.html">Writing Semgrep Rules</a> to extend the rule above.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Match the credential to the job.</strong> Inside GitHub Actions, use the automatic <code>GITHUB_TOKEN</code> with explicit <code>permissions:</code>. For a server that only pulls one repo, use a <strong>read-only deploy key</strong>. For automation across a few repos, install a <strong>GitHub App</strong> — its installation tokens are per-repo, per-permission, and expire in about an hour.</li>
+            <li><strong>If it must be a PAT, make it fine-grained.</strong> Select specific repositories, grant the minimum permissions (usually just <code>Contents</code>), and set a short expiration. Never issue a classic PAT for automation if a fine-grained one covers the need.</li>
+            <li><strong>Scope down, then time-box.</strong> Least privilege limits <em>what</em>; expiration limits <em>how long</em>. Short-lived beats long-lived because a leaked secret that has already expired is worthless. GitHub Apps and OIDC give you short-lived by construction — no rotation chore.</li>
+            <li><strong>Prefer OIDC federation over stored keys</strong> for cloud deploys, so CI mints a short-lived credential per run instead of holding a static one. See <a href="pipeline-secrets.html">Pipeline Secrets</a>.</li>
+            <li><strong>Govern at the org level.</strong> Org owners can require approval for fine-grained PATs, restrict classic PAT access to org resources, and enforce SSO on all tokens. See <a href="org-security.html">Org &amp; Enterprise Security</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We put it in a secret, so it's fine" is not a fix</div>
+            Storing an over-scoped classic PAT in a secrets manager or an Actions secret hides it, but it does not shrink it. The moment any workflow, log, or compromised action reads that secret, the attacker holds an org-wide, non-expiring key. Encryption at rest controls <em>who can read</em> the secret; scope controls <em>what the secret can do once read</em>. You need both, and scope is the one people skip. A GitHub App token that expired an hour ago is safe even if it leaks; a never-expiring PAT is not, no matter how well you store it.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Over-privileged machine credentials map to <a href="https://cwe.mitre.org/data/definitions/250.html" target="_blank" rel="noopener">CWE-250: Execution with Unnecessary Privileges</a>. There is no dedicated OWASP Top 10 category, but the underlying failure — a machine identity granted far more than it needs — is a textbook <strong>least-privilege</strong> violation and a recurring theme in supply-chain incidents.</p>
+          <ul>
+            <li>The overwhelmingly common failure mode in the wild is <strong>leaked long-lived tokens</strong>: classic PATs and SSH keys committed to public repos, pasted into issues, or baked into container images. GitHub's own secret-scanning program detects millions of exposed secrets per year, and the difference between a scary incident and a shrug is almost always <em>scope and expiry</em>.</li>
+            <li>Attacker tradecraft after a token leak is predictable and automated: enumerate the token's reachable repos, clone them, and mine the code for <em>more</em> secrets (cloud keys, database URLs). A narrowly-scoped, read-only, single-repo credential cuts that pivot chain at the first step.</li>
+            <li>GitHub introduced fine-grained PATs and push protection specifically because classic PATs — one string granting <code>repo</code> across an entire account — proved too blunt to hand to automation safely. When you see one in a pipeline, treat it as a finding, not a style nit.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>A CI job only needs to clone one private repo. What is the narrowest credential, and why not a classic PAT?</summary>
+            <div class="answer">Inside GitHub Actions, the automatic <code>GITHUB_TOKEN</code> with <code>permissions: { contents: read }</code> — it is already scoped to that repo and expires when the job ends. Outside Actions, a read-only <strong>deploy key</strong> bound to that one repo. A classic PAT grants <code>repo</code> across <em>every</em> repository its owner can reach and typically never expires, so a leak from a single job compromises the whole account. Same task, wildly different blast radius.</div>
+          </details>
+          <details class="quiz">
+            <summary>Someone stores a never-expiring classic PAT in the org secrets vault and says the risk is handled. Are they right?</summary>
+            <div class="answer">No. The vault controls <em>who can read</em> the secret; it does nothing about <em>what the secret can do</em> once read. Any workflow or compromised third-party action that reads it holds an org-wide, non-expiring key. The fix is to shrink the credential (fine-grained PAT on select repos, or a GitHub App with short-lived tokens) and set an expiry — storage and scope are independent controls, and scope is the one being skipped.</div>
+          </details>
+          <details class="quiz">
+            <summary>When would you reach for a GitHub App instead of a fine-grained PAT?</summary>
+            <div class="answer">When the automation is shared or long-lived — a bot, an internal platform, anything not tied to one person. A fine-grained PAT is owned by a user and dies with that account (or when they leave); a GitHub App is a first-class identity with per-repo installation, per-permission grants, and installation tokens that auto-expire in ~1 hour, so there is no static secret to rotate. For a quick personal script against one repo, a fine-grained PAT is fine.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every token and key entering CI, servers, or images has been inventoried and its exact scope identified (classic PAT, fine-grained PAT, deploy key, App, user SSH key).</span></li>
+            <li><span>No classic PAT is used for automation where the built-in <code>GITHUB_TOKEN</code>, a deploy key, or a GitHub App would work.</span></li>
+            <li><span>Fine-grained PATs target <em>selected</em> repositories, never "All repositories", with only the permissions the task uses.</span></li>
+            <li><span>Deploy keys are read-only unless the job genuinely pushes, and each is bound to a single repository.</span></li>
+            <li><span>No personal/user SSH key (<code>id_rsa</code>, <code>id_ed25519</code>) is copied onto shared servers or into container images.</span></li>
+            <li><span>Every credential has an expiration and a rotation owner; short-lived (App tokens, OIDC) is preferred over long-lived secrets.</span></li>
+            <li><span>Org-level policy requires approval for fine-grained PATs and restricts classic PAT access to org resources.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>A token is a bearer key with no second factor; the only controls that matter are <strong>scope</strong> (what it can do) and <strong>lifetime</strong> (how long it can do it).</li>
+            <li>The convenient default — a classic PAT with <code>repo</code> and no expiry — has the largest blast radius of any option. Treat it as a finding in automation.</li>
+            <li>Match the credential to the job: <code>GITHUB_TOKEN</code> in Actions, a read-only deploy key per repo, a GitHub App for shared bots, a fine-grained PAT only when nothing narrower fits.</li>
+            <li>Short-lived beats well-stored: an expired token that leaks is worthless, while a never-expiring one is dangerous no matter how it is vaulted.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/250.html" target="_blank" rel="noopener">CWE-250</a> · <a href="https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens" target="_blank" rel="noopener">GitHub: Managing PATs</a> · <a href="https://docs.github.com/en/apps/creating-github-apps/about-creating-github-apps/about-creating-github-apps" target="_blank" rel="noopener">GitHub: About GitHub Apps</a> · <a href="https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys" target="_blank" rel="noopener">GitHub: Managing deploy keys</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

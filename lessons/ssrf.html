@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Server-Side Request Forgery (SSRF) — Sentinel</title>
+  <meta name="description" content="Making the server fetch a URL the attacker controls — a pivot into cloud metadata and the internal network, how to spot it, and how to lock it down." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f2545b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="ssrf">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Server-Side Request Forgery (SSRF)</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>SSRF turns your server into the attacker's proxy.</strong> A feature takes a URL from the user — an image to fetch, a webhook to call, a document to import — and your server dutifully requests it. But the attacker points that URL at your <em>own</em> infrastructure: the cloud metadata service, an internal admin panel, a database on a private subnet. The request now carries your server's identity and network position, not the attacker's. One innocent-looking "fetch this link" feature becomes a doorway into everything behind your firewall.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Your server lives in a privileged spot on the network. It can reach the private subnet, the internal metrics endpoint, the database, and — in the cloud — a special link-local address that hands out credentials. A browser on the public internet cannot reach any of those. That asymmetry is the whole point of a firewall.</p>
+          <p>SSRF collapses that asymmetry. When your code fetches a URL the user supplied, the <em>destination</em> is attacker-controlled but the <em>origin</em> of the request is your trusted server. The attacker borrows your network position.</p>
+          <p>Consider a thumbnail feature that fetches a user-supplied image URL:</p>
+          <div class="code" data-lang="python">
+            <div class="code-bar"><span class="lang">python</span></div>
+            <pre><code>url = request.json["image_url"]      # "https://cdn.example.com/cat.png"
+img = requests.get(url).content      # server fetches it, makes a thumbnail</code></pre>
+          </div>
+          <p>Harmless with a normal URL. But the attacker submits this instead:</p>
+          <div class="code" data-lang="text">
+            <div class="code-bar"><span class="lang">text</span></div>
+            <pre><code>http://169.254.169.254/latest/meta-data/iam/security-credentials/</code></pre>
+          </div>
+          <p><code>169.254.169.254</code> is the <strong>cloud metadata endpoint</strong> — a link-local address reachable only from inside the instance. On a misconfigured or IMDSv1 host it returns temporary IAM credentials in plaintext. Your server fetches them and hands them back in the thumbnail error, or the attacker reads them through a blind side channel. Now they have your server's cloud role. From there they pivot: <code>http://localhost:8500</code> hits an internal Consul, <code>http://10.0.0.5:9200</code> hits an unauthenticated Elasticsearch, <code>file:///etc/passwd</code> reads local files if the client follows the <code>file://</code> scheme.</p>
+          <div class="callout note">
+            <div class="callout-title">The trust boundary is the origin of the request</div>
+            The bug is not "fetching URLs is dangerous." It is that an untrusted <strong>source</strong> (a URL string) chose the destination of a request that carries your server's <strong>trust</strong> — its network reach and its identity. The attacker never touches the internal service directly; your server does it for them. See <a href="trust-boundaries.html">Trust Boundaries</a> and <a href="microservice-trust.html">Microservice Trust</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The vulnerable shape is always the same: <strong>a value from the request decides where an outbound request goes.</strong> Train your eye to follow a user-controlled URL into an HTTP client, and to distrust every redirect and DNS lookup along the way.</p>
+
+          <h3>Python — validate the resolved destination, not the string</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">fetch.py</span><span class="lang">python</span></div>
+              <pre><code>def import_avatar(request):
+    url = request.json["url"]          # untrusted
+    # any host, any scheme, any internal IP
+    resp = requests.get(url, timeout=5)
+    return save_image(resp.content)</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">fetch.py</span><span class="lang">python</span></div>
+              <pre><code>import ipaddress, socket
+from urllib.parse import urlparse
+
+ALLOWED_HOSTS = {"cdn.example.com", "images.example.com"}
+
+def import_avatar(request):
+    url = request.json["url"]
+    p = urlparse(url)
+    if p.scheme not in ("https",) or p.hostname not in ALLOWED_HOSTS:
+        raise ValueError("host not allowed")
+    # resolve and reject private/link-local targets
+    ip = ipaddress.ip_address(socket.gethostbyname(p.hostname))
+    if ip.is_private or ip.is_loopback or ip.is_link_local:
+        raise ValueError("internal address")
+    resp = requests.get(url, timeout=5, allow_redirects=False)
+    return save_image(resp.content)</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a request field flowing straight into <code>requests.get</code> / <code>urlopen</code> / <code>httpx</code> with no host check. Grep for the URL variable's journey from <code>request.</code> to the HTTP call. Note the fix pins scheme to <code>https</code>, checks an <strong>allow-list of hostnames</strong>, resolves the IP and rejects private ranges, and disables redirects.</p></div>
+
+          <h3>Node.js — a webhook URL saved now, called later</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">webhook.js</span><span class="lang">javascript</span></div>
+              <pre><code>// user configures where we POST their event notifications
+app.post("/webhooks", async (req, res) =&gt; {
+  const target = req.body.callback_url;   // attacker-controlled
+  await fetch(target, { method: "POST", body: payload });
+  res.sendStatus(202);
+});</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">webhook.js</span><span class="lang">javascript</span></div>
+              <pre><code>import dns from "node:dns/promises";
+import net from "node:net";
+
+async function assertPublic(target) {
+  const u = new URL(target);
+  if (u.protocol !== "https:") throw new Error("scheme");
+  const { address } = await dns.lookup(u.hostname);
+  const bad = net.isIP(address) &amp;&amp;
+    (address.startsWith("10.") || address.startsWith("127.") ||
+     address.startsWith("169.254.") || address.startsWith("192.168.") ||
+     /^172\.(1[6-9]|2\d|3[01])\./.test(address));
+  if (bad) throw new Error("private target");
+  return address;
+}
+
+app.post("/webhooks", async (req, res) =&gt; {
+  await assertPublic(req.body.callback_url);
+  await fetch(req.body.callback_url, { method: "POST", body: payload,
+    redirect: "error" });          // never follow redirects
+  res.sendStatus(202);
+});</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a stored, user-set URL (<code>callback_url</code>, <code>webhook</code>, <code>notify_url</code>) reaching <code>fetch</code> / <code>axios</code> / <code>http.request</code>. This is <em>second-order</em> SSRF — the value is validated (or not) at save time but fired at send time. Both moments need the check. See <a href="webhooks-ssrf.html">Webhooks &amp; SSRF</a>.</p></div>
+
+          <h3>The redirect &amp; DNS-rebinding trap</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">pdf.py</span><span class="lang">python</span></div>
+              <pre><code># allow-list checked, but client follows redirects
+if urlparse(url).hostname in ALLOWED_HOSTS:
+    # attacker's allowed host 302-redirects to
+    # http://169.254.169.254/... and we follow it
+    html = requests.get(url).text     # allow_redirects defaults True
+    return render_pdf(html)</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">pdf.py</span><span class="lang">python</span></div>
+              <pre><code>resp = requests.get(url, allow_redirects=False, timeout=5)
+if resp.is_redirect:
+    raise ValueError("redirects not allowed")
+# validate the ACTUAL socket peer, not the hostname string,
+# to defeat DNS rebinding (host resolves public, then private)
+peer_ip = ipaddress.ip_address(resp.raw._connection.sock
+                               .getpeername()[0])
+if peer_ip.is_private or peer_ip.is_link_local:
+    raise ValueError("internal address")
+return render_pdf(resp.text)</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a host check followed by a client that follows redirects, or a check that trusts the hostname string. A validated hostname can 302 you to the metadata IP, and a DNS name can resolve public on the first lookup and private on the connect (<strong>DNS rebinding</strong>). The durable fix validates the <em>connected peer IP</em>, not the URL text, and refuses redirects.</p></div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>SSRF review is a <strong>sink hunt over outbound HTTP clients</strong>: enumerate every place the server makes a network request, then walk backwards to see whether the destination is influenced by request data. See <a href="taint-mapping.html">Taint Mapping</a> for the general technique.</p>
+
+          <h4>1. Inventory the sinks</h4>
+          <p>Grep for the outbound-request APIs in your stack, then read each hit to see where the URL comes from:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># HTTP-client entry points across common stacks
+rg -n "requests\.(get|post|put|head)|urlopen|httpx\.|fetch\(|axios|http\.request|HttpClient|URL\(|OkHttpClient|net/http" \
+  --type-add 'code:*.{py,js,ts,java,go,rb,php}' -tcode</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <p>Most true positives share one of these shapes reaching a client:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Full URL from request</td><td><code>get(request.url)</code>, <code>fetch(req.body.url)</code></td><td class="diff-advanced">Almost always SSRF</td></tr>
+                <tr><td>Host/port from request</td><td><code>get(f"http://{host}:{port}/x")</code></td><td class="diff-advanced">SSRF unless host is allow-listed</td></tr>
+                <tr><td>Allow-list on hostname string</td><td><code>host in ALLOWED</code> then follow redirects</td><td class="diff-core">Bypassable via redirect / rebinding</td></tr>
+                <tr><td>Allow-list on resolved peer IP</td><td>reject private ranges, no redirects</td><td class="diff-intro">Sound</td></tr>
+                <tr><td>Fixed URL, request only sets path/query</td><td><code>get(BASE + "/" + id)</code></td><td class="diff-core">Check for path traversal, not SSRF</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the pattern as a Semgrep rule</h4>
+          <p>Turn the tell into a rule so it fires on every future PR. This flags a request value flowing into a Python HTTP client via Semgrep's taint mode:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">ssrf-requests.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: python-ssrf-user-url
+    languages: [python]
+    severity: ERROR
+    message: &gt;
+      User-controlled value reaches an HTTP client. Validate the
+      resolved IP against an allow-list and disable redirects.
+    mode: taint
+    pattern-sources:
+      - pattern: request.$ANY
+    pattern-sinks:
+      - pattern: requests.get(...)
+      - pattern: requests.post(...)
+      - pattern: urllib.request.urlopen(...)
+    pattern-sanitizers:
+      - pattern: assert_public_url(...)</code></pre>
+          </div>
+          <p>Register your validator as the sanitizer so vetted call sites stop alerting. See <a href="semgrep.html">Writing Semgrep Rules</a> to extend it across languages.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Prefer no URL at all.</strong> The safest fix is to remove attacker choice: accept an ID that maps to a fixed URL, or an uploaded file instead of a link. If the feature does not need arbitrary destinations, do not offer them.</li>
+            <li><strong>Allow-list destinations.</strong> When you must fetch user URLs, restrict scheme to <code>https</code>, restrict hostnames to a known set, and reject everything else by default. An allow-list beats a blocklist because you cannot enumerate every dangerous address.</li>
+            <li><strong>Validate the resolved IP, then pin it.</strong> Resolve the hostname, reject private, loopback, and link-local ranges (<code>10/8</code>, <code>127/8</code>, <code>169.254/16</code>, <code>172.16/12</code>, <code>192.168/16</code>, IPv6 <code>::1</code>, <code>fc00::/7</code>), and connect to that resolved IP so DNS cannot change under you.</li>
+            <li><strong>Disable redirects.</strong> A single unfollowed <code>3xx</code> is the difference between a validated allow-listed host and the metadata endpoint. Refuse redirects, or re-validate the target of every one.</li>
+            <li><strong>Harden the metadata service.</strong> Require IMDSv2 (session-token, hop-limit 1) on AWS; it defeats the classic <code>169.254.169.254</code> grab. See <a href="access-control.html">Access Control</a>.</li>
+            <li><strong>Defense in depth: egress firewall.</strong> Put the fetcher on a subnet whose outbound traffic is denied by default and allowed only to required destinations. It caps the blast radius when a code-level check is missed.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We block 169.254.169.254" is not a fix</div>
+            String or regex blocklists of "internal" addresses are bypassed endlessly: decimal (<code>http://2852039166/</code>), octal, hex, and IPv6 encodings of the same IP; <code>0.0.0.0</code>; <code>localhost</code> and <code>[::]</code>; a DNS name that resolves to the internal IP; or an allow-listed host that redirects there. Validate the <em>resolved and connected</em> IP against private ranges — never the URL text.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>SSRF is catalogued as <a href="https://cwe.mitre.org/data/definitions/918.html" target="_blank" rel="noopener">CWE-918</a> and is prominent enough that OWASP promoted it to its own category, <strong>A10:2021 – Server-Side Request Forgery</strong>, in the 2021 Top Ten. It rose in importance precisely because cloud metadata endpoints turned a "fetch a URL" bug into instant credential theft.</p>
+          <ul>
+            <li>The 2019 <strong>Capital One</strong> breach exposed data on roughly 100 million customers. A misconfigured web-application firewall was abused via SSRF to reach the EC2 <strong>instance metadata service</strong>, retrieve the instance's IAM role credentials, and use them to read data from S3. It is the canonical example of SSRF → cloud-credential → data exfiltration.</li>
+            <li>SSRF is a routine finding against features that fetch remote content: URL preview / unfurling, webhook delivery, PDF and screenshot renderers, avatar and file "import from URL", and open-graph metadata fetchers. Any of these that accepts an arbitrary URL is a candidate.</li>
+            <li>The rise of cloud metadata services is what promoted SSRF from "read internal pages" to "steal short-lived cloud credentials" — which is why IMDSv2 and egress controls now matter as much as input validation.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why does SSRF give an attacker more reach than sending the request from their own machine?</summary>
+            <div class="answer">Because the request now originates from your <em>server</em>, which sits inside the trust boundary. It can reach private subnets, <code>localhost</code> services, and the cloud metadata endpoint — none of which are routable from the public internet. The attacker borrows your server's network position and identity; the destination is theirs, but the privileges are yours.</div>
+          </details>
+          <details class="quiz">
+            <summary>You allow-list the URL's hostname against a set of approved domains. Why is that still exploitable?</summary>
+            <div class="answer">Two ways. (1) Redirects: an approved host can return a <code>302</code> to <code>http://169.254.169.254/…</code>, and a client that follows redirects will fetch it. (2) DNS rebinding: the hostname resolves to a public IP when you validate it, then to a private IP microseconds later when the socket connects. The fix is to validate the <em>connected peer IP</em> against private ranges and to refuse redirects — never trust the hostname string.</div>
+          </details>
+          <details class="quiz">
+            <summary>A webhook feature validates the callback URL when the user saves it. Is that enough?</summary>
+            <div class="answer">No — this is second-order SSRF. The URL is stored and fired later, and DNS or the target can change between save and send. Re-validate the resolved IP at <em>send</em> time, on every delivery, immediately before connecting, and disable redirects. See <a href="webhooks-ssrf.html">Webhooks &amp; SSRF</a>.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every outbound HTTP-client sink (<code>requests</code>, <code>fetch</code>, <code>axios</code>, <code>urlopen</code>, <code>http.request</code>) is inventoried and its URL source traced.</span></li>
+            <li><span>No request field flows into a client without a host allow-list; blocklists of internal addresses are treated as insufficient.</span></li>
+            <li><span>The scheme is pinned to <code>https</code> (or an explicit safe set); <code>file://</code>, <code>gopher://</code>, and <code>ftp://</code> are rejected.</span></li>
+            <li><span>Validation checks the <strong>resolved and connected IP</strong> against private/loopback/link-local ranges, not just the hostname string.</span></li>
+            <li><span>Redirects are disabled or re-validated on every hop.</span></li>
+            <li><span>Stored user-set URLs (webhooks, callbacks) are re-validated at send time, not only at save time.</span></li>
+            <li><span>Cloud metadata is hardened (IMDSv2 / hop-limit) and the fetcher runs behind a default-deny egress firewall.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>SSRF happens when an untrusted URL decides the destination of a request that carries your <strong>server's</strong> trust — its network reach and cloud identity.</li>
+            <li>The universal tell in review is <strong>a request value reaching an HTTP client</strong> with no allow-list; the metadata endpoint (<code>169.254.169.254</code>) is the classic target.</li>
+            <li>Validate the <strong>resolved, connected IP</strong>, not the hostname string, and <strong>disable redirects</strong> — blocklists and string checks are bypassed by redirects and DNS rebinding.</li>
+            <li>Defend in depth: allow-list destinations, harden metadata (IMDSv2), and default-deny egress so a missed check is not fatal.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/918.html" target="_blank" rel="noopener">CWE-918</a> · <a href="https://owasp.org/Top10/A10_2021-Server-Side_Request_Forgery_%28SSRF%29/" target="_blank" rel="noopener">OWASP A10:2021</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP SSRF Prevention Cheat Sheet</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

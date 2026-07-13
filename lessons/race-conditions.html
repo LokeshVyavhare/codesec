@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Race Conditions &amp; TOCTOU — Sentinel</title>
+  <meta name="description" content="When correctness depends on nothing changing between a check and a use — and an attacker makes it change. How to see the gap and close it with locks, atomics, and constraints." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f2545b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="race-conditions">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Race Conditions &amp; TOCTOU</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>A race condition is a bug in <em>time</em>, not in logic.</strong> Your code checks a condition, then acts on it — and assumes the world stood still in between. An attacker's whole game is to change the world in that gap: spend the same balance twice, redeem one coupon a thousand times, or swap a safe file for a dangerous one between the check and the open. The code reads correctly line by line. It is only wrong when two things happen at once.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Most business rules are enforced as <strong>check-then-act</strong>: read some state, decide it is OK, then change it. "If the balance is enough, subtract the amount." "If the coupon is unused, mark it used." Written as three steps:</p>
+          <div class="code" data-lang="text">
+            <div class="code-bar"><span class="lang">sequence</span></div>
+            <pre><code>1. READ   balance          -&gt; 100
+2. CHECK  balance &gt;= 100    -&gt; true
+3. WRITE  balance = 0, ship goods</code></pre>
+          </div>
+          <p>This is correct only if nothing touches <code>balance</code> between step 1 and step 3. That assumption — <em>nothing changes between the check and the use</em> — is the <strong>time-of-check to time-of-use</strong> (TOCTOU) window. It is almost never actually true. Web servers run many requests in parallel. Threads interleave. Two OS processes share a filesystem. The moment your check and your use are separate operations, another actor can slip <em>between</em> them.</p>
+          <p>Send the same withdrawal request twice, at the same millisecond, against a balance of 100:</p>
+          <div class="code" data-lang="text">
+            <div class="code-bar"><span class="lang">interleaving</span></div>
+            <pre><code>Request A: READ 100     Request B: READ 100
+Request A: CHECK ok                 (B also read 100 first)
+                        Request B: CHECK ok
+Request A: WRITE 0, ship
+                        Request B: WRITE 0, ship   &lt;- shipped twice, paid once</code></pre>
+          </div>
+          <p>Both requests read <code>100</code> before either wrote. Both checks passed. The goods ship twice; the account is debited once. This is a <strong>double-spend</strong>, and the same shape underlies duplicate coupon redemption, over-drafting inventory, exceeding rate limits, and bypassing "one vote per user."</p>
+          <div class="callout note">
+            <div class="callout-title">The trust boundary is time itself</div>
+            In injection, untrusted <em>data</em> crosses a boundary. Here, untrusted <em>timing</em> does. The attacker does not control your values — they control <strong>when</strong> their request lands relative to yours. Concurrency is the source; the shared resource is the sink. Hold that picture: any invariant you enforce across two separate operations is a boundary an attacker can race. See <a href="business-logic.html">Business Logic Flaws</a>, whose duplicate-redemption bugs are usually races underneath.
+          </div>
+          <p>The filesystem variant is the classic named TOCTOU. A program checks "is this path safe / does the user own it?" then opens it. Between the check and the open, the attacker replaces the path with a symlink to <code>/etc/passwd</code>. The check saw a harmless file; the open touched a privileged one.</p>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The tell is always the same: <strong>a read, a decision, and a write to shared state as three separate statements</strong>, with no lock or atomic operation holding them together. Train your eye on the gap.</p>
+
+          <h3>Python / SQL — the double-spend</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">wallet.py</span><span class="lang">python</span></div>
+              <pre><code>def withdraw(db, user_id, amount):
+    row = db.execute(
+        "SELECT balance FROM accounts WHERE id=%s",
+        (user_id,)).fetchone()
+    if row.balance &gt;= amount:          # CHECK
+        db.execute(
+          "UPDATE accounts SET balance = balance - %s "
+          "WHERE id=%s", (amount, user_id))  # USE
+        return "ok"
+    return "insufficient funds"</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">wallet.py</span><span class="lang">python</span></div>
+              <pre><code>def withdraw(db, user_id, amount):
+    # check and act in ONE atomic statement;
+    # the WHERE re-checks under the row lock
+    n = db.execute(
+        "UPDATE accounts SET balance = balance - %s "
+        "WHERE id=%s AND balance &gt;= %s",
+        (amount, user_id, amount)).rowcount
+    return "ok" if n == 1 else "insufficient funds"</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a <code>SELECT</code> whose result is tested in application code, then a separate <code>UPDATE</code> that trusts that test. The fix folds the check into the write's <code>WHERE</code> clause so the database evaluates it atomically under a row lock, and you trust <code>rowcount</code> — not a stale read. Grep for a <code>SELECT</code> and an <code>UPDATE</code> on the same table in one function.</div>
+
+          <h3>Java — non-atomic check-then-act on a shared map</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">Coupons.java</span><span class="lang">java</span></div>
+              <pre><code>// redeemed is a shared ConcurrentHashMap
+if (!redeemed.containsKey(code)) {   // CHECK
+    grantDiscount(user, code);
+    redeemed.put(code, user);        // USE
+}
+// Two threads can both see "absent" and both grant.</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">Coupons.java</span><span class="lang">java</span></div>
+              <pre><code>// putIfAbsent is a single atomic operation;
+// exactly one thread gets null back (the winner)
+User prev = redeemed.putIfAbsent(code, user);
+if (prev == null) {
+    grantDiscount(user, code);
+}
+// everyone else sees a non-null prev and does nothing</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>containsKey(k)</code> / <code>get(k)</code> guarding a later <code>put(k, …)</code>. A concurrent collection makes each <em>call</em> thread-safe but not the <em>sequence</em>. Replace the pair with one atomic method — <code>putIfAbsent</code>, <code>computeIfAbsent</code>, <code>compareAndSet</code>. Grep for <code>containsKey</code> or <code>get(</code> near a following <code>put(</code>.</div>
+
+          <h3>Go / filesystem — TOCTOU on a path</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">upload.go</span><span class="lang">go</span></div>
+              <pre><code>// check, THEN open — attacker swaps path in between
+if _, err := os.Stat(path); err == nil {   // CHECK
+    return errors.New("already exists")
+}
+f, _ := os.Create(path)                      // USE
+// between Stat and Create, path may now be a
+// symlink the attacker planted -&gt; write elsewhere</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">upload.go</span><span class="lang">go</span></div>
+              <pre><code>// let the kernel do check+create atomically;
+// O_EXCL fails if the file exists, O_NOFOLLOW
+// refuses to follow a symlink
+f, err := os.OpenFile(path,
+    os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0600)
+if err != nil {
+    return err   // already exists, or is a symlink
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> an <code>access()</code>/<code>stat()</code>/<code>exists()</code> on a path followed by an <code>open()</code>/<code>create()</code> of the <em>same</em> path. The gap is the vulnerability. The fix is to name the invariant in the syscall flags (<code>O_EXCL</code>, <code>O_NOFOLLOW</code>) so the kernel enforces it in one uninterruptible step. This same swap-the-file trick is a staple of local privilege escalation — see <a href="memory-safety.html">Memory Safety</a> for related low-level pitfalls.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Race review is a <strong>gap hunt</strong>: find every place a decision and the action it authorizes are separate operations on shared, mutable state. The read and the write can be lines apart, methods apart, or requests apart — the wider the gap, the wider the window.</p>
+
+          <h4>1. Inventory the check-then-act shapes</h4>
+          <p>Grep for the tell-tale pairs: a query or existence check, followed by a mutation of the same thing.</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># existence/ownership checks and non-atomic file ops
+rg -n "os\.Stat|access\(|exists\(|containsKey|\.get\(|SELECT .* FROM" \
+   --type-add 'code:*.{py,js,ts,java,go,rb,php}' -tcode
+
+# file-TOCTOU: a stat/access shortly before an open/create
+rg -nP "(access|stat|lstat)\s*\([^)]*\)" -A4 | rg -n "open|create|fopen"</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>SELECT then UPDATE on same row</td><td>read balance, then debit</td><td class="diff-advanced">Race unless atomic / locked</td></tr>
+                <tr><td>Existence check then mutate</td><td><code>containsKey</code> then <code>put</code></td><td class="diff-advanced">Almost always a bug</td></tr>
+                <tr><td>stat/access then open</td><td>file TOCTOU</td><td class="diff-advanced">Bug under shared FS</td></tr>
+                <tr><td>Atomic write w/ constraint</td><td><code>UPDATE … WHERE balance&gt;=x</code>, <code>putIfAbsent</code></td><td class="diff-intro">Safe</td></tr>
+                <tr><td>Read-modify-write under a lock</td><td><code>with lock:</code> / <code>synchronized</code></td><td class="diff-intro">Safe if lock covers both</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the pattern as a Semgrep rule</h4>
+          <p>This rule flags the Java coupon shape — an existence check on a map guarding a later put — so it fires on every future PR:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">toctou-map.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: java-check-then-put-race
+    languages: [java]
+    severity: WARNING
+    message: &gt;
+      Non-atomic check-then-act on a shared map. Two threads can
+      both pass containsKey() before either put()s. Use
+      putIfAbsent()/computeIfAbsent() instead.
+    patterns:
+      - pattern: |
+          if (!$MAP.containsKey($K)) { ... $MAP.put($K, $V); ... }</code></pre>
+          </div>
+          <p>Static tools catch the local shape; the request-apart and process-apart races need reasoning about shared state and concurrency, which no scanner reliably finds. See <a href="business-logic.html">Business Logic Flaws</a> for that manual method.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <p>The one idea behind every fix: <strong>collapse the check and the act into a single indivisible operation</strong>, or hold a lock across both so no one can slip between them.</p>
+          <ul>
+            <li><strong>Push the invariant into the database.</strong> A conditional <code>UPDATE … WHERE</code> re-checks under a row lock; a <code>UNIQUE</code> constraint makes the second duplicate insert fail outright; <code>SELECT … FOR UPDATE</code> locks the row for the length of the transaction. Let the engine that owns the data enforce the rule atomically.</li>
+            <li><strong>Use atomic primitives, not check-then-act.</strong> <code>compareAndSet</code>, <code>putIfAbsent</code>, <code>INCR</code>, an atomic counter — one call that both tests and mutates. There is no gap to race.</li>
+            <li><strong>Hold a lock across the whole read-modify-write.</strong> If you truly must do it in application code, a mutex or a distributed lock must cover <em>both</em> the read and the write, not just one of them.</li>
+            <li><strong>Make the operation idempotent.</strong> Give each request a unique key (an idempotency key, an order id) and a <code>UNIQUE</code> index so a replayed or raced duplicate is rejected instead of double-processed.</li>
+            <li><strong>For files, ask the kernel.</strong> <code>O_CREAT|O_EXCL</code>, <code>O_NOFOLLOW</code>, and operating on an already-open file descriptor (<code>openat</code>, <code>fstat</code>) remove the path-swap window entirely.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We added a check right before the write" is not a fix</div>
+            Re-reading and re-checking <em>just before</em> the write only narrows the window — it does not close it. Two threads can still both pass the second check before either writes. Sprinkling <code>sleep()</code>, retries, or "it's so fast it can't happen" is wishful thinking: attackers fire hundreds of parallel requests precisely to hit microsecond windows. The window must reach <strong>zero</strong>, which only atomicity or a held lock achieves. A lock that covers the write but not the read is the same trap in disguise.
+          </div>
+          <div class="callout tip">
+            <div class="callout-title">Defense in depth</div>
+            Layer a <code>UNIQUE</code> constraint <em>behind</em> your application logic even when you think the lock is correct — it turns a subtle race into a caught database error instead of a silent double-spend. Rate-limit sensitive endpoints so an attacker cannot cheaply fire the thousands of concurrent requests that races require.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Race conditions are catalogued as <a href="https://cwe.mitre.org/data/definitions/362.html" target="_blank" rel="noopener">CWE-362</a> (concurrent execution using shared resource without proper synchronization), with the filesystem-timing variant as <a href="https://cwe.mitre.org/data/definitions/367.html" target="_blank" rel="noopener">CWE-367</a> (time-of-check time-of-use). They have <strong>no dedicated OWASP Top 10 category</strong>; in web apps they usually surface as business-logic and access-control failures, so they are easy to miss in a checklist-driven review.</p>
+          <ul>
+            <li><strong>Double-spend against bug-bounty targets is a recurring, well-documented class.</strong> Researchers repeatedly demonstrate redeeming a single gift card, coupon, or referral credit many times by firing concurrent requests — the "race to redeem." The root cause is always non-atomic check-then-act on a balance or a used-flag.</li>
+            <li><strong>Dirty COW (CVE-2016-5195)</strong> was a race condition in the Linux kernel's copy-on-write memory handling. Racing a write against a page fault let an unprivileged local user gain write access to read-only memory and escalate to root — a vivid reminder that TOCTOU reaches from web wallets down to the kernel.</li>
+            <li><strong>Filesystem TOCTOU is a staple of local privilege escalation.</strong> Setuid programs and installers that check a path's ownership or existence and then open it have been exploited for decades by swapping the path for a symlink in the check-to-use window.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>A withdrawal endpoint does <code>SELECT balance</code>, checks it in Python, then <code>UPDATE balance = balance - amount</code>. Why can it be drained below zero, and what is the minimal fix?</summary>
+            <div class="answer">Two concurrent requests can both <code>SELECT</code> the same balance before either <code>UPDATE</code>s, so both pass the check and both debit. The minimal fix is to move the check into the write: <code>UPDATE … SET balance = balance - :amt WHERE id = :id AND balance &gt;= :amt</code>, then trust the affected-row count. The database evaluates the condition atomically under a row lock, so only one of the racing updates can succeed.</div>
+          </details>
+          <details class="quiz">
+            <summary>Someone "fixes" a race by re-reading the value and re-checking it on the line immediately before the write. Is the race gone?</summary>
+            <div class="answer">No. It only shrinks the window. Two threads can still both perform the re-read and re-check before either writes. Narrowing a window is not closing it — attackers send massive bursts of parallel requests to hit tiny windows. The fix must make check-and-act a single atomic operation (a conditional UPDATE, <code>compareAndSet</code>, a UNIQUE constraint) or hold a lock across the entire read-modify-write.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why is a program that calls <code>access(path)</code> and then <code>open(path)</code> unsafe even though each call is correct?</summary>
+            <div class="answer">Because the two calls resolve the path independently, and between them an attacker can replace the file — for example with a symlink to a privileged file. The <code>access()</code> check saw a safe target; the <code>open()</code> touched a dangerous one (TOCTOU, CWE-367). The fix is to eliminate the gap: open with <code>O_NOFOLLOW</code>/<code>O_EXCL</code> and operate on the resulting file descriptor (e.g. <code>fstat</code>) rather than re-resolving the path.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every check-then-act on shared state (read a value, decide, then write) has been located, including reads and writes that are methods or requests apart.</span></li>
+            <li><span>Balance/quantity/credit mutations use a conditional atomic write (<code>UPDATE … WHERE balance &gt;= x</code>) or a row lock covering the whole read-modify-write — not a separate SELECT then UPDATE.</span></li>
+            <li><span>Existence checks that guard a mutation use atomic primitives (<code>putIfAbsent</code>, <code>computeIfAbsent</code>, <code>compareAndSet</code>, <code>INCR</code>), not <code>containsKey</code>/<code>get</code> followed by <code>put</code>.</span></li>
+            <li><span>Uniqueness rules (one redemption, one vote, one order) are backed by a database <code>UNIQUE</code> constraint or idempotency key, not application logic alone.</span></li>
+            <li><span>Any lock guarding a race covers both the check and the act; no lock protects only the write.</span></li>
+            <li><span>File operations that check a path then open it are replaced with atomic syscall flags (<code>O_CREAT|O_EXCL</code>, <code>O_NOFOLLOW</code>) or operate on an open file descriptor.</span></li>
+            <li><span>No "fix" relies on re-checking just before the write, <code>sleep()</code>, retries, or "it's too fast to hit" — the window must be zero.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>A race condition is a bug in <strong>timing</strong>: correctness assumes nothing changed between a check and a use, and an attacker makes it change.</li>
+            <li>The universal tell is <strong>read → decide → write as separate operations</strong> on shared, mutable state, with no lock or atomic holding them together.</li>
+            <li>The universal fix is <strong>collapse check-and-act into one atomic operation</strong> — a conditional UPDATE, an atomic primitive, a UNIQUE constraint — or hold a lock across both halves.</li>
+            <li>Narrowing the window is not closing it. Re-checks, sleeps, and "too fast to hit" are not fixes; the window must reach zero.</li>
+            <li>Scanners catch the local check-then-act shape; the request-apart and process-apart races need manual reasoning about shared state.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/362.html" target="_blank" rel="noopener">CWE-362</a> · <a href="https://cwe.mitre.org/data/definitions/367.html" target="_blank" rel="noopener">CWE-367 (TOCTOU)</a> · <a href="https://owasp.org/www-community/vulnerabilities/Race_Conditions" target="_blank" rel="noopener">OWASP: Race Conditions</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/DotNet_Security_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Cheat Sheet Series</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

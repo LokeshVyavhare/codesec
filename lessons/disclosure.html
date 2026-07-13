@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Coordinated Disclosure, Bug Bounties &amp; GHSA — Sentinel</title>
+  <meta name="description" content="What to do when you find a real vulnerability — the ethics and mechanics of getting it fixed without causing harm." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%235b9dff' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="disclosure">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Coordinated Disclosure, Bug Bounties &amp; GHSA</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Finding a real vulnerability is a responsibility, not a trophy.</strong> Between the moment you understand a bug and the moment it is safely fixed, the details are a loaded weapon: publish them too early and you arm attackers against every unpatched user; sit on them forever and the hole stays open. <em>Coordinated disclosure</em> is the agreed process for threading that needle — report privately, give the maintainer a fair window to fix, then publish so everyone can defend themselves. This lesson teaches the timeline, the embargo, and the GitHub mechanics that make it work.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>The core tension is a <strong>trust boundary between three parties</strong>: the <em>finder</em> who knows the bug, the <em>vendor</em> who can fix it, and the <em>public</em> who is exposed until they do. Vulnerability details flow across that boundary in a fixed order. Get the order wrong and you cause harm.</p>
+          <p>A healthy timeline looks like this:</p>
+          <ol>
+            <li><strong>Report privately.</strong> The finder sends the vulnerability to the vendor through a private channel — a security advisory, a security email, or a bug-bounty platform. Never a public issue tracker.</li>
+            <li><strong>Acknowledge &amp; triage.</strong> The vendor confirms receipt (aim: a few business days), reproduces the bug, and agrees it is real.</li>
+            <li><strong>Embargo &amp; fix.</strong> Both sides agree the details stay secret — an <em>embargo</em> — while a patch is built and tested. A <strong>CVE</strong> identifier is reserved so the world can refer to the issue unambiguously later.</li>
+            <li><strong>Coordinated release.</strong> On an agreed date, the vendor ships the fix <em>and</em> publishes an advisory. The finder may publish their write-up. Now defenders and attackers learn about it at the same moment — but defenders have a patch to apply.</li>
+          </ol>
+          <p>The <strong>embargo</strong> is the load-bearing idea. It is a temporary promise to keep the details secret so the fix can outrun exploitation. The <strong>deadline</strong> is what keeps a vendor honest: if they stall indefinitely, most disclosure policies let the finder publish anyway after a set window (commonly 90 days), because an indefinite embargo just protects a broken product at users' expense.</p>
+          <div class="callout note">
+            <div class="callout-title">Who assigns the CVE?</div>
+            A <strong>CNA</strong> (CVE Numbering Authority) is an organization authorized to allocate CVE IDs within its scope. GitHub is a CNA: when you publish a GitHub Security Advisory (GHSA) on a public repo, GitHub can request a CVE for you automatically. See <a href="cve-cwe-cvss.html">CVE, CWE &amp; CVSS</a> and <a href="security-advisories.html">Security Advisories</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>Disclosure bugs do not live in application logic — they live in your process artifacts: how you accept reports, and how you handle secrecy at fix time. The tells are just as concrete.</p>
+
+          <h3>1. Reporting a bug you found</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">issue #482 (public)</span><span class="lang">markdown</span></div>
+              <pre><code># Auth bypass — anyone can log in as admin
+
+Send `{"role":{"$ne":"none"}}` to /api/login and you're in.
+Here's a full curl PoC that dumps the users table 👇
+$ curl -d '{"user":{"$gt":""}}' https://app.example.com/api/login
+Works on prod right now. Fix your stuff.</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">private advisory / email</span><span class="lang">markdown</span></div>
+              <pre><code>To: security@example.com   (or: repo → Security → Report a vulnerability)
+
+Summary: NoSQL operator injection in /api/login allows
+authentication bypass (admin takeover).
+Impact: full account takeover, user-table disclosure.
+Repro: available on request / attached, not public.
+I'll hold details for 90 days per coordinated disclosure.
+Happy to help verify the fix.</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a working exploit for an <em>unpatched</em> production system posted anywhere public — an issue, a gist, a tweet, a conference slide. That is not a bug report; it is a zero-day drop. The fix is a <em>private</em> channel plus a stated embargo window. If a project has no private channel, that is itself the finding — see lab 2.</p></div>
+
+          <h3>2. A discoverable reporting channel</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">.well-known/security.txt</span><span class="lang">text</span></div>
+              <pre><code># (file does not exist)
+# No SECURITY.md either. A finder has no idea where to
+# send a report, so they open a public issue — or give up
+# and sell it. Silence is not a security policy.</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">.well-known/security.txt</span><span class="lang">text</span></div>
+              <pre><code>Contact: mailto:security@example.com
+Contact: https://github.com/acme/app/security/advisories/new
+Expires: 2027-01-01T00:00:00.000Z
+Policy: https://example.com/security-policy
+Preferred-Languages: en
+# Mirror the essentials in SECURITY.md at the repo root.</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> no <code>SECURITY.md</code> at the repo root and no <code>/.well-known/security.txt</code> on the site. Reviewers should treat a missing, contactless, or <em>expired</em> policy as a defect: it pushes finders toward public disclosure. <code>security.txt</code> follows RFC 9116; the <code>Expires</code> field is mandatory.</p></div>
+
+          <h3>3. Embargo hygiene at fix time</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">git log (pre-release)</span><span class="lang">text</span></div>
+              <pre><code>commit a1b2c3d  (pushed to public main, no release yet)
+    Fix SQL injection in /reports?sort= — user input was
+    concatenated into ORDER BY. Exploitable via ' UNION SELECT.
+
+CHANGELOG.md: "Patched auth bypass, see PoC in #482."</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">git log (during embargo)</span><span class="lang">text</span></div>
+              <pre><code>commit a1b2c3d  (private fork / temporary private advisory branch)
+    Harden report sorting: allow-list sortable columns.
+
+# Neutral message during embargo. The exploit-revealing
+# detail + CVE land in the GHSA advisory, published the
+# same moment the fixed release ships to users.</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a commit, PR title, or changelog entry that <em>describes the exploit</em> and lands in a public branch <strong>before</strong> the fixed version is available to install. Attackers watch security-relevant commits; a candid pre-release message is a countdown timer they can read. GitHub's advisories let you develop the fix in a <em>temporary private fork</em> so the patch and its explanation go public together.</p></div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Two audits matter here: is the project <em>reachable</em> by finders, and has it ever <em>leaked</em> a vulnerability early? Both are greppable.</p>
+
+          <h4>1. Inventory the disclosure surface</h4>
+          <p>Check whether a private channel even exists, and scan history for exploit details that shipped before their fix:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># Is there any way to report privately?
+ls SECURITY.md .github/SECURITY.md docs/SECURITY.md 2&gt;/dev/null
+curl -sf https://example.com/.well-known/security.txt || echo "NO security.txt"
+
+# Did we ever describe an exploit in public commit history?
+git log --all -p | rg -n -i "exploit|\bPoC\b|0[- ]?day|bypass|CVE-[0-9]{4}-|UNION SELECT|\$ne"</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>No private channel</td><td>no <code>SECURITY.md</code>, no <code>security.txt</code></td><td class="diff-advanced">Finders forced to go public</td></tr>
+                <tr><td>Expired policy</td><td><code>security.txt</code> past its <code>Expires</code> date</td><td class="diff-core">Treat as absent</td></tr>
+                <tr><td>Pre-release exploit text</td><td>commit/changelog naming the exploit before the fixed tag</td><td class="diff-advanced">Early disclosure</td></tr>
+                <tr><td>Silent fix</td><td>security patch shipped with no advisory/CVE</td><td class="diff-core">Users can't tell they must upgrade</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Drive it with the GitHub advisory API</h4>
+          <p>The <code>gh</code> CLI lets you audit and create advisories without leaving the terminal. List existing advisories, and open a <em>draft</em> (private) one to start a coordinated fix:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">audit-advisories.sh</span><span class="lang">bash</span></div>
+            <pre><code># List repository security advisories (drafts + published)
+gh api repos/acme/app/security-advisories --jq '.[] | [.ghsa_id, .state, .summary] | @tsv'
+
+# Open a private draft advisory to coordinate a fix (stays secret until published)
+gh api -X POST repos/acme/app/security-advisories \
+  -f summary="Auth bypass via NoSQL operator injection in /api/login" \
+  -f severity="high"</code></pre>
+          </div>
+          <p>From the draft advisory you can request a CVE, invite the reporter as a collaborator, and create a temporary private fork to build the patch. See <a href="security-advisories.html">Security Advisories</a> and, for the report itself, <a href="writing-findings.html">Writing Findings</a>.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Provide a private channel.</strong> Add a <code>SECURITY.md</code> and a <code>security.txt</code> with a real contact, a rough response SLA, and a link to your policy. This is the single highest-leverage fix — it routes finders away from public disclosure.</li>
+            <li><strong>Agree an embargo with a deadline.</strong> Secrecy while fixing, publication on an agreed date. A deadline (90 days is the common default) protects users from an indefinitely-stalled vendor.</li>
+            <li><strong>Fix in private, publish together.</strong> Use GitHub's draft advisory + temporary private fork so the patch, the advisory, and the CVE all become public the moment the fixed release ships. Then downstreams see it via <a href="epss-kev-advisories.html">advisory feeds</a>.</li>
+            <li><strong>Adopt safe harbor.</strong> State in your policy that good-faith research within scope will not be met with legal action. Without it, researchers rationally stay silent — or don't tell you at all. The <a href="https://disclose.io/" target="_blank" rel="noopener">disclose.io</a> templates are a good starting point, and bug-bounty programs (HackerOne, Bugcrowd) bundle this with defined scope and rewards.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">The two broken "fixes": drop it now, or bury it forever</div>
+            <strong>Immediate full disclosure</strong> — dumping a working exploit publicly before a patch exists — arms attackers against every user and is only ever a last resort against a truly unresponsive vendor. Its mirror image is the <strong>silent fix</strong>: quietly patching with no advisory and no CVE. That feels safe but strands everyone who hasn't upgraded — they never learn they must, and the diff itself tells attackers exactly what to exploit. Coordinated disclosure with a published advisory is the only option that helps defenders more than attackers.
+          </div>
+          <div class="callout warn">
+            <div class="callout-title">Never</div>
+            Never test against production data you don't own, never pivot deeper than needed to prove impact, and never demand payment to withhold details — that last one is extortion, not research.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Coordinated disclosure is a <em>process</em>, so it maps to standards rather than a single CWE or OWASP category. The two canonical references are <strong>ISO/IEC 29147</strong> (vulnerability disclosure) and <strong>ISO/IEC 30111</strong> (vulnerability handling), complemented by the <strong>CERT/CC Guide to Coordinated Vulnerability Disclosure</strong>. The reporting-channel convention is <strong>RFC 9116</strong> (<code>security.txt</code>).</p>
+          <ul>
+            <li><strong>Google Project Zero</strong> popularized the hard deadline: a <strong>90-day</strong> disclosure window, later refined to a "90+30" policy where technical details are withheld for 30 days after a patch ships to give users time to update. Deadlines exist precisely because open-ended embargoes tend to stall.</li>
+            <li><strong>GitHub is a CVE Numbering Authority.</strong> Publishing a GHSA on a public repository can request a CVE automatically, and the advisory feeds the GitHub Advisory Database and downstream tools like Dependabot — so a single well-run disclosure protects the whole dependency graph.</li>
+            <li><strong>FIRST</strong> (the incident-response community) publishes broadly-adopted CVD and CVSS guidance; many programs align their policies to it. The recurring lesson across incidents is not a clever exploit — it is a maintainer with <em>no</em> reachable security contact, which turns a would-be private report into a public one.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why is a public GitHub issue the wrong place to report a vulnerability you found?</summary>
+            <div class="answer">Because it discloses the bug to attackers at the same instant as the maintainer — before any patch exists. Every unpatched user is now exposed with zero defense. The correct move is a private channel (a draft security advisory, <code>security@</code> email, or bug-bounty platform) and a stated embargo, so the fix can be built before the details go public.</div>
+          </details>
+          <details class="quiz">
+            <summary>What is an embargo, and why does it need a deadline?</summary>
+            <div class="answer">An embargo is a mutual agreement to keep vulnerability details secret while a fix is developed. The deadline (commonly 90 days) keeps the vendor accountable: without it, a vendor could stall indefinitely and leave users exposed forever while the finder is bound to silence. The deadline balances the vendor's need for time against the public's right to eventually know.</div>
+          </details>
+          <details class="quiz">
+            <summary>A team quietly patches a security bug and ships it with a changelog line reading "bug fixes." Is that safe?</summary>
+            <div class="answer">No — that's a silent fix. Users who haven't upgraded never learn they're vulnerable and don't prioritize the update, while the public commit diff hands attackers a ready-made description of the flaw. Ship a real advisory with a CVE alongside the fix so defenders can identify and remediate what they're running.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your project has no <code>SECURITY.md</code>. Why is that itself a finding?</summary>
+            <div class="answer">Because a finder with nowhere private to report will either open a public issue (early disclosure) or say nothing at all. A reachable channel — <code>SECURITY.md</code> plus <code>/.well-known/security.txt</code> with a live contact and safe-harbor language — is what makes coordinated disclosure possible in the first place.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>A <code>SECURITY.md</code> exists at the repo root with a private contact and an expected response time.</span></li>
+            <li><span>A <code>/.well-known/security.txt</code> (RFC 9116) is present with a valid, unexpired <code>Expires</code> date and a working <code>Contact</code>.</span></li>
+            <li><span>The policy includes safe-harbor language so good-faith research isn't met with legal threats.</span></li>
+            <li><span>Vulnerability fixes are developed privately (draft advisory / temporary private fork), not on public branches pre-release.</span></li>
+            <li><span>No commit message, PR title, or changelog entry describes an exploit before the fixed release is available.</span></li>
+            <li><span>Every security fix ships with a published advisory and a CVE/GHSA ID — no silent fixes.</span></li>
+            <li><span>An embargo with an agreed deadline is set for every accepted report, and receipt is acknowledged promptly.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Vulnerability details cross a trust boundary between finder, vendor, and public — the <strong>order</strong> they travel in decides who you help.</li>
+            <li>Coordinated disclosure = <strong>report privately → embargo while fixing → publish the fix and advisory together</strong>, with a deadline to keep it honest.</li>
+            <li>The two failure modes are <strong>immediate full disclosure</strong> and the <strong>silent fix</strong>; both help attackers more than defenders.</li>
+            <li>A missing or contactless security policy is a real defect — add <code>SECURITY.md</code> and <code>security.txt</code>, and use GitHub draft advisories to run the whole flow.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://www.rfc-editor.org/rfc/rfc9116.html" target="_blank" rel="noopener">RFC 9116 (security.txt)</a> · <a href="https://www.iso.org/standard/72311.html" target="_blank" rel="noopener">ISO/IEC 29147</a> · <a href="https://vuls.cert.org/confluence/display/CVD" target="_blank" rel="noopener">CERT/CC CVD Guide</a> · <a href="https://docs.github.com/en/code-security/security-advisories" target="_blank" rel="noopener">GitHub Security Advisories</a> · <a href="https://disclose.io/" target="_blank" rel="noopener">disclose.io policy templates</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

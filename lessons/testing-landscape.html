@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SAST vs DAST vs IAST vs SCA vs Secret Scanning vs Fuzzing — Sentinel</title>
+  <meta name="description" content="A map of the automated-analysis landscape so you know which class of tool catches which class of bug." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%235b9dff' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="testing-landscape">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>SAST vs DAST vs IAST vs SCA vs Secret Scanning vs Fuzzing</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>No single tool finds every bug.</strong> Each class of automated analysis sees the program through a different lens — the source text, the running app, its dependencies, its committed secrets, or its response to hostile input. Knowing which lens catches which class of weakness lets you build coverage on purpose instead of hoping one scanner is enough. This lesson is the map: what each technique reads, what it can prove, and where it goes blind.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Every analysis technique is defined by <strong>what it can observe</strong>. A tool can only find a bug in the evidence it looks at. So the honest way to compare them is not by brand or marketing tier — it is by <em>input</em>.</p>
+          <ul>
+            <li><strong>SAST</strong> (Static Application Security Testing) reads <em>source code</em> without running it. It parses the program into an AST or data-flow graph and traces untrusted <em>sources</em> to dangerous <em>sinks</em>. It sees every code path, including ones you rarely hit — but it cannot know your real configuration or runtime state, so it guesses, and it guesses wrong sometimes (false positives). Tools: Semgrep, <a href="codeql.html">CodeQL</a>.</li>
+            <li><strong>DAST</strong> (Dynamic Application Security Testing) ignores the source and attacks the <em>running app</em> from the outside, like a black-box attacker. It sends payloads and reads responses. When it finds something, it is usually real — but it only tests the paths it manages to reach, and it cannot point at the vulnerable line. Tool: OWASP ZAP.</li>
+            <li><strong>IAST</strong> (Interactive Application Security Testing) instruments the running app from the <em>inside</em> (an agent in the process) while tests or a DAST drive it. It watches data flow through the live code, so it combines DAST's precision with SAST's line-level pinpointing — but it only covers code your tests actually execute.</li>
+            <li><strong>SCA</strong> (Software Composition Analysis) ignores your code almost entirely and inventories your <em>third-party dependencies</em>, matching versions against a vulnerability database. Most of a modern app is code you did not write; SCA is the only technique that looks there. See <a href="sca.html">Software Composition Analysis</a>.</li>
+            <li><strong>Secret scanning</strong> reads <em>text and git history</em> looking for high-entropy strings and known credential shapes (AWS keys, tokens, private keys). It finds the password you committed and force-pushed over three months ago. See <a href="secret-scanning.html">Secret Scanning</a>.</li>
+            <li><strong>Fuzzing</strong> feeds the program <em>enormous volumes of malformed input</em> and watches for crashes, hangs, or sanitizer trips. It excels at memory-safety and parsing bugs that no rule anticipated, because it discovers inputs a human never would.</li>
+          </ul>
+          <div class="callout note">
+            <div class="callout-title">The one framing that ties them together</div>
+            Everything in the injection catalog is a <strong>source → sink</strong> problem across a <a href="trust-boundaries.html">trust boundary</a>. SAST/IAST trace that path in code; DAST proves it from outside; fuzzing discovers the sources you never imagined. Hold that picture and each tool's strengths become obvious.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The point of these pairs is not one bug — it is <strong>which lens catches each one</strong>. Read the fix, then note the technique that would have flagged it. Different lenses, different blind spots.</p>
+
+          <h3>A code-path bug — SAST territory</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">report.py</span><span class="lang">python</span></div>
+              <pre><code>import subprocess
+
+def render(fmt):
+    # fmt comes from a query param — untrusted
+    subprocess.run(f"pandoc report.md -o out.{fmt}", shell=True)</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">report.py</span><span class="lang">python</span></div>
+              <pre><code>import subprocess
+
+ALLOWED = {"pdf", "html", "docx"}
+
+def render(fmt):
+    if fmt not in ALLOWED:
+        raise ValueError("bad format")
+    subprocess.run(["pandoc", "report.md", "-o", f"out.{fmt}"])</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell / which lens:</b> untrusted input reaching <code>shell=True</code>. <strong>SAST</strong> catches this by tracing the source to the sink in the source text — it never has to run the code. DAST could only catch it by guessing a payload that reaches this path.</div>
+
+          <h3>A vulnerable dependency — SCA territory</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">requirements.txt</span><span class="lang">text</span></div>
+              <pre><code># transitively pulls a known-vulnerable version
+requests==2.19.1
+PyYAML==5.1        # unsafe yaml.load path (CVE class)</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">requirements.txt</span><span class="lang">text</span></div>
+              <pre><code>requests==2.32.3
+PyYAML==6.0.2      # patched; use yaml.safe_load in code</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell / which lens:</b> a pinned version behind its security patches. <strong>SCA</strong> is the <em>only</em> technique that finds this — your own SAST rules never scan library internals. Pair it with <a href="dependabot.html">Dependabot</a> to open the bump PR automatically.</div>
+
+          <h3>A committed secret — secret-scanning territory</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">settings.py</span><span class="lang">python</span></div>
+              <pre><code>AWS_SECRET_ACCESS_KEY = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+STRIPE_KEY = "sk_live_EXAMPLE_NOT_A_REAL_KEY"</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">settings.py</span><span class="lang">python</span></div>
+              <pre><code>import os
+# value lives in the secret manager / CI env, never in git
+AWS_SECRET_ACCESS_KEY = os.environ["AWS_SECRET_ACCESS_KEY"]
+STRIPE_KEY = os.environ["STRIPE_KEY"]</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell / which lens:</b> a high-entropy literal with a known prefix (<code>sk_live_</code>, <code>AKIA…</code>). <strong>Secret scanning</strong> catches this in code and in history. Remember: once it is committed, rotating the credential is mandatory — deleting the line does not un-leak it. See <a href="secrets-exposure.html">Secrets Exposure</a>.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Reviewing "does this repo have the right coverage?" is itself a hunt. Two moves: inventory where each technique <em>should</em> be pointed, then confirm a tool is actually pointed there in CI. See <a href="shift-left.html">Shift Left</a> for wiring these into gates.</p>
+
+          <h4>1. Inventory what each lens must cover</h4>
+          <p>Locate the artifacts each technique reads, so you can tell whether anything scans them:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># dependency manifests (SCA target)
+rg -n --files -g '{requirements*.txt,package*.json,go.mod,pom.xml,*.gradle,Gemfile.lock,Cargo.toml}'
+
+# candidate committed secrets (secret-scanning target)
+rg -n "AKIA[0-9A-Z]{16}|sk_live_[0-9a-zA-Z]{10,}|-----BEGIN (RSA|EC|OPENSSH) PRIVATE KEY-----"
+
+# dynamic sinks worth a SAST rule (shell/exec/eval)
+rg -n "shell=True|subprocess\.|os\.system|eval\(|child_process|Runtime\.getRuntime" -tpy -tjs -tjava</code></pre>
+          </div>
+
+          <h4>2. Match technique to weakness</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Technique</th><th>Reads</th><th>Best at</th><th>Blind to</th></tr></thead>
+              <tbody>
+                <tr><td>SAST</td><td>Source code</td><td>Injection, hardcoded flaws, all code paths</td><td>Runtime config, business logic, deps</td></tr>
+                <tr><td>DAST</td><td>Running app (outside)</td><td>Real, exploitable findings; config bugs</td><td>Unreached paths; can't cite a line</td></tr>
+                <tr><td>IAST</td><td>Running app (inside)</td><td>Precise data-flow with line numbers</td><td>Code your tests never execute</td></tr>
+                <tr><td>SCA</td><td>Dependency manifests</td><td>Known-vulnerable / abandoned libraries</td><td>Bugs in your own code</td></tr>
+                <tr><td>Secret scanning</td><td>Text + git history</td><td>Leaked credentials and keys</td><td>Logic and injection flaws</td></tr>
+                <tr><td>Fuzzing</td><td>Live input surface</td><td>Memory-safety, parser, crash bugs</td><td>Auth/authz and semantic bugs</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Confirm a tool is actually wired in</h4>
+          <p>Coverage on paper is worthless if nothing runs. A concrete SAST invocation any repo can adopt today:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">ci.sh</span><span class="lang">bash</span></div>
+            <pre><code># SAST: run the community ruleset, fail the build on findings
+semgrep scan --config=p/ci --error --sarif --output semgrep.sarif
+
+# SCA: inventory + match against advisories
+trivy fs --scanners vuln,secret --exit-code 1 .
+
+# DAST: baseline passive scan against a running instance
+zap.sh -cmd -quickurl https://staging.example.com -quickout zap.html</code></pre>
+          </div>
+          <p>For rules that encode <em>your</em> dangerous shapes rather than generic ones, see <a href="semgrep.html">Writing Semgrep Rules</a> and route every finding through <a href="triage.html">Triage</a> so noise does not train the team to ignore the tool.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <p>"Fixing" a coverage gap means layering techniques so each one's blind spot is another's strength — defense in depth for detection.</p>
+          <ul>
+            <li><strong>Start with the cheap, high-signal pair.</strong> SCA and secret scanning are nearly free, run in seconds, and catch the two most common real-world entry points: an old dependency and a leaked key. Turn them on first.</li>
+            <li><strong>Add SAST for your own code.</strong> Point it at injection and dangerous-sink patterns. Tune it — an untuned SAST drowns the team in false positives and gets muted.</li>
+            <li><strong>Add DAST or IAST for runtime truth.</strong> These confirm what is actually exploitable in a deployed configuration, and catch config bugs SAST can't see.</li>
+            <li><strong>Fuzz the parsers.</strong> Anything that reads untrusted binary or text (file formats, protocols, deserializers) benefits from continuous fuzzing.</li>
+            <li><strong>Gate in CI, don't just report.</strong> A scanner whose output nobody reads finds nothing. Fail the build on new high-severity findings; let existing debt be tracked separately. See <a href="shift-left.html">Shift Left</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We run one scanner, so we're covered" is the broken fix</div>
+            A single technique is a single lens. SAST will never flag a vulnerable dependency; SCA will never flag your own injection bug; neither catches a business-logic auth bypass, and none of them will tell you the secret you committed is already public. Buying "a security scanner" and declaring coverage is the most common false sense of safety in the industry. Coverage is a <em>portfolio</em>, chosen against your actual risks — not a checkbox.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>This lesson maps techniques rather than one weakness, so it has no single CWE. The gaps between techniques are catalogued instead under OWASP's <a href="https://owasp.org/www-project-devsecops-guideline/" target="_blank" rel="noopener">DevSecOps Guideline</a> and NIST's <a href="https://csrc.nist.gov/projects/ssdf" target="_blank" rel="noopener">Secure Software Development Framework (SSDF)</a>, both of which prescribe combining multiple analysis types across the SDLC. Individual findings still map to concrete CWEs — for example a dependency finding might surface <a href="https://cwe.mitre.org/data/definitions/1104.html" target="_blank" rel="noopener">CWE-1104: Use of Unmaintained Third-Party Components</a>.</p>
+          <ul>
+            <li><strong>Log4Shell (CVE-2021-44228)</strong> lived in a hugely popular Java logging library. No amount of scanning <em>your</em> source would have found it — it was pure <strong>SCA</strong> territory, and organizations with a dependency inventory located affected systems in hours while others searched for weeks.</li>
+            <li><strong>Heartbleed (CVE-2014-0160)</strong> was a memory-read bug in OpenSSL that passed human review and static checks for years. It is the archetype of a bug that <strong>fuzzing</strong> and dynamic testing are built to surface, because it manifests only when a malformed request is actually processed.</li>
+            <li><strong>Google's OSS-Fuzz</strong> has continuously fuzzed open-source projects since 2016 and has reported tens of thousands of bugs across hundreds of projects — a scale of input exploration no manual or rule-based approach reaches.</li>
+            <li>The OWASP <strong>Benchmark</strong> project measures SAST/DAST true- and false-positive rates and consistently shows that no single tool scores near-perfect — reinforcing that combined coverage, not one product, is the goal.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>A team runs a top-tier SAST tool on every PR and reports "full security coverage." What are they still blind to?</summary>
+            <div class="answer">At least: vulnerable third-party dependencies (SCA's job), leaked secrets in code and history (secret scanning), runtime/config bugs and real exploitability (DAST/IAST), and semantic business-logic or authorization flaws that no source pattern describes. SAST reads your source code — that is one lens, not all of them.</div>
+          </details>
+          <details class="quiz">
+            <summary>You need to know whether a reported SAST finding is actually exploitable in production. Which technique confirms that?</summary>
+            <div class="answer">DAST or IAST. SAST proves a path <em>exists in code</em> but can't know your deployed configuration, WAF, or whether the path is reachable. A dynamic technique attacks the running app (DAST from outside) or watches the live data flow (IAST from inside) and shows what is genuinely exploitable — which is why it is good for cutting SAST's false positives.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your service parses untrusted uploaded files. SAST and SCA are clean. Are you done?</summary>
+            <div class="answer">No. Parsers of untrusted input are exactly where memory-safety and edge-case crash bugs hide — the class that fuzzing is designed to discover by generating malformed inputs a human never would. A clean SAST/SCA run says nothing about how your parser behaves on the ten-thousandth mutated file.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>SCA runs on every dependency manifest in the repo, with results tied to an update workflow (e.g. Dependabot).</span></li>
+            <li><span>Secret scanning covers both the working tree and git history, and any hit triggers credential rotation, not just deletion.</span></li>
+            <li><span>SAST is pointed at the code's real dangerous sinks and is tuned enough that developers still read its output.</span></li>
+            <li><span>A dynamic technique (DAST or IAST) exercises the deployed app to confirm exploitability and catch config-level bugs.</span></li>
+            <li><span>Untrusted parsers and input surfaces have a fuzzing target, at least for the highest-risk formats.</span></li>
+            <li><span>Each scanner is wired into CI as a gate that fails on new high-severity findings, not just a report nobody opens.</span></li>
+            <li><span>Coverage is justified against this system's actual risks — no lens is assumed to cover another's blind spot.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Every technique is defined by <strong>what it can observe</strong>: source (SAST), running app outside (DAST) or inside (IAST), dependencies (SCA), committed text (secret scanning), or input behavior (fuzzing).</li>
+            <li><strong>No single lens is enough.</strong> SAST never finds a vulnerable dependency; SCA never finds your injection bug; none find a logic-level auth bypass.</li>
+            <li>Build coverage as a <strong>portfolio</strong> chosen against real risk — start with cheap, high-signal SCA and secret scanning, then layer SAST, dynamic testing, and fuzzing.</li>
+            <li>A scanner that isn't <strong>gated and triaged</strong> in CI finds nothing in practice.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://owasp.org/www-project-devsecops-guideline/" target="_blank" rel="noopener">OWASP DevSecOps Guideline</a> · <a href="https://csrc.nist.gov/projects/ssdf" target="_blank" rel="noopener">NIST SSDF</a> · <a href="https://owasp.org/www-project-benchmark/" target="_blank" rel="noopener">OWASP Benchmark</a> · <a href="https://google.github.io/oss-fuzz/" target="_blank" rel="noopener">OSS-Fuzz</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

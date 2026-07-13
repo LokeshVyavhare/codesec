@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Security Advisories &amp; Private Vulnerability Reporting — Sentinel</title>
+  <meta name="description" content="The maintainer side of disclosure: receiving vulnerability reports privately and publishing advisories with fixes and CVEs." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23a78bfa' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="security-advisories">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Security Advisories &amp; Private Vulnerability Reporting</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>A vulnerability report is a security event that arrives without a fix attached.</strong> If it lands in a public issue, you have started the clock on every attacker at once. GitHub Security Advisories (GHSA) give a maintainer the opposite: a <em>private</em> place to receive the report, develop the patch, request a CVE, and then publish a single authoritative advisory the moment the fix ships. This lesson is the maintainer half of <a href="disclosure.html">coordinated disclosure</a> — how to run the process so users are protected, not exposed.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Disclosure has a fundamental asymmetry. Before a patch exists, knowledge of the bug helps attackers far more than defenders — defenders cannot ship a fix they do not have. So the goal of the whole process is simple: <strong>keep the details private until the fix is available, then make them loudly public.</strong> Everything GHSA does serves that one timing rule.</p>
+          <p>Three GitHub features fit together:</p>
+          <ul>
+            <li><strong>Private vulnerability reporting (PVR)</strong> — a per-repository setting that adds a "Report a vulnerability" button under the <em>Security</em> tab. A reporter files a structured report that only maintainers can see. No public issue, no email that gets lost.</li>
+            <li><strong>The draft advisory (GHSA)</strong> — a private document with a private fork attached. You describe the flaw, set affected version ranges, credit the reporter, and can collaborate on the patch in the fork without any of it being visible.</li>
+            <li><strong>CVE request + publish</strong> — GitHub is a CVE Numbering Authority (CNA), so from the draft you can request a CVE ID for free. When you publish, the advisory becomes public, gets a <code>GHSA-xxxx</code> ID, and is pushed into the GitHub Advisory Database that <a href="dependabot.html">Dependabot</a> reads to alert downstream users.</li>
+          </ul>
+          <p>The trust boundary here is <em>time</em>, not a network edge. A single premature disclosure — a chatty commit message, a public test case, an issue reply — permanently leaks the vulnerability to everyone watching the repo. Treat every artifact of the fix as sensitive until publish.</p>
+          <div class="callout note">
+            <div class="callout-title">Advisory ≠ patch release</div>
+            Publishing the advisory and releasing the fixed version are two events you control. Always ship the patched release <em>first</em> (or simultaneously), then publish. An advisory that names the vulnerable versions before an upgrade exists is a roadmap for attackers with no exit for users.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The "code" of an advisory process lives in repository configuration and in the advisory metadata. The mistakes below are the ones that leak the bug early or produce a useless advisory. Train your eye on the shape.</p>
+
+          <h3>Enabling private reporting (repo settings as code)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">CONTRIBUTING.md</span><span class="lang">markdown</span></div>
+              <pre><code>## Found a security bug?
+
+Please open a GitHub issue and tag it `security`
+so we can triage it publicly. Screenshots welcome!</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">SECURITY.md</span><span class="lang">markdown</span></div>
+              <pre><code># Security Policy
+
+**Do not open a public issue for security bugs.**
+Use GitHub's private report button:
+Security tab → "Report a vulnerability".
+
+We acknowledge within 3 business days and aim to
+ship a fix within 90 days under coordinated disclosure.</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> any policy that routes vulnerabilities into <em>public</em> issues, PRs, or a chat channel. Grep the repo for a <code>SECURITY.md</code> and confirm private vulnerability reporting is turned on (Settings → Code security → <em>Private vulnerability reporting</em>). No private channel means every report is a public 0-day.</div>
+
+          <h3>Developing the fix without leaking it</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">shell</span><span class="lang">bash</span></div>
+              <pre><code># public branch on the main repo, before release
+git checkout -b fix-auth-bypass
+git commit -m "fix SSRF in webhook URL validation (CVE pending)"
+git push origin fix-auth-bypass   # visible to everyone</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">shell</span><span class="lang">bash</span></div>
+              <pre><code># work inside the advisory's PRIVATE temporary fork
+# (created from the draft GHSA), neutral commit messages
+git commit -m "harden webhook URL validation"
+# merge only when the patched release is ready to ship,
+# then publish the advisory with the real details</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a branch, PR, or commit message on the <em>public</em> repo that describes the vulnerability before the fix is released. In review, watch commit subjects that name a weakness class or say "CVE pending". Fix work belongs in the advisory's private fork; the public commit can land at release with a neutral message.</div>
+
+          <h3>Writing an advisory that machines can act on</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">advisory</span><span class="lang">yaml</span></div>
+              <pre><code>summary: Security fix
+description: We fixed a security issue. Please update.
+affected:
+  - package: acme-server
+    versions: "latest"        # meaningless to a scanner
+severity: (blank)
+patched: (blank)</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">advisory</span><span class="lang">yaml</span></div>
+              <pre><code>summary: SSRF in webhook URL validation allows internal network access
+description: |
+  Versions &lt; 2.4.1 do not restrict webhook targets, letting a
+  request reach internal addresses. See CWE background below.
+affected:
+  - package: acme-server        # ecosystem: npm
+    vulnerable_version_range: "&gt;= 2.0.0, &lt; 2.4.1"
+    patched_versions: "2.4.1"
+severity: high                  # with a CVSS vector
+credits: "@reporter (finder)"</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> an advisory with vague version ranges (<code>latest</code>, blank <code>patched</code>) or no severity. Downstream tooling matches on the <em>version range</em> and <em>ecosystem</em>; if those are wrong, Dependabot cannot warn the right users. Precise ranges and a real CVSS vector are the payload of the advisory. See <a href="writing-findings.html">Writing Findings</a> for how to describe impact clearly.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Here the "review" is auditing whether a project (yours or a dependency's) can actually run coordinated disclosure. You are inventorying the <em>reporting surface</em>, not a code sink.</p>
+
+          <h4>1. Inventory the intake channels</h4>
+          <p>Grep the repo for how a reporter is told to reach you, and flag anything that points at a public channel:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># Is there a policy, and does it route reports publicly?
+rg -n -i "security|vulnerabilit|disclos|report" SECURITY.md README.md CONTRIBUTING.md .github/ \
+  || echo "NO SECURITY POLICY FOUND"
+# Red flags in the output: "open an issue", "create a PR", "post in Discord/Slack"</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>No private channel</td><td>no <code>SECURITY.md</code>, PVR disabled</td><td class="diff-advanced">Every report is a public 0-day</td></tr>
+                <tr><td>Public intake</td><td>"open an issue tagged security"</td><td class="diff-advanced">Leaks on arrival</td></tr>
+                <tr><td>Private reporting on</td><td>PVR enabled + <code>SECURITY.md</code></td><td class="diff-intro">Good</td></tr>
+                <tr><td>Fix in public branch</td><td>commit names the flaw pre-release</td><td class="diff-core">Leaks before patch</td></tr>
+                <tr><td>Vague advisory</td><td><code>versions: latest</code>, no CVSS</td><td class="diff-core">Downstream can't act</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Query the setting with the GitHub API</h4>
+          <p>Confirm private vulnerability reporting is actually enabled — not just documented — across an org's repos. The value lives on the repo's security settings:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">check-pvr.sh</span><span class="lang">bash</span></div>
+            <pre><code># requires: gh auth login (admin on the repo)
+gh api repos/OWNER/REPO/private-vulnerability-reporting \
+  --jq '.enabled'      # -> true / false
+
+# enable it if missing
+gh api --method PUT repos/OWNER/REPO/private-vulnerability-reporting
+
+# list any already-published advisories for the repo
+gh api repos/OWNER/REPO/security-advisories --jq '.[].ghsa_id'</code></pre>
+          </div>
+          <p>For a whole org, loop the first call over <code>gh repo list ORG --json name</code> and alert on every <code>false</code>. That turns a one-off audit into a repeatable control. See <a href="disclosure.html">Coordinated Disclosure</a> for the timeline this feeds.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Give reporters a private door.</strong> Enable private vulnerability reporting and add a <code>SECURITY.md</code> that names it explicitly, promises an acknowledgement window, and states your disclosure timeline (90 days is a common default). A reporter who cannot find a private channel will eventually go public.</li>
+            <li><strong>Develop the fix in the draft advisory's private fork.</strong> The draft GHSA can spin up a temporary private fork where you and the reporter iterate on the patch. Nothing is visible until you merge and publish. Keep public commit messages neutral until release.</li>
+            <li><strong>Request the CVE from the draft.</strong> GitHub is a CNA; requesting an ID costs nothing and takes minutes. Fill in a real CVSS vector and precise, ecosystem-tagged version ranges — that metadata is what makes the advisory actionable downstream.</li>
+            <li><strong>Publish on release, then let the machines fan out.</strong> Ship the patched version, publish the advisory, and it flows into the GitHub Advisory Database so <a href="dependabot.html">Dependabot</a> alerts every dependent. Credit the reporter — it is the currency that keeps good-faith research coming to you.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We'll just quietly patch it" is not disclosure</div>
+            Silently fixing a vulnerability in a normal release with no advisory feels safe but harms users. Downstream consumers pinned to an old version get no signal that they are exposed, and attackers routinely diff releases to discover the bug you tried to hide — a <em>silent patch</em> becomes an <em>attacker's advisory</em>. If it was a real vulnerability, publish an advisory with versions and a CVE so consumers can prioritize the upgrade.
+          </div>
+          <div class="callout tip">
+            <div class="callout-title">Defense in depth for the process</div>
+            Restrict who can create and publish advisories to a small security team. Pre-agree a triage SLA so reports do not rot. And keep a private embargo list of major downstream distributors for high-severity issues, so they can patch before the details go public.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>This lesson is about a <em>process</em> rather than a single weakness class, so it carries no CWE or OWASP mapping — the CWE belongs to whatever bug the advisory describes (an SSRF advisory cites <a href="https://cwe.mitre.org/data/definitions/918.html" target="_blank" rel="noopener">CWE-918</a>, an auth bypass cites <a href="https://cwe.mitre.org/data/definitions/287.html" target="_blank" rel="noopener">CWE-287</a>, and so on). The advisory's job is to attach that CWE, a CVSS score, and exact versions to the fix.</p>
+          <ul>
+            <li>The <strong>GitHub Advisory Database</strong> is one of the largest open sources of curated vulnerability data. It ingests published GHSAs plus CVEs from other CNAs, and it is the feed Dependabot uses — so a well-formed advisory reaches millions of downstream repos automatically.</li>
+            <li>GitHub became a <strong>CVE Numbering Authority</strong> in 2019, letting open-source maintainers request CVE IDs directly from a repo instead of routing through a third party. This measurably lowered the friction of getting a fixed vulnerability a real, citable identifier.</li>
+            <li><strong>Silent patching remains common and remains harmful.</strong> Security researchers regularly reconstruct exploits by diffing "quiet" releases against their predecessors; the version-range metadata in a proper advisory is what lets defenders win that same race instead of attackers.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why publish the advisory only <em>after</em> the fixed release is available, not before?</summary>
+            <div class="answer">Because the advisory names the vulnerable version ranges. Before a patched release exists, that information helps attackers (who can now target every deployed instance) and helps defenders not at all (they have nowhere to upgrade to). Ship the fix first — or simultaneously — so the advisory arrives with an exit already in place.</div>
+          </details>
+          <details class="quiz">
+            <summary>A maintainer fixes a serious bug in the next normal release with a message like "misc hardening" and no advisory. Why is that risky?</summary>
+            <div class="answer">It is a silent patch. Users pinned to old versions get no signal they are vulnerable and won't prioritize upgrading. Meanwhile attackers routinely diff releases to find exactly what changed, reconstruct the bug, and exploit the slow-to-upgrade population. Publishing an advisory with versions and a CVE flips that asymmetry back toward defenders.</div>
+          </details>
+          <details class="quiz">
+            <summary>Where should the patch be developed while the advisory is still private?</summary>
+            <div class="answer">In the private temporary fork attached to the draft GHSA, with neutral commit messages. Developing on a public branch — or writing a commit message that names the vulnerability class — leaks the flaw to everyone watching the repo before any fix has shipped.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Private vulnerability reporting is <em>enabled</em> on the repo (verified via the API/settings, not just documented).</span></li>
+            <li><span>A <code>SECURITY.md</code> routes reports to the private channel and never to public issues, PRs, or chat.</span></li>
+            <li><span>The policy states an acknowledgement window and a coordinated-disclosure timeline.</span></li>
+            <li><span>Fix development happens in the draft advisory's private fork; public commit messages stay neutral until release.</span></li>
+            <li><span>The advisory has precise, ecosystem-tagged vulnerable and patched version ranges — no <code>latest</code>/blank fields.</span></li>
+            <li><span>Severity is set with a real CVSS vector and the correct CWE is attached.</span></li>
+            <li><span>A CVE was requested, and the reporter is credited.</span></li>
+            <li><span>The patched release ships before or with the advisory publish — never after.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>The maintainer's job in disclosure is a <strong>timing control</strong>: keep details private until the fix ships, then publish loudly.</li>
+            <li>Enable <strong>private vulnerability reporting</strong> and a <code>SECURITY.md</code> so no report ever has to arrive in public.</li>
+            <li>Develop the patch in the <strong>draft advisory's private fork</strong> with neutral messages; leaks come from chatty branches and commit subjects.</li>
+            <li>A useful advisory has <strong>precise version ranges, a CVSS vector, a CWE, and a CVE</strong> — that metadata is what protects downstream users via Dependabot.</li>
+            <li><strong>Silent patching is not disclosure.</strong> Attackers diff releases; give defenders the advisory they need to win that race.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/about-repository-security-advisories" target="_blank" rel="noopener">GitHub — About repository security advisories</a> · <a href="https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/privately-reporting-a-security-vulnerability" target="_blank" rel="noopener">GitHub — Private vulnerability reporting</a> · <a href="https://www.first.org/cvss/" target="_blank" rel="noopener">FIRST — CVSS</a> · <a href="https://github.com/advisories" target="_blank" rel="noopener">GitHub Advisory Database</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Firmware Extraction &amp; Entropy Analysis — Sentinel</title>
+  <meta name="description" content="Pulling a device's firmware image, reading entropy to find encryption and packing, and carving out filesystems to review the code inside." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f472b6' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="firmware-extraction">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Firmware Extraction &amp; Entropy Analysis</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>A device's firmware is its source code shipped as a binary blob.</strong> Before you can review an embedded product for hardcoded keys, backdoor accounts, or vulnerable services, you have to get inside the image: pull it off the flash, tell encrypted regions from compressed ones by their <em>entropy</em>, and carve out the filesystem. This lesson teaches you to see structure in what looks like random bytes — and to spot the review findings hiding in the extracted files.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Firmware is just the software a device runs, stored in non-volatile flash instead of on a disk. A typical image is a stack of concatenated parts: a bootloader, one or more compressed kernels, and a root filesystem — very often a read-only <code>squashfs</code>. There is no operating system to hand you files. You get one opaque blob and have to reconstruct the layout yourself.</p>
+          <p>Where does the blob come from? Sometimes you just download a vendor update file. When that is unavailable or encrypted, you read it off the chip directly — dumping the SPI flash with a clip, or pulling it through an exposed <a href="debug-interfaces.html">debug interface</a> like UART or JTAG.</p>
+          <p>The core analysis technique is <strong>entropy</strong>. Entropy measures how unpredictable each byte is, on a scale of 0 to 8 bits per byte. Different kinds of data sit at very different, recognizable levels:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Region</th><th>Typical entropy</th><th>Why</th></tr></thead>
+              <tbody>
+                <tr><td>Padding, zero-fill, plain config</td><td class="diff-intro">0 – 3</td><td>Long runs of repeated bytes</td></tr>
+                <tr><td>Executable code, uncompressed FS</td><td class="diff-core">4 – 6</td><td>Structured, but repetitive opcodes</td></tr>
+                <tr><td>Compressed data (gzip, LZMA, squashfs)</td><td class="diff-advanced">7.0 – 7.95</td><td>Compression removes redundancy</td></tr>
+                <tr><td>Encrypted data / good random</td><td class="diff-advanced">~7.99 – 8.0</td><td>No structure left at all</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>That last row is the one that matters most. Compressed and encrypted data both look "high entropy," but compression leaves tiny statistical dips — headers, block boundaries, dictionary resets — while strong encryption is <em>flat</em>: a pancake at 7.99 across the whole region. Plot entropy over offset and the shape tells you the story before you decode a single byte.</p>
+          <div class="callout note">
+            <div class="callout-title">The trust boundary is the device itself</div>
+            When you extract firmware you step across a boundary the vendor assumed no one would cross. Everything on the flash — keys, credentials, private services — was written assuming the chip stays sealed. Physical access breaks that assumption. See <a href="trust-boundaries.html">Trust Boundaries</a> and <a href="debug-interfaces.html">Debug Interfaces</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>Here the "code" is the analyst's toolchain on one side and the vendor's build and design choices on the other. Each pair contrasts a weak extraction habit or a weak firmware-protection decision with the sound version.</p>
+
+          <h3>Reading the image: guessing vs. measuring entropy</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">extract.sh</span><span class="lang">bash</span></div>
+              <pre><code># "It's all garbage, must be encrypted" — a guess
+binwalk fw.bin            # no signatures? give up
+# Analyst wrongly concludes the image is protected
+# and stops, missing an LZMA blob with an odd header.</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">extract.sh</span><span class="lang">bash</span></div>
+              <pre><code># Measure first: entropy tells encrypted from packed
+binwalk -E fw.bin                 # entropy curve over offset
+binwalk -A fw.bin                 # locate opcodes / arch
+# Flat ~7.99 everywhere -&gt; encrypted. Bumps + dips -&gt; packed;
+# keep carving with -e / -M.</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a decision to stop made on a hunch. When reviewing an analysis, look for conclusions ("encrypted, done") with no entropy plot behind them. A truly encrypted region is uniformly ~8.0; anything with visible variation is still worth carving.</div>
+
+          <h3>Carving the filesystem: blind dd vs. offset-driven extraction</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">carve.sh</span><span class="lang">bash</span></div>
+              <pre><code># Hardcoded offsets copied from a blog post
+dd if=fw.bin of=rootfs.sqsh bs=1 skip=1048576
+unsquashfs rootfs.sqsh        # fails: wrong start, truncated</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">carve.sh</span><span class="lang">bash</span></div>
+              <pre><code># Let signatures drive the offsets, then extract fully
+binwalk --dd='squashfs:sqsh' fw.bin      # carve by magic
+# or the full recursive walk:
+binwalk -eM fw.bin                        # matryoshka mode
+unsquashfs -d rootfs _fw.bin.extracted/*.sqsh</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> magic offsets pasted between projects. Squashfs, JFFS2, and UBI headers move with every build. Drive <code>dd</code> from binwalk's reported offset (<code>-e</code>/<code>--dd</code>), never from a number you did not derive from this image.</div>
+
+          <h3>Vendor side: an image you can read is a design bug</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">build.mk</span><span class="lang">make</span></div>
+              <pre><code># Plain squashfs, secrets baked into the rootfs
+mksquashfs ./rootfs fw.sqsh -comp xz
+# /etc/shadow ships a known root hash;
+# /etc/private.pem is world-readable in the image.</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">build.mk</span><span class="lang">make</span></div>
+              <pre><code># Provision per-device secrets at first boot, not in the image
+mksquashfs ./rootfs fw.sqsh -comp xz     # code only, no secrets
+# Keys generated on-device into a TPM / secure element;
+# firmware signed + verified by a hardware root of trust.</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> anything in the built rootfs that is identical on every unit — a root password hash, a TLS private key, an API token. Extraction turns one unit's secret into every unit's secret. Provision secrets per device at runtime. See <a href="secrets-exposure.html">Secrets Exposure</a> and <a href="secure-boot.html">Secure Boot</a>.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Once the filesystem is carved, an embedded review is a <strong>secret-and-service hunt</strong> over a Linux tree you did not build. Two layers matter: the extraction metadata (what the image reveals about itself) and the files inside it.</p>
+
+          <h4>1. Inventory what came out</h4>
+          <p>After <code>binwalk -eM fw.bin</code>, sweep the extracted tree for the high-value shapes — hardcoded keys, credentials, and telltale service configs:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code>rg -n -i "BEGIN (RSA|EC|OPENSSH) PRIVATE KEY|password=|api[_-]?key|root:[^*!:]" \
+   --glob '!*.sqsh' _fw.bin.extracted/</code></pre>
+          </div>
+          <p>Then read the obvious files directly: <code>etc/shadow</code> (crackable root hashes), <code>etc/passwd</code> (login shells that should be disabled), dropbear/telnetd init scripts, and any <code>*.pem</code>/<code>*.key</code> baked into the tree.</p>
+
+          <h4>2. Automate the entropy + carve pass</h4>
+          <p>Wrap extraction and a first-pass triage so every new image is handled the same way. binwalk exposes a Python API for this:</p>
+          <div class="code" data-lang="python">
+            <div class="code-bar"><span class="file">triage_fw.py</span><span class="lang">python</span></div>
+            <pre><code>import binwalk
+
+for module in binwalk.scan("fw.bin",
+                           signature=True, extract=True, matryoshka=True,
+                           entropy=True, quiet=True):
+    for result in module.results:
+        desc = (result.description or "").lower()
+        if "high entropy" in desc:            # flag encrypted-looking regions
+            print(f"[!] {result.offset:#x} looks encrypted: {result.description}")
+        else:
+            print(f"[+] {result.offset:#x} {result.description}")</code></pre>
+          </div>
+          <p>On the build side, <code>firmware-mod-kit</code> (<code>extract-firmware.sh</code>) unpacks and can <em>rebuild</em> squashfs images, while open-source pipelines like <em>EMBA</em> and <em>FACT</em> chain binwalk with credential and CVE scanners. Feed the carved rootfs into your normal <a href="sca.html">SCA</a> and <a href="secret-scanning.html">secret-scanning</a> tooling — it is just a Linux tree now.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <p>Extraction itself is a technique, not a vulnerability. The <em>findings</em> it surfaces are the vulnerabilities, and the vendor fixes are about making a readable image worthless to an attacker:</p>
+          <ul>
+            <li><strong>No shared secrets in the image.</strong> Generate device-unique keys and passwords at first boot into a TPM or secure element. A key that is identical on every unit is one extraction away from a class break.</li>
+            <li><strong>Encrypt the payload, verify with a hardware root of trust.</strong> Encrypt the update image and check its signature during <a href="secure-boot.html">secure boot</a> before it ever runs. This is what makes that entropy graph legitimately flat.</li>
+            <li><strong>Close the doors extraction reveals.</strong> Strip debug shells, disable telnet/UART logins, remove unused SUID binaries. See <a href="debug-interfaces.html">Debug Interfaces</a>.</li>
+            <li><strong>Least privilege inside the image.</strong> Services should not all run as root; a carved rootfs makes every over-privileged daemon a target. See <a href="security-principles.html">Security Principles</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We obfuscated it, so it's protected" is not a fix</div>
+            XOR'ing the image with a static key, byte-swapping, or a custom "packer" raises entropy just enough to look encrypted — but the key ships in the bootloader, which you also extracted. Real protection is authenticated encryption with a key held in hardware, not on the flash. If the device can decrypt itself with only what is on the chip, so can an attacker who has the chip.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Debug/lock override in hardware is catalogued as <a href="https://cwe.mitre.org/data/definitions/1234.html" target="_blank" rel="noopener">CWE-1234 (Hardware Internal or Debug Modes Allow Override of Locks)</a>, and the broader class of baked-in credentials as <a href="https://cwe.mitre.org/data/definitions/798.html" target="_blank" rel="noopener">CWE-798 (Use of Hard-coded Credentials)</a>. There is no single OWASP Top 10 entry; the OWASP <em>Firmware Security Testing Methodology (FSTM)</em> and the <em>IoT Top 10</em> are the relevant references.</p>
+          <ul>
+            <li>The <strong>Mirai</strong> botnet (2016) weaponized a small list of default credentials shipped in device firmware — the same kind of credentials extraction routinely surfaces — to conscript hundreds of thousands of IoT devices into record-setting DDoS attacks.</li>
+            <li>Researchers repeatedly find <strong>shared private TLS keys and SSH host keys</strong> embedded in consumer router images. Because the key is identical across a product line, extracting one unit compromises them all; large-scale key-reuse studies catalogued thousands of devices sharing the same baked-in keys.</li>
+            <li><code>binwalk</code>'s entropy and signature scanning has become the standard first step in nearly every published router and IoT teardown — which is exactly why "it's just a binary blob" is never a security control.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>An entropy graph is flat at 7.99 across the entire image. Compressed or encrypted?</summary>
+            <div class="answer">Encrypted (or otherwise strongly randomized). Compressed data is high-entropy too, but it leaves structure: header magic, block boundaries, and small dips where the algorithm resets. A perfectly flat line with no variation and no recognizable signatures is the fingerprint of encryption. If you see occasional dips or a readable header, keep carving — it is probably packed, not encrypted.</div>
+          </details>
+          <details class="quiz">
+            <summary>You carved a squashfs and found <code>/etc/private.pem</code>. Why is that worse than finding a bug in one unit?</summary>
+            <div class="answer">Because a file baked into the firmware image is identical on every device that runs that image. A private key or password in the rootfs is not one device's secret — it is the whole product line's secret. Extracting a single unit off a shelf yields a key that authenticates or decrypts for all of them: a class break. That is why secrets must be provisioned per device at runtime, not shipped in the build.</div>
+          </details>
+          <details class="quiz">
+            <summary>A vendor XORs the firmware with a fixed 16-byte key before flashing. Does that protect it?</summary>
+            <div class="answer">No. The device has to decrypt itself to boot, so the key must be present in something you already extracted — usually the bootloader or a config partition. Static XOR (or any custom "packer") raises entropy enough to look encrypted at a glance, but it is trivially reversible once you recover the key from the chip. Real protection uses authenticated encryption with a key sealed in hardware that never appears on readable flash.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>An entropy graph (<code>binwalk -E</code>) was produced and used to distinguish encrypted regions (flat ~8.0) from packed/compressed ones — not guessed.</span></li>
+            <li><span>Filesystem offsets were derived from binwalk signatures for <em>this</em> image, not copied from another project.</span></li>
+            <li><span>The carved rootfs was swept for private keys, <code>*.pem</code>/<code>*.key</code>, and credential strings.</span></li>
+            <li><span><code>etc/shadow</code> and <code>etc/passwd</code> were reviewed for shared root hashes and enabled login shells.</span></li>
+            <li><span>No secret in the image is identical across units — device-unique provisioning is confirmed.</span></li>
+            <li><span>Debug shells, telnet/UART logins, and unused SUID binaries are stripped from the shipping image.</span></li>
+            <li><span>Firmware update payloads are authenticated-encrypted and verified by a hardware root of trust before execution.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Firmware is source code as a blob; extraction reconstructs its layout so you can review the code inside.</li>
+            <li><strong>Entropy is the map</strong>: flat ~8.0 means encrypted, high-with-structure means packed, low means padding or plain config.</li>
+            <li>Drive carving from <strong>signatures and measured offsets</strong> (binwalk <code>-eM</code>), never from pasted magic numbers.</li>
+            <li>The real finding is usually a <strong>shared secret</strong> — one extracted unit breaks the whole product line unless secrets are provisioned per device.</li>
+            <li>Obfuscation raises entropy but is not encryption; only a hardware-held key makes a readable image worthless to an attacker.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/1234.html" target="_blank" rel="noopener">CWE-1234</a> · <a href="https://cwe.mitre.org/data/definitions/798.html" target="_blank" rel="noopener">CWE-798</a> · <a href="https://github.com/OWASP/owasp-fstm" target="_blank" rel="noopener">OWASP Firmware Security Testing Methodology</a> · <a href="https://github.com/ReFirmLabs/binwalk" target="_blank" rel="noopener">binwalk</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

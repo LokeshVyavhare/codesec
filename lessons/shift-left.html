@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Shift-Left &amp; Security Gates in the SDLC — Sentinel</title>
+  <meta name="description" content="Why finding bugs earlier is cheaper, and how to build CI security gates that catch them without grinding delivery to a halt." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%235b9dff' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="shift-left">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Shift-Left &amp; Security Gates in the SDLC</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>A bug is cheapest to fix the moment it is written and most expensive after it ships.</strong> "Shift-left" means moving security checks earlier in the software development lifecycle (SDLC) — into the editor, the pull request, and the pipeline — instead of leaving them to a pen test the week before release. The hard part is not adding scanners; it is building <em>gates</em> that block real problems without drowning developers in noise or blocking every merge. This lesson teaches you to place controls across the SDLC and to design gates that are strict where it counts and quiet everywhere else.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Software moves through stages: design, code, review, build, test, deploy, run. A defect introduced at one stage can be caught at any later stage — but the cost of catching it climbs at each step. Catching a bug in your editor costs a keystroke. Catching it in review costs a comment. Catching it in production costs an incident, a hotfix, a customer notification, and sometimes a breach.</p>
+          <p>"Shift-left" is just this observation drawn on a timeline. If the SDLC runs left-to-right from design to production, moving a check <em>left</em> — earlier — shrinks the feedback loop between introducing a flaw and learning about it. A short loop is a cheap loop.</p>
+          <div class="callout note">
+            <div class="callout-title">A control at every stage</div>
+            Shift-left is not "run one SAST scan." It is a chain of controls: threat modeling at design (see <a href="stride-threat-modeling.html">STRIDE Threat Modeling</a>), linters and secret detection in the editor, static analysis and dependency scanning on the pull request, integration and dynamic tests in the pipeline, and monitoring at runtime. Each stage catches a different class of bug. See <a href="testing-landscape.html">the testing landscape</a> for which tool finds what.
+          </div>
+          <p>A <strong>security gate</strong> is a checkpoint in that chain that can <em>stop</em> progress. A gate has three parts: a <em>check</em> (a scanner, a test, a policy), a <em>threshold</em> (what result counts as a failure), and an <em>action</em> (block the merge, fail the build, page a human). A scanner that runs but never blocks anything is not a gate — it is a report nobody reads. The entire craft is choosing thresholds so the gate fires on things worth stopping for and stays silent otherwise.</p>
+          <p>The tension is real. Set the threshold too loose and bugs sail through — the gate is theater. Set it too tight and every pull request fails on the pre-existing backlog, developers learn to click "merge anyway," and the gate is worse than useless because it has trained the team to ignore it. Good gates resolve this by scoping to <em>new</em> problems and reserving hard blocks for <em>high-confidence, high-severity</em> findings.</p>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>In this domain the "code" is your pipeline configuration. The bugs are gates that look like security but do not actually gate. These examples use GitHub Actions YAML; the same anti-patterns exist in every CI system.</p>
+
+          <h3>1. The gate that never blocks</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">.github/workflows/sast.yml</span><span class="lang">yaml</span></div>
+              <pre><code>jobs:
+  sast:
+    runs-on: ubuntu-latest
+    continue-on-error: true        # job can fail; build stays green
+    steps:
+      - uses: actions/checkout@v4
+      - run: semgrep scan || true   # swallow the exit code
+</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">.github/workflows/sast.yml</span><span class="lang">yaml</span></div>
+              <pre><code>jobs:
+  sast:
+    runs-on: ubuntu-latest         # no continue-on-error
+    steps:
+      - uses: actions/checkout@v4
+      - run: semgrep ci --error --severity=ERROR
+        # non-zero exit on ERROR findings fails the check
+</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>continue-on-error: true</code> on a security job, or a scanner command suffixed with <code>|| true</code>, <code>--exit-zero</code>, or <code>--soft-fail</code>. These make the step run and report, but the check always passes. The scan is real; the gate is fake.</div>
+
+          <h3>2. The gate that runs too late</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">.github/workflows/scan.yml</span><span class="lang">yaml</span></div>
+              <pre><code>on:
+  schedule:
+    - cron: '0 3 * * 0'   # once a week, 3am Sunday
+jobs:
+  deps:
+    steps:
+      - run: npm audit --audit-level=high
+</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">.github/workflows/scan.yml</span><span class="lang">yaml</span></div>
+              <pre><code>on:
+  pull_request:          # runs before code can merge
+  push:
+    branches: [main]     # plus a baseline on main
+jobs:
+  deps:
+    steps:
+      - run: npm audit --audit-level=high
+</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a security workflow whose only trigger is <code>schedule</code> or <code>workflow_dispatch</code>. A weekly scan finds the bug days after it merged and shipped — the loop is long and the fix is expensive. Security checks that protect a branch belong on <code>pull_request</code> so they run <em>before</em> the merge, backed by <a href="pr-review.html">code review</a> and branch protection.</div>
+
+          <h3>3. The gate that blocks everything</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">.github/workflows/gate.yml</span><span class="lang">yaml</span></div>
+              <pre><code>steps:
+  - name: Full-tree scan, fail on any finding
+    run: |
+      semgrep scan --error   # scans ALL files, ALL severities
+      # every PR fails on the 400-finding legacy backlog
+</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">.github/workflows/gate.yml</span><span class="lang">yaml</span></div>
+              <pre><code>steps:
+  - name: Block only NEW high-severity findings
+    run: |
+      semgrep ci --error --severity=ERROR
+      # semgrep ci is diff-aware: it compares the PR
+      # against the base branch and gates new issues only
+</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a blocking scan of the whole tree at every severity, with no baseline. It fails on the historical backlog nobody can fix in this PR, so the team routes around it. Diff-aware or baselined scanning gates <em>the change under review</em> and lets you burn down old findings on a separate track.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Auditing an SDLC is a hunt through configuration, not application code. The sinks are your CI workflow files, and the "vulnerability" is a check that cannot block. Start by inventorying every place a gate is neutralized.</p>
+
+          <h4>1. Inventory disabled and soft-failing gates</h4>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># find gates that run but never fail the build
+rg -n "continue-on-error:\s*true|\|\|\s*true|--exit-zero|--soft-fail|soft_fail:\s*true|allow_failure:\s*true" \
+  .github/workflows .gitlab-ci.yml azure-pipelines.yml</code></pre>
+          </div>
+          <p>Then read each hit and ask: is this an experimental job that is <em>allowed</em> to be flaky, or a security check that has been quietly declawed? Also list every security workflow's triggers and flag any that run only on <code>schedule</code> or <code>workflow_dispatch</code>:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code>rg -n -A3 "^on:" .github/workflows/*.yml   # eyeball the trigger of each scan</code></pre>
+          </div>
+
+          <h4>2. Encode "no declawed gates" as a policy rule</h4>
+          <p>Turn the tell into a Semgrep rule that scans your workflow YAML on every change, so a disabled gate cannot slip back in:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">no-soft-fail-gate.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: security-job-must-be-blocking
+    languages: [yaml]
+    severity: ERROR
+    message: &gt;
+      A CI job sets continue-on-error: true. If this is a security
+      gate, it can never fail the build. Remove it or justify it.
+    patterns:
+      - pattern: |
+          continue-on-error: true</code></pre>
+          </div>
+          <p>The most important verification is behavioral, not textual: open a throwaway pull request that intentionally introduces a known-bad pattern (a hardcoded secret, a vulnerable dependency) and confirm the gate actually turns the check red. A gate you have never seen block anything is a gate you cannot trust.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Make gates block, but scope them to new problems.</strong> Use diff-aware or baselined scanning (<code>semgrep ci</code>, a stored baseline, or PR-only diffs) so a merge is gated on <em>what it changes</em>, not the whole backlog. This is the single change that lets a gate be strict without being hated.</li>
+            <li><strong>Reserve hard blocks for high-confidence, high-severity findings.</strong> Block on secrets and critical vulnerabilities; report (annotate the PR) on lower-confidence findings. A gate's credibility comes from a low false-positive rate — every noisy block erodes it.</li>
+            <li><strong>Run the right check at the right stage.</strong> Fast, cheap checks (lint, secret scan, unit tests) on every push; slower checks (full SAST, dependency review, DAST) on the pull request; heaviest checks (fuzzing, full dynamic scans) nightly. Match cost to frequency.</li>
+            <li><strong>Enforce gates with branch protection.</strong> A required status check that can be bypassed is a suggestion. Make the security check <em>required</em> to merge, and protect the token the pipeline runs with — see <a href="github-token.html">the GITHUB_TOKEN</a> for least-privilege pipeline permissions.</li>
+            <li><strong>Track the backlog on its own track.</strong> Old findings do not disappear; move them to a burndown list with owners and dates, so the PR gate stays about new risk.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We added the scanner, so we shifted left"</div>
+            Installing a scanner that runs on <code>continue-on-error</code>, posts to a dashboard nobody opens, or blocks so noisily that everyone force-merges is not shifting left — it is <em>security theater</em> that costs CI minutes and buys nothing. The value is in the <strong>gate</strong>: a check with a threshold that actually stops a change, that developers trust because it is rarely wrong. Adding coverage without an enforced, tuned threshold is the most common failed "shift-left" rollout.
+          </div>
+          <div class="callout tip">
+            <div class="callout-title">Meet developers where they already are</div>
+            The furthest-left gate is the editor. A pre-commit hook or IDE plugin that flags a secret or an injection pattern before it is ever committed is faster and less annoying than a pipeline failure ten minutes later. Cheap local checks reduce how often the expensive remote gate has to fire.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Shift-left is a process discipline rather than a single weakness, so it has no single CWE. It maps to the practices in the <a href="https://owasp.org/www-project-devsecops-guideline/" target="_blank" rel="noopener">OWASP DevSecOps Guideline</a> and <a href="https://owaspsamm.org/" target="_blank" rel="noopener">OWASP SAMM</a>, and to the U.S. NIST Secure Software Development Framework (SSDF, <a href="https://csrc.nist.gov/publications/detail/sp/800-218/final" target="_blank" rel="noopener">SP 800-218</a>). The vulnerabilities it is designed to catch earlier are the entire catalog — injection, weak crypto, exposed secrets, and known-vulnerable dependencies.</p>
+          <ul>
+            <li>The cost curve is the whole argument. Studies and practitioner data consistently show that the cost to remediate a defect rises sharply the later it is found — a fix in design or code is a fraction of the cost of a fix in production, once you include incident response, patches, and customer impact. The exact multipliers are debated, but the <em>direction</em> is not.</li>
+            <li>The 2017 <strong>Equifax</strong> breach exposed personal data of roughly 147 million people. The root cause was a known, patchable vulnerability in Apache Struts (<a href="https://cwe.mitre.org/data/definitions/1104.html" target="_blank" rel="noopener">CWE-1104: Use of Unmaintained Third-Party Components</a> is the class) for which a fix had been available for months. An enforced dependency-scanning gate on the pipeline is exactly the control designed to catch that class before it ships. See <a href="https://cwe.mitre.org/data/definitions/1104.html" target="_blank" rel="noopener">CWE-1104</a>.</li>
+            <li>Secret leaks are the poster child for shifting left: a credential committed to git is exposed the instant it is pushed. A pre-commit and pipeline secret-scanning gate stops it at the earliest possible point, long before it reaches a public repository.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>A team adds a SAST scan to CI with <code>continue-on-error: true</code>. Have they built a security gate?</summary>
+            <div class="answer">No. The scan runs and produces findings, but because the job can never fail the build, nothing is ever blocked. That is a <em>report</em>, not a gate. A gate has a threshold and an action: it must be able to turn the check red and stop the merge. To make it a gate, remove <code>continue-on-error</code> and let the scanner's non-zero exit code fail the check.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your new SAST gate fails every pull request because the codebase has 400 pre-existing findings. What is the fix — loosen the severity, or something else?</summary>
+            <div class="answer">Loosening severity throws away coverage. The right fix is to make the gate <em>diff-aware</em> or baselined so it only blocks findings introduced by the change under review, and to move the 400 legacy findings to a tracked burndown with owners. That keeps the gate strict on new risk while unblocking day-to-day delivery — coverage and friction resolved together.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why is a weekly scheduled dependency scan a weaker control than the same scan on <code>pull_request</code>?</summary>
+            <div class="answer">The feedback loop is days long instead of minutes. A weekly scan can find a vulnerable dependency only after it has already merged and possibly shipped, when the fix is more expensive and may require a hotfix. Running on <code>pull_request</code> catches it before it enters the main branch — the whole point of shifting left is shrinking that loop.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every stage of the SDLC has at least one security control (design threat model, editor/pre-commit checks, PR-time SAST + dependency scan, runtime monitoring).</span></li>
+            <li><span>No security job uses <code>continue-on-error: true</code>, <code>|| true</code>, <code>--exit-zero</code>, or <code>--soft-fail</code> to swallow its result.</span></li>
+            <li><span>Security checks that protect a branch run on <code>pull_request</code>, not only on <code>schedule</code> or manual dispatch.</span></li>
+            <li><span>Blocking gates are diff-aware or baselined so they fire on new findings, not the entire legacy backlog.</span></li>
+            <li><span>Hard blocks are reserved for high-confidence, high-severity classes (secrets, critical vulns); lower-confidence findings annotate rather than block.</span></li>
+            <li><span>The gate is a <em>required</em> status check under branch protection and cannot be bypassed by a normal merge.</span></li>
+            <li><span>The gate has been verified to actually block, by pushing a known-bad change and watching the check go red.</span></li>
+            <li><span>Pre-existing findings are tracked on a burndown list with owners, separate from the PR gate.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>A defect gets more expensive at every stage it survives; shift-left shrinks the loop between introducing and catching it.</li>
+            <li>A scanner that never blocks is a report, not a gate. A gate needs a <strong>check</strong>, a <strong>threshold</strong>, and a blocking <strong>action</strong>.</li>
+            <li>Resolve the friction-versus-coverage tension by gating on <strong>new, high-confidence, high-severity</strong> findings and tracking the backlog separately.</li>
+            <li>Match check cost to frequency: cheap checks on every push, heavier checks on the PR, heaviest checks nightly.</li>
+            <li>Enforce gates with required branch-protection checks and verify they actually block before you trust them.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://owasp.org/www-project-devsecops-guideline/" target="_blank" rel="noopener">OWASP DevSecOps Guideline</a> · <a href="https://owaspsamm.org/" target="_blank" rel="noopener">OWASP SAMM</a> · <a href="https://csrc.nist.gov/publications/detail/sp/800-218/final" target="_blank" rel="noopener">NIST SSDF (SP 800-218)</a> · <a href="https://cwe.mitre.org/data/definitions/1104.html" target="_blank" rel="noopener">CWE-1104</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

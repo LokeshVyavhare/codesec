@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Security-Focused PR &amp; Diff Review — Sentinel</title>
+  <meta name="description" content="Most code you review arrives as a pull request; how to catch the security-relevant changes in a diff." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%2334d399' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="pr-review">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Security-Focused PR &amp; Diff Review</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Most security work is not auditing a whole codebase — it is reviewing the next pull request.</strong> A diff is a tiny, focused view of exactly what is about to change, which makes it the cheapest place in the world to stop a vulnerability. But a diff also lies by omission: it shows you the added lines, not the invariant three files away that they just broke. This lesson teaches you to read a PR for security regressions — what to look for, what questions to ask, and when a change is too risky to approve from the diff alone.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>A pull request is a proposed change to a trust boundary. Every diff either moves data across a boundary, changes who is allowed to cross it, or changes what happens on the other side. Security review of a PR is the discipline of asking, for each hunk: <em>does this weaken a boundary that used to hold?</em></p>
+          <p>The trap is that a diff is a keyhole. Git shows you added and removed lines with a few lines of surrounding context. It does <strong>not</strong> show you the caller that now passes untrusted data into your "internal" function, the middleware that used to enforce auth and was quietly removed in a different file, or the default value that changed meaning. A vulnerability is rarely visible as one red-and-green block; it lives in the gap between the change and the code around it.</p>
+          <p>So a security-focused review runs on two levels at once:</p>
+          <ul>
+            <li><strong>Local:</strong> is any single added line a dangerous shape — a new sink, a concatenated query, a disabled check, a widened permission?</li>
+            <li><strong>Contextual:</strong> given the whole PR, does an assumption elsewhere in the system still hold? This is where you expand context, open the changed file, and read the function, not just the hunk.</li>
+          </ul>
+          <div class="callout note">
+            <div class="callout-title">A diff is a delta, not a program</div>
+            The green lines are what changed; the risk is often in what <em>didn't</em> change but should have. When a PR adds a new caller to a function, the function's old assumption ("input here is always trusted") may now be false even though the function's code is untouched. Train yourself to read <em>outward</em> from the diff. See <a href="trust-boundaries.html">Trust Boundaries</a>.
+          </div>
+          <p>Prioritize your attention. You cannot deeply audit every line of every PR, so spend your budget where boundaries live: authentication and authorization code, input parsing, anything that builds a query or a shell command or a path, cryptography, changes to CI/CD config, new dependencies, and anything touching secrets. A one-line change to an auth guard deserves more scrutiny than a 500-line refactor of a rendering helper.</p>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>These pairs are shown as <strong>diffs</strong>, the way you actually meet them in review. The skill is spotting the security regression in the green lines — and knowing which surrounding context you must go read before you approve.</p>
+
+          <h3>1. An auth check quietly removed in a refactor</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Regression in the diff</span><span class="file">routes/reports.js</span><span class="lang">diff</span></div>
+              <pre><code> router.get("/reports/:id", async (req, res) =&gt; {
+-  if (!req.user || !canView(req.user, req.params.id)) {
+-    return res.status(403).end();
+-  }
+   const r = await Report.findById(req.params.id);
+   res.json(r);
+ });</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ What to require</span><span class="file">routes/reports.js</span><span class="lang">diff</span></div>
+              <pre><code> router.get("/reports/:id", async (req, res) =&gt; {
++  if (!req.user || !canView(req.user, req.params.id)) {
++    return res.status(403).end();
++  }
+   const r = await Report.findById(req.params.id);
+   res.json(r);
+ });</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <strong>deleted (red) lines that contain a check</strong> — <code>if</code>, <code>assert</code>, <code>authorize</code>, <code>canView</code>, <code>@RequiresRole</code>, a <code>return 403</code>. Removed guards are the single highest-value thing to spot in a diff. Ask the author: "where did this authorization move to?" If the answer is "a decorator" or "middleware", open that file and confirm it actually covers this route. See <a href="reviewing-authz.html">Reviewing Authorization</a>.</p></div>
+
+          <h3>2. A "harmless" new caller that crosses a trust boundary</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Regression in the diff</span><span class="file">jobs/export.py</span><span class="lang">diff</span></div>
+              <pre><code> def build_archive(name):
+     # name was ALWAYS an internal constant before this PR
+     path = f"/var/exports/{name}.tar"
+     return subprocess.run(f"tar -cf {path} /data", shell=True)
+
++@app.post("/export")
++def export(req):
++    # now driven by user input
++    return build_archive(req.json["name"])</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ What to require</span><span class="file">jobs/export.py</span><span class="lang">diff</span></div>
+              <pre><code> def build_archive(name):
++    if not re.fullmatch(r"[a-z0-9_-]{1,64}", name):
++        raise ValueError("bad name")
+     path = f"/var/exports/{name}.tar"
+-    return subprocess.run(f"tar -cf {path} /data", shell=True)
++    return subprocess.run(["tar", "-cf", path, "/data"])
+
++@app.post("/export")
++def export(req):
++    return build_archive(req.json["name"])</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a diff that adds a <strong>new caller</strong> to an existing function, especially a caller wired to a request. The changed lines look innocent; the bug is that <code>build_archive</code> was written assuming trusted input, and this PR just made it reachable from the internet. When you see a new route/handler calling old code, <em>go read the old code</em> — <code>shell=True</code> plus interpolation here is a command-injection sink. See <a href="command-injection.html">Command Injection</a> and <a href="taint-mapping.html">Taint Mapping</a>.</p></div>
+
+          <h3>3. A config/default flipped in a way the diff makes look boring</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Regression in the diff</span><span class="file">config/security.yml</span><span class="lang">diff</span></div>
+              <pre><code> cookies:
+-  secure: true
+-  same_site: strict
++  secure: false
++  same_site: none
+ cors:
+-  allow_origin: "https://app.example.com"
++  allow_origin: "*"
++  allow_credentials: true</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ What to require</span><span class="file">config/security.yml</span><span class="lang">diff</span></div>
+              <pre><code> cookies:
+   secure: true
+   same_site: strict
+ cors:
+   allow_origin: "https://app.example.com"
+   allow_credentials: true</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> security-relevant <strong>config and defaults</strong> changing value — <code>true→false</code> on a hardening flag, a URL becoming <code>*</code>, a token TTL growing, <code>verify=False</code> appearing. These are one-line diffs with huge blast radius and no test failure. The lethal combination here (<code>allow_origin: "*"</code> plus <code>allow_credentials: true</code>) is explicitly forbidden by the CORS spec for a reason. Any change to a file named <code>security</code>, <code>auth</code>, <code>cors</code>, <code>.env</code>, or a CI workflow deserves a line-by-line read. See <a href="cors.html">CORS</a>.</p></div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>You do not have to read a PR linearly. Pull the diff locally and let grep triage it for you: find the security-relevant hunks first, then read those with full context.</p>
+
+          <h4>1. Inventory the risky lines in the diff</h4>
+          <p>Fetch the branch, then grep only the <em>added</em> lines (leading <code>+</code>) for dangerous shapes and, separately, the <em>removed</em> lines for deleted guards:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># added lines that introduce a sink or disable a protection
+git diff origin/main...HEAD | rg '^\+' | \
+  rg -n 'shell=True|eval\(|exec\(|innerHTML|dangerouslySetInnerHTML|\.raw\(|verify=False|InsecureSkip|MD5|allow_origin|\*\*kwargs|pickle\.|yaml\.load\(|Runtime\.exec'
+
+# removed lines that deleted a check — read every one of these
+git diff origin/main...HEAD | rg '^\-' | \
+  rg -n 'if |assert|authorize|require|canView|@Requires|403|401|csrf|verify|validate'</code></pre>
+          </div>
+          <p>The GitHub equivalent for triage without a checkout is <code>gh pr diff &lt;n&gt;</code> piped into the same filters, or reviewing the PR's <em>Files changed</em> tab sorted so config and auth files sit on top.</p>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>In the diff</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Removed guard</td><td>red line with <code>if</code>/<code>authorize</code>/<code>403</code></td><td class="diff-advanced">Stop and ask where it went</td></tr>
+                <tr><td>New sink introduced</td><td><code>shell=True</code>, <code>innerHTML =</code>, raw query</td><td class="diff-advanced">Trace the input source</td></tr>
+                <tr><td>New caller of old code</td><td>request handler calling an internal helper</td><td class="diff-core">Read the callee's assumptions</td></tr>
+                <tr><td>Hardening flag flipped</td><td><code>secure: true→false</code>, <code>verify=False</code></td><td class="diff-core">Require justification</td></tr>
+                <tr><td>New/updated dependency</td><td>a line in <code>package.json</code>/<code>go.mod</code></td><td class="diff-core">Check provenance &amp; advisories</td></tr>
+                <tr><td>Pure rename/format</td><td>whitespace, moved lines</td><td class="diff-intro">Low risk — skim</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Make the machine review every future PR</h4>
+          <p>Human diff review does not scale and does not sleep. Encode your tells as automated PR checks so the obvious ones fire before you ever look. A minimal GitHub Actions gate runs Semgrep on the diff of each pull request:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">.github/workflows/pr-scan.yml</span><span class="lang">yaml</span></div>
+            <pre><code>name: pr-security-scan
+on: pull_request
+permissions:
+  contents: read          # least privilege for the token
+jobs:
+  semgrep:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: returntocorp/semgrep-action@v1
+        with:
+          config: p/ci p/owasp-top-ten
+          # fail the PR on new findings, not pre-existing ones</code></pre>
+          </div>
+          <p>This turns "I hope a reviewer notices" into a required status check. Pair it with <a href="code-scanning-codeql.html">CodeQL</a> for deeper dataflow and with <a href="semgrep.html">custom Semgrep rules</a> that match your own removed-guard and new-sink patterns.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <p>"Fixing" a PR review means building a repeatable process so regressions are caught by construction, not by luck.</p>
+          <ul>
+            <li><strong>Read outward from the diff, not just the hunk.</strong> For any security-relevant change, expand context and open the file. For a new caller, go read the callee. The diff tells you <em>where</em> to look; it does not tell you <em>everything</em> you need to look at.</li>
+            <li><strong>Treat deleted checks as guilty until proven innocent.</strong> Every removed guard needs an explicit answer to "what enforces this now?" — with the enforcing code shown, not asserted.</li>
+            <li><strong>Ask the author, in the PR, the security questions.</strong> "Where does this input come from?" "What's the trust level of this caller?" "Why did this default change?" Good questions on the PR are documentation and catch bugs the diff hides.</li>
+            <li><strong>Automate the floor.</strong> Required status checks (SAST on the diff, dependency and secret scanning) catch the mechanical cases so humans spend attention on logic and authorization.</li>
+            <li><strong>Enforce it structurally.</strong> Require review on protected branches, and route security-sensitive paths to the right reviewers with CODEOWNERS. A perfect reviewer who is never requested catches nothing. See <a href="branch-protection.html">Branch Protection</a>.</li>
+            <li><strong>Write the finding well.</strong> When you do block a PR, a clear, specific, non-hostile comment gets fixed fast; a vague one gets argued. See <a href="writing-findings.html">Writing Findings</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"The diff is small, so it's low-risk" — the broken heuristic</div>
+            Size is not risk. The most dangerous PRs are often one line: a flipped boolean, a deleted <code>if</code>, a <code>*</code> in a CORS origin, a widened token scope. Meanwhile a 2,000-line vendored-library update or auto-generated file is usually mechanical. Judging a PR's security weight by its line count is exactly backwards — weigh it by <em>what boundary it touches</em>, and give the scariest one-liners the most time.
+          </div>
+          <div class="callout warn">
+            <div class="callout-title">Don't approve what you didn't read</div>
+            A "LGTM" on a diff you skimmed is a signature attesting the change is safe. If a PR touches auth, crypto, parsing, or CI and you cannot follow it from the diff, that is the signal to pull the branch and run it — not to approve on trust. When in doubt, request changes and ask.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>PR review sits across many weakness classes rather than one CWE, because the thing you are catching is a <em>regression</em> of any boundary. Two families recur so often they are worth naming: <a href="https://cwe.mitre.org/data/definitions/862.html" target="_blank" rel="noopener">CWE-862 (Missing Authorization)</a> — the deleted-guard pattern — and <a href="https://cwe.mitre.org/data/definitions/1188.html" target="_blank" rel="noopener">CWE-1188 (Insecure Default Initialization)</a> — the flipped-flag pattern. Both map to OWASP's <strong>A01:2021 – Broken Access Control</strong> and <strong>A05:2021 – Security Misconfiguration</strong>, two of the most prevalent categories in the Top Ten.</p>
+          <ul>
+            <li>Broken Access Control ranked <strong>#1</strong> in the 2021 OWASP Top Ten, with more occurrences in tested applications than any other category — and the classic way it lands in production is a single review that missed a missing or removed authorization check in a diff.</li>
+            <li>The <strong>2021 Codecov</strong> incident showed how CI/CD config is a security surface: a modified build script exfiltrated secrets from many downstream pipelines. A careful diff review of the changed script — the kind you would give any <code>.github/</code> or build-config change — is precisely the control that catches this class. See <a href="actions-injection.html">Actions Injection</a>.</li>
+            <li>Studies of open-source review consistently find that reviewers spend most of their attention on the added lines and surrounding style, and comparatively little on removed lines and cross-file impact — which is exactly where security regressions hide. Knowing that bias is half of beating it.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>A PR adds a new REST handler that calls an existing, untouched internal function. The diff looks clean. Why can't you approve on the diff alone?</summary>
+            <div class="answer">Because the internal function was written under an assumption — usually "my input is trusted" — that the new handler may have just invalidated. The function's code did not change, so it is not in the diff, but its <em>reachability</em> did. You must open the callee and check whether it safely handles now-untrusted input (validation, parameterization, no injection sinks). A diff shows changed lines; it does not show broken assumptions in unchanged lines.</div>
+          </details>
+          <details class="quiz">
+            <summary>You see a red (deleted) line: <code>- if (!user.isAdmin) return res.status(403);</code>. The author says "the check moved to middleware." What do you do?</summary>
+            <div class="answer">Do not take it on faith. Open the middleware and confirm three things: it actually runs for <em>this</em> route (route order, path matching, no exclusions), it enforces the same or stronger condition (admin, not just authenticated), and it can't be bypassed. Removed guards are the highest-value catch in diff review, and "it moved" is the most common way a real removal is waved through. Verify, then approve.</div>
+          </details>
+          <details class="quiz">
+            <summary>Two PRs land the same day: a one-line change to <code>config/auth.yml</code> and a 1,500-line refactor of a CSS-in-JS theming module. Which gets your security attention?</summary>
+            <div class="answer">The one-liner, by a wide margin. Risk tracks the boundary a change touches, not its line count. A single line in an auth config can disable a protection for the entire app; a large theming refactor touches no trust boundary. Read the scary one-liner line-by-line and skim the big cosmetic diff.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>I sorted the PR by risk and read auth, input-parsing, query/command/path, crypto, secrets, and CI/config changes first — not top-to-bottom.</span></li>
+            <li><span>Every deleted (red) line containing a check, guard, or <code>return 403/401</code> has an explicit, verified answer for what enforces it now.</span></li>
+            <li><span>For each new request handler or caller, I opened the callee and confirmed its trust assumptions still hold under now-untrusted input.</span></li>
+            <li><span>No added line introduces an un-traced sink (<code>shell=True</code>, <code>innerHTML</code>, raw query, <code>eval</code>, deserialization).</span></li>
+            <li><span>Security-relevant defaults and flags (<code>secure</code>, <code>verify</code>, CORS origin, cookie flags, token TTL/scope) were not silently weakened; any change is justified in the PR.</span></li>
+            <li><span>New or bumped dependencies were checked for provenance and known advisories.</span></li>
+            <li><span>Required automated checks (SAST on the diff, secret and dependency scanning) passed, and I did not approve to override a failing security gate.</span></li>
+            <li><span>I did not write "LGTM" on any security-sensitive hunk I could not follow from the diff — I pulled the branch and read the context.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>A diff is a keyhole: read <strong>outward</strong> from the change to the assumptions it might break, not just the green lines.</li>
+            <li>The two highest-value catches are <strong>removed guards</strong> (red lines with a check) and <strong>new callers</strong> of trusted-input code.</li>
+            <li>Risk tracks the <strong>boundary touched</strong>, not the line count — the scariest PRs are often one line.</li>
+            <li>Ask the author the security questions on the PR, and never approve a security-sensitive hunk you did not actually read.</li>
+            <li>Automate the mechanical cases with diff-scoped SAST and structural controls (branch protection, CODEOWNERS) so human attention goes to logic and authorization.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/862.html" target="_blank" rel="noopener">CWE-862</a> · <a href="https://owasp.org/Top10/A01_2021-Broken_Access_Control/" target="_blank" rel="noopener">OWASP A01:2021</a> · <a href="https://owasp.org/www-project-code-review-guide/" target="_blank" rel="noopener">OWASP Code Review Guide</a> · <a href="https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/reviewing-changes-in-pull-requests/about-pull-request-reviews" target="_blank" rel="noopener">GitHub: About PR reviews</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

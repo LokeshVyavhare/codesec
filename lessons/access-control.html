@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Broken Access Control, IDOR &amp; Privilege Escalation — Sentinel</title>
+  <meta name="description" content="The #1 web risk: users reaching data and actions that should be off-limits, from IDOR to vertical privilege escalation — and how to review authorization that fails closed." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f2545b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="access-control">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Broken Access Control, IDOR &amp; Privilege Escalation</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Access control is where the application decides what a logged-in user is allowed to do — and it is the most common serious flaw on the web.</strong> When a request reaches data or an action the user should never touch, that is broken access control: reading someone else's invoice by changing an id (IDOR), or calling an admin function with a normal account (privilege escalation). The bug is almost never a missing login. It is a <em>missing check that this specific user may act on this specific thing</em>.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Two questions run on every request, and it is fatal to confuse them:</p>
+          <ul>
+            <li><strong>Authentication</strong> — <em>who are you?</em> Proving identity: a session cookie, a token, a password. Covered in <a href="broken-auth.html">Broken Authentication</a>.</li>
+            <li><strong>Authorization</strong> — <em>are you allowed to do this, to this object?</em> The decision this lesson is about.</li>
+          </ul>
+          <p>Authentication tells the app you are user #91. Authorization must still decide whether user #91 may view invoice #4402, delete project #17, or reach <code>/admin</code>. A logged-in user is still an attacker for every object they do not own.</p>
+          <p>Consider an endpoint that returns an invoice by id:</p>
+          <div class="code" data-lang="http">
+            <div class="code-bar"><span class="lang">http</span></div>
+            <pre><code>GET /api/invoices/4402   Cookie: session=…user #91…</code></pre>
+          </div>
+          <p>User #91 owns invoice #4402, so the response is correct. But the id is a <strong>direct reference to an object</strong>, and it is under the attacker's control. They change one digit:</p>
+          <div class="code" data-lang="http">
+            <div class="code-bar"><span class="lang">http</span></div>
+            <pre><code>GET /api/invoices/4403   Cookie: session=…user #91…</code></pre>
+          </div>
+          <p>If the server looks up invoice 4403 and returns it <em>without checking who owns it</em>, user #91 just read a stranger's invoice. That is an <strong>Insecure Direct Object Reference (IDOR)</strong>, also called <strong>Broken Object-Level Authorization (BOLA)</strong> in API terms. No exploit tooling is needed — the attacker just increments a number.</p>
+          <p>The same shape appears at the level of <em>functions</em> instead of objects. If <code>POST /admin/users/91/promote</code> is protected only by "the admin link is hidden in the normal user's UI," then a normal user who guesses or replays that URL escalates their own privileges. Hiding a control is not a control.</p>
+          <div class="callout note">
+            <div class="callout-title">The trust boundary is the request, not the UI</div>
+            The browser, the mobile app, and the hidden button all live on the attacker's side of the <a href="trust-boundaries.html">trust boundary</a>. Every authorization decision must be made on the server, from the server's own view of who the user is — never from a role, id, or flag the client sent.
+          </div>
+          <p>Two axes are worth naming. <strong>Horizontal</strong> escalation is reaching another user's data at your own privilege level (the invoice above). <strong>Vertical</strong> escalation is gaining a higher privilege level — a normal user performing an admin action. Both come from the same root cause: the server trusted the request to name what it may touch, and never re-derived the answer itself.</p>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>Authorization bugs are bugs of <em>omission</em>. There is rarely a scary function to spot — you are hunting for a check that <em>should</em> be there and is not. Train your eye on the three classic shapes.</p>
+
+          <h3>1. IDOR — object fetched by id, owner never checked (Python / Flask)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">invoices.py</span><span class="lang">python</span></div>
+              <pre><code>@app.get("/api/invoices/&lt;int:iid&gt;")
+@login_required
+def get_invoice(iid):
+    # authenticated, but ownership is never checked
+    inv = Invoice.query.get_or_404(iid)
+    return jsonify(inv.to_dict())</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">invoices.py</span><span class="lang">python</span></div>
+              <pre><code>@app.get("/api/invoices/&lt;int:iid&gt;")
+@login_required
+def get_invoice(iid):
+    # scope the query to the caller; 404 if it isn't theirs
+    inv = Invoice.query.filter_by(
+        id=iid, owner_id=current_user.id).first_or_404()
+    return jsonify(inv.to_dict())</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a lookup by primary key (<code>.get(id)</code>, <code>get_or_404(id)</code>, <code>findById</code>) where the id came from the request and the <code>current_user</code> never appears in the query or a following check. Scope the query to the owner so a foreign id simply returns nothing — do not fetch first and hope a later line filters it.</div>
+
+          <h3>2. Missing function-level check — an admin route guarded only by the UI (Node / Express)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">admin.js</span><span class="lang">javascript</span></div>
+              <pre><code>// mounted under /admin, but nothing enforces "is admin"
+router.post("/users/:id/promote", requireLogin, async (req, res) =&gt; {
+  await db.users.setRole(req.params.id, "admin");
+  res.json({ ok: true });
+});</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">admin.js</span><span class="lang">javascript</span></div>
+              <pre><code>function requireAdmin(req, res, next) {
+  if (req.user?.role !== "admin") return res.sendStatus(403);
+  next();
+}
+router.post("/users/:id/promote", requireLogin, requireAdmin,
+  async (req, res) =&gt; {
+    await db.users.setRole(req.params.id, "admin");
+    res.json({ ok: true });
+  });</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a state-changing or admin route protected by <code>requireLogin</code> alone, or by no middleware at all because "it's only linked from the admin page." Every privileged handler needs an explicit server-side role/permission check. Grep the router: a route without an authz guard is the finding.</div>
+
+          <h3>3. Vertical escalation via mass assignment — client sets its own role (Python / Django REST)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">serializers.py</span><span class="lang">python</span></div>
+              <pre><code>class UserSerializer(ModelSerializer):
+    class Meta:
+        model = User
+        fields = "__all__"   # binds every field, incl. is_staff
+
+# PATCH /api/users/me  { "is_staff": true }  → attacker is now staff</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">serializers.py</span><span class="lang">python</span></div>
+              <pre><code>class UserSerializer(ModelSerializer):
+    class Meta:
+        model = User
+        fields = ["email", "display_name"]      # explicit allow-list
+        read_only_fields = ["is_staff", "role"] # never client-writable</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>fields = "__all__"</code>, a blind <code>Model(**request.data)</code>, or an object spread that copies request keys onto a persisted record. Security-relevant fields (<code>role</code>, <code>is_staff</code>, <code>owner_id</code>, <code>account_id</code>) must be a server decision, never bindable from input. See <a href="api-top-10.html">API Security</a> for mass assignment (BFLA) in depth.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>You cannot grep for a missing check directly, so the method is inverted: enumerate every entry point and every object lookup, then prove that each one has an authorization decision attached. See <a href="reviewing-authz.html">Reviewing Authorization</a> for the full discipline.</p>
+
+          <h4>1. Inventory the sinks — routes and id-based lookups</h4>
+          <p>List every handler and every fetch-by-id, then read each one asking "where is the owner/role check?"</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># route handlers + primary-key lookups fed by request ids
+rg -n "@app\.(get|post|put|delete)|router\.(get|post|put|delete)|@(Get|Post|Put|Delete)Mapping" --type-add 'code:*.{py,js,ts,java,go,rb}' -tcode
+rg -n "get_or_404|findById|\.get\(|filter_by\(id|findByPk|FindByID" -tcode</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Fetch by request id, no owner filter</td><td><code>Invoice.query.get(iid)</code></td><td class="diff-advanced">IDOR — almost always a bug</td></tr>
+                <tr><td>Owner enforced in the query</td><td><code>filter_by(id=iid, owner_id=me)</code></td><td class="diff-intro">Safe</td></tr>
+                <tr><td>Privileged route, only <code>requireLogin</code></td><td>admin/delete handler</td><td class="diff-advanced">Missing function-level check</td></tr>
+                <tr><td>Trusting a client-sent role/flag</td><td><code>if req.body.isAdmin</code></td><td class="diff-advanced">Broken — never trust input</td></tr>
+                <tr><td>Bulk-binding request into a model</td><td><code>fields="__all__"</code>, <code>Model(**data)</code></td><td class="diff-core">Mass assignment — check for privileged fields</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the pattern as a Semgrep rule</h4>
+          <p>Taint an id from the request to a lookup and require an ownership filter. A simpler, high-signal rule flags Django serializers that bind every field:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">idor-massassign.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: drf-serializer-fields-all
+    languages: [python]
+    severity: ERROR
+    message: &gt;
+      Serializer binds every model field (fields = "__all__").
+      Privileged fields like is_staff/role become client-writable.
+      Use an explicit allow-list and read_only_fields.
+    patterns:
+      - pattern: |
+          class $S(...):
+              class Meta:
+                  ...
+                  fields = "__all__"</code></pre>
+          </div>
+          <p>Static tools find the mass-assignment and missing-guard shapes well, but pure IDOR (a valid query for the wrong owner) is a <em>logic</em> gap — plan on manual review and access-control tests per role. See <a href="semgrep.html">Writing Semgrep Rules</a> to extend the id-taint version.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Deny by default; fail closed.</strong> The baseline for every resource is "no access." Grant explicitly. A new route with no decision should be unreachable, not open. This is the single most important design choice — see <a href="security-principles.html">Secure Defaults</a>.</li>
+            <li><strong>Enforce ownership in the query.</strong> The most robust IDOR fix is to scope the data access itself: <code>filter_by(id=iid, owner_id=current_user.id)</code>. A foreign id then returns nothing — there is no fetched object to leak, and no separate check to forget.</li>
+            <li><strong>Centralize the decision.</strong> Route every authorization through one layer (a policy object, a guard, a middleware) rather than scattering <code>if</code> checks. Scattered checks drift; one is bound to be missed. Enforce it at the server boundary, once, for every entry point (complete mediation).</li>
+            <li><strong>Make privileged fields server-owned.</strong> Roles, ownership, and account ids are set from the server's context, never bound from the request body. Use allow-listed input fields.</li>
+            <li><strong>Test per role.</strong> For each endpoint, run it as an anonymous user, a normal user, and a different tenant's user. The fastest IDOR finder is replaying user A's request with user B's id and expecting a 403/404.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">Broken "fix": checking a role the client sent</div>
+            <code>if (req.body.role === "admin")</code> or trusting an <code>isAdmin</code> cookie/JWT claim the client can set is not authorization — it is asking the attacker whether they are an attacker. Derive privilege from the server's session/identity record. Likewise, <strong>hiding the admin button, obfuscating ids, or using UUIDs</strong> is not access control: a guessed or leaked reference still works because the missing check is still missing. Unpredictable ids raise the effort slightly; they do not authorize anything.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>This class covers <a href="https://cwe.mitre.org/data/definitions/284.html" target="_blank" rel="noopener">CWE-284 (Improper Access Control)</a>, <a href="https://cwe.mitre.org/data/definitions/862.html" target="_blank" rel="noopener">CWE-862 (Missing Authorization)</a>, and <a href="https://cwe.mitre.org/data/definitions/639.html" target="_blank" rel="noopener">CWE-639 (Authorization Bypass Through User-Controlled Key)</a> — the IDOR pattern. It is <strong>A01:2021 – Broken Access Control</strong>, which OWASP moved to the <em>number one</em> position after finding that access-control weaknesses appeared in a large share of tested applications, more than any other category.</p>
+          <ul>
+            <li><strong>IDOR is endemic.</strong> Object-level authorization gaps are consistently among the most-reported vulnerability classes on bug-bounty platforms, precisely because exploitation is often as simple as incrementing an id — no special tooling, and the request looks legitimate.</li>
+            <li><strong>APIs raised the stakes.</strong> OWASP's API Security Top 10 lists <strong>Broken Object-Level Authorization (BOLA/API1)</strong> as its top risk: APIs expose object ids directly and multiply the number of endpoints that must each enforce ownership. See <a href="api-top-10.html">API Security</a>.</li>
+            <li><strong>Force-browsing works.</strong> Where admin functionality is "protected" only by not being linked, attackers routinely reach it by requesting the URL directly — a missing function-level check, not a missing page.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>An endpoint requires login and then returns <code>Order.get(request.id)</code>. Every user is authenticated. Why is it still vulnerable?</summary>
+            <div class="answer">Authentication only proves <em>who</em> the caller is; it says nothing about <em>which</em> orders they may see. The handler fetches by an id the caller controls and never checks ownership, so any logged-in user can read any order by changing the id — a classic IDOR/BOLA. Scope the query to the caller: <code>filter_by(id=request.id, owner_id=current_user.id)</code>.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why is switching sequential ids to random UUIDs not a fix for IDOR?</summary>
+            <div class="answer">UUIDs make ids harder to guess, but the authorization check is still missing. A UUID that leaks through a referrer, a log, a shared link, or another API response still returns the object to a user who shouldn't have it. Unpredictability is a mild speed bump, not an access-control decision. The fix is to enforce ownership on every access, regardless of how the id looks.</div>
+          </details>
+          <details class="quiz">
+            <summary>What is the difference between horizontal and vertical privilege escalation?</summary>
+            <div class="answer"><strong>Horizontal:</strong> reaching another user's resources at the <em>same</em> privilege level — reading a peer's invoice. <strong>Vertical:</strong> gaining a <em>higher</em> privilege level — a normal user performing an admin action or setting <code>is_staff=true</code>. Both stem from the same root: the server trusted the request to name what it may touch instead of deciding for itself.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every route/handler has been inventoried, and each one has an explicit server-side authorization decision (not just a login check).</span></li>
+            <li><span>Every object lookup by a request-supplied id is scoped to the current user/tenant, so a foreign id returns nothing.</span></li>
+            <li><span>Privileged and state-changing routes (admin, delete, promote) enforce a role/permission guard, independent of what the UI links.</span></li>
+            <li><span>No authorization decision relies on a role, flag, or id sent by the client; privilege is derived from the server-side session/identity.</span></li>
+            <li><span>Input binding uses an allow-list; security-relevant fields (<code>role</code>, <code>is_staff</code>, <code>owner_id</code>) are read-only and never mass-assigned.</span></li>
+            <li><span>Access control is centralized in one layer (policy/guard/middleware), not scattered as ad-hoc <code>if</code> checks that drift.</span></li>
+            <li><span>The default is deny: a new endpoint with no explicit grant is unreachable, and access-control tests exist per role and cross-tenant.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Authentication is <em>who you are</em>; authorization is <em>what you may do to this object</em>. Broken access control is a missing authorization check, not a missing login.</li>
+            <li>IDOR/BOLA is the everyday case: an object fetched by a client-controlled id with no owner check. Fix it by scoping the query to the caller.</li>
+            <li>Every privileged action needs a server-side role check; hiding the control, obfuscating ids, or trusting client-sent roles are not controls.</li>
+            <li>Design authorization to <strong>fail closed</strong>: deny by default, decide once at the boundary, and keep privileged fields server-owned.</li>
+            <li>You cannot grep a missing check into existence — inventory entry points, verify each decision, and test per role.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/284.html" target="_blank" rel="noopener">CWE-284</a> · <a href="https://cwe.mitre.org/data/definitions/862.html" target="_blank" rel="noopener">CWE-862</a> · <a href="https://cwe.mitre.org/data/definitions/639.html" target="_blank" rel="noopener">CWE-639</a> · <a href="https://owasp.org/Top10/A01_2021-Broken_Access_Control/" target="_blank" rel="noopener">OWASP A01:2021</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Authorization Cheat Sheet</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Insecure_Direct_Object_Reference_Prevention_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP IDOR Prevention</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

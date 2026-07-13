@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Framework Authentication &amp; Session Specifics — Sentinel</title>
+  <meta name="description" content="How real frameworks handle sessions and cookies, where their defaults or your wiring leave gaps, and how to review them." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%2322d3ee' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="web-auth-sessions">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Framework Authentication &amp; Session Specifics</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>A logged-in user is just a cookie.</strong> After you authenticate someone, the framework hands the browser a session token in a cookie, and every later request is trusted because it carries that token. Whether an attacker can steal it, replay it, or forge their way past your checks comes down to two things you rarely see in a diff: the <em>flags</em> on the cookie and the <em>wiring</em> of the middleware that guards your routes. Both are easy to get subtly wrong, and both are invisible unless you go looking.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>HTTP is stateless. The server forgets you the instant a response is sent. So after login, the framework issues a <strong>session identifier</strong> — a long random string — and asks the browser to store it in a cookie and send it back on every request. The server keeps the real state (who you are, what you can do) either in server memory / a store keyed by that id, or serialized and signed inside the cookie itself. Either way, <strong>possession of the cookie <em>is</em> the authentication.</strong> There is no second factor on request #2.</p>
+          <p>That makes the cookie a bearer token, and three problems follow directly:</p>
+          <ul>
+            <li><strong>Theft.</strong> If JavaScript can read the cookie, any <a href="xss.html">XSS</a> bug exfiltrates the session. If the cookie travels over plain HTTP, a network attacker reads it off the wire.</li>
+            <li><strong>Forced use.</strong> If the browser attaches the cookie to cross-site requests, an attacker's page can act as you — that is <a href="csrf.html">CSRF</a>.</li>
+            <li><strong>Fixation &amp; staleness.</strong> If the session id does not change when your privilege level changes (anonymous → logged in), an attacker who planted a known id before login inherits your authenticated session. If it never expires or survives logout, a stolen token is good forever.</li>
+          </ul>
+          <p>Cookie <em>flags</em> are the browser-enforced defenses against the first two, and framework <em>session lifecycle</em> settings defend the third:</p>
+          <div class="code" data-lang="http">
+            <div class="code-bar"><span class="lang">http</span></div>
+            <pre><code>Set-Cookie: sid=9f3c...e21; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=3600</code></pre>
+          </div>
+          <p><code>HttpOnly</code> hides the cookie from <code>document.cookie</code>, so XSS cannot read it (<a href="https://cwe.mitre.org/data/definitions/1004.html" target="_blank" rel="noopener">CWE-1004</a>). <code>Secure</code> forbids sending it over plain HTTP (<a href="https://cwe.mitre.org/data/definitions/614.html" target="_blank" rel="noopener">CWE-614</a>). <code>SameSite</code> limits cross-site attachment, blunting CSRF. Miss any one and you reopen a whole class of attack — and most frameworks do <em>not</em> set all three by default.</p>
+          <div class="callout note">
+            <div class="callout-title">The trust boundary is the cookie</div>
+            The moment a request crosses from the network into your handler, the only thing vouching for the user is the session cookie. Everything in this lesson is about protecting that token in transit, at rest in the browser, and across its lifecycle. See <a href="broken-auth.html">Broken Authentication</a> for the credential side of the same boundary.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>Session bugs almost never look like bugs. They look like the framework's own boilerplate, minus one option. Train your eye on what is <em>absent</em>.</p>
+
+          <h3>Express — session cookie flags</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">app.js</span><span class="lang">javascript</span></div>
+              <pre><code>app.use(session({
+  secret: process.env.SESSION_SECRET,
+  resave: false,
+  saveUninitialized: false,
+  // no cookie block: HttpOnly defaults true,
+  // but Secure=false and SameSite is unset
+}));</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">app.js</span><span class="lang">javascript</span></div>
+              <pre><code>app.set("trust proxy", 1); // so Secure works behind a TLS proxy
+app.use(session({
+  secret: process.env.SESSION_SECRET,
+  resave: false,
+  saveUninitialized: false,
+  cookie: { httpOnly: true, secure: true,
+            sameSite: "lax", maxAge: 3600_000 }
+}));</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a <code>session(...)</code> / cookie setup with no explicit <code>cookie</code> block, or one missing <code>secure</code> and <code>sameSite</code>. <code>express-session</code> leaves <code>secure</code> off and <code>sameSite</code> unset by default. Behind a reverse proxy you also need <code>trust proxy</code>, or <code>secure</code> cookies are silently dropped and users get logged out — the reason people "temporarily" disable it and never re-enable.</div>
+
+          <h3>Django &amp; Flask — the settings that ship insecure</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">settings.py</span><span class="lang">python</span></div>
+              <pre><code># Django defaults: these are False / None unless
+# you set them. Left as-is in most projects.
+# SESSION_COOKIE_SECURE   -> False
+# SESSION_COOKIE_HTTPONLY -> True  (ok by default)
+# SESSION_COOKIE_SAMESITE -> "Lax" (ok)
+# CSRF_COOKIE_SECURE      -> False
+DEBUG = True  # also leaks, and disables some hardening</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">settings.py</span><span class="lang">python</span></div>
+              <pre><code>DEBUG = False
+SESSION_COOKIE_SECURE = True
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = "Lax"
+CSRF_COOKIE_SECURE = True
+SECURE_SSL_REDIRECT = True
+# Flask equivalent:
+# app.config.update(SESSION_COOKIE_SECURE=True,
+#   SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax")</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a <code>settings.py</code> with no <code>SESSION_COOKIE_SECURE = True</code> line at all — absence is the default, and the default is insecure. Flask is worse: a bare <code>session</code> cookie is not <code>Secure</code> unless you set <code>SESSION_COOKIE_SECURE</code>, and Flask's signed-cookie session is readable client-side (base64), so never put secrets in it. Grep for the flag names; if they are missing, they are off.</div>
+
+          <h3>Express — auth middleware that does not actually block</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">auth.js</span><span class="lang">javascript</span></div>
+              <pre><code>function requireLogin(req, res, next) {
+  if (!req.session.userId) {
+    res.status(401).json({ error: "unauthorized" });
+  }
+  next(); // runs even after 401 was sent!
+}
+// and mounted AFTER the routes it should guard:
+app.get("/admin", adminHandler);
+app.use(requireLogin);</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">auth.js</span><span class="lang">javascript</span></div>
+              <pre><code>function requireLogin(req, res, next) {
+  if (!req.session.userId) {
+    return res.status(401).json({ error: "unauthorized" });
+  }
+  next();
+}
+// guard is mounted BEFORE the protected routes:
+app.use(requireLogin);
+app.get("/admin", adminHandler);</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> two wiring bugs that both leave routes wide open. First, a middleware that sends an error but forgets to <code>return</code>, so it falls through to <code>next()</code> and runs the handler anyway. Second, <code>app.use(guard)</code> registered <em>after</em> the routes it is meant to protect — Express runs middleware in registration order, so those routes never see the guard. Read the mount order top-to-bottom and check every early response has a <code>return</code> in front of it.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Two hunts run in parallel here: an inventory of every place a session cookie is configured, and a walk of the middleware chain to confirm every protected route sits behind its guard.</p>
+
+          <h4>1. Inventory the cookie and session config</h4>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># session setup + cookie flags across common stacks
+rg -n "session\(|SESSION_COOKIE|CSRF_COOKIE|set_cookie|res\.cookie|SameSite|HttpOnly|Secure\b|cookie:" \
+   --type-add 'web:*.{js,ts,py,rb,java,go}' -tweb</code></pre>
+          </div>
+          <p>Then read each hit against this table — most session findings are one missing attribute:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>No cookie block on session</td><td><code>session({ secret })</code> with no <code>cookie:</code></td><td class="diff-core">Check defaults — usually <code>Secure</code> off</td></tr>
+                <tr><td>Secure flag missing/false</td><td><code>SESSION_COOKIE_SECURE = False</code></td><td class="diff-advanced">Token leaks over HTTP (CWE-614)</td></tr>
+                <tr><td>HttpOnly missing/false</td><td><code>httpOnly: false</code></td><td class="diff-advanced">XSS can steal it (CWE-1004)</td></tr>
+                <tr><td>Manual <code>res.cookie</code> for auth</td><td><code>res.cookie("token", jwt)</code></td><td class="diff-core">Flags are opt-in here; verify all three</td></tr>
+                <tr><td>No SameSite</td><td>flag absent</td><td class="diff-core">CSRF exposure — pair with a token</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>2. Confirm the middleware order and lifecycle</h4>
+          <p>Grep the guard's name and read where it is mounted relative to protected routes, and confirm the session id is regenerated at login (anti-fixation) and destroyed at logout:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code>rg -n "requireLogin|requireAuth|isAuthenticated|@login_required|regenerate|session\.destroy|logout" -tweb</code></pre>
+          </div>
+
+          <h4>3. Encode a flag check as a Semgrep rule</h4>
+          <p>Make the missing-flag class fire on every PR. This one flags an Express session set up without a secure cookie block:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">insecure-session-cookie.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: express-session-insecure-cookie
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: &gt;
+      express-session configured without Secure/HttpOnly/SameSite.
+      Session cookie can be stolen or replayed. Set cookie flags.
+    patterns:
+      - pattern: session({...})
+      - pattern-not: session({..., cookie: {..., secure: true, ...}})</code></pre>
+          </div>
+          <p>See <a href="semgrep.html">Writing Semgrep Rules</a> to pair this with a rule that flags <code>res.cookie(...)</code> auth tokens lacking <code>httpOnly</code>.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Set all three flags, explicitly.</strong> <code>HttpOnly</code> + <code>Secure</code> + <code>SameSite</code> on every session/auth cookie. Do not rely on framework defaults — write them out so a reviewer can see them and a future edit cannot silently drop one.</li>
+            <li><strong>Regenerate the session id at every privilege change.</strong> Call the framework's regenerate on login (and on logout, destroy it server-side). This kills session fixation: any id the attacker planted is thrown away the moment the user authenticates.</li>
+            <li><strong>Give sessions a lifetime.</strong> Set an idle and absolute timeout so a stolen token expires. Invalidate server-side on logout — clearing the cookie alone leaves a valid session behind if the token was copied.</li>
+            <li><strong>Pair SameSite with a real CSRF defense.</strong> <code>SameSite=Lax</code> is a backstop, not a complete fix; use the framework's CSRF token for state-changing requests. See <a href="csrf.html">CSRF</a>.</li>
+            <li><strong>Wire the guard before the routes, and stateless tokens carefully.</strong> If you authenticate with <a href="jwt.html">JWTs</a> in a cookie instead of server sessions, the same flags apply — and you lose server-side revocation, so keep lifetimes short.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We set SameSite, so we dropped the CSRF token" is a broken fix</div>
+            <code>SameSite=Lax</code> still allows top-level <code>GET</code> navigations to carry the cookie, <code>SameSite=None</code> disables the protection entirely, and older browsers ignore the attribute. Treating it as a full CSRF replacement leaves state-changing endpoints exploitable. Keep the anti-CSRF token; let SameSite be defense in depth, not the whole defense.
+          </div>
+          <div class="callout warn">
+            <div class="callout-title">Don't disable Secure to "fix" local dev</div>
+            When cookies vanish behind a TLS-terminating proxy, the real fix is telling the framework to trust the proxy (<code>trust proxy</code>, <code>SECURE_PROXY_SSL_HEADER</code>), not setting <code>secure: false</code>. A dev shortcut that ships to production silently exposes every session.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>The two flag failures map to <a href="https://cwe.mitre.org/data/definitions/614.html" target="_blank" rel="noopener">CWE-614</a> (Sensitive cookie without the <code>Secure</code> attribute) and <a href="https://cwe.mitre.org/data/definitions/1004.html" target="_blank" rel="noopener">CWE-1004</a> (Sensitive cookie without <code>HttpOnly</code>). Both sit under OWASP <strong>A07:2021 – Identification and Authentication Failures</strong>, which absorbed the older "Broken Authentication" and "Session Management" categories.</p>
+          <ul>
+            <li>Missing cookie flags are one of the most common findings in web assessments precisely because they are defaults, not decisions — a scanner like OWASP ZAP flags them on a huge share of first-time targets.</li>
+            <li>Session fixation and the failure to regenerate an id on login is a textbook <a href="https://cwe.mitre.org/data/definitions/384.html" target="_blank" rel="noopener">CWE-384</a> weakness; it turns a shared or pre-set cookie into an account takeover.</li>
+            <li>The interaction is what makes it dangerous: an <code>HttpOnly</code>-less cookie plus any reflected XSS equals instant session theft, which is why these two lessons are reviewed together, not apart.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>The session cookie already has <code>HttpOnly</code>. Why is a missing <code>Secure</code> flag still a serious bug?</summary>
+            <div class="answer"><code>HttpOnly</code> stops JavaScript from reading the cookie; it does nothing about the network. Without <code>Secure</code>, the browser will attach the cookie to a plain-HTTP request — for example a user typing <code>http://</code>, or an attacker forcing an HTTP sub-resource — and a network attacker reads the session token straight off the wire. The two flags defend different attackers; you need both.</div>
+          </details>
+          <details class="quiz">
+            <summary>A middleware returns <code>res.status(401).json(...)</code> when the user is not logged in, then calls <code>next()</code>. What is wrong?</summary>
+            <div class="answer">Sending a response does not stop execution. Without a <code>return</code> in front of the 401, control falls through to <code>next()</code> and the protected handler runs anyway — often producing a second response and, worse, executing the privileged action. The guard must <code>return</code> after responding so the chain stops there.</div>
+          </details>
+          <details class="quiz">
+            <summary>You added <code>SameSite=Lax</code>. Can you remove the framework's CSRF token now?</summary>
+            <div class="answer">No. <code>SameSite=Lax</code> still permits the cookie on top-level cross-site <code>GET</code> navigations, does nothing if any endpoint later needs <code>SameSite=None</code>, and is ignored by some older clients. It is a valuable backstop but not a complete CSRF defense. Keep the per-request anti-CSRF token for state-changing endpoints.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every session/auth cookie explicitly sets <code>HttpOnly</code>, <code>Secure</code>, and <code>SameSite</code> — not left to framework defaults.</span></li>
+            <li><span>Manual <code>res.cookie</code> / <code>set_cookie</code> auth tokens carry the same three flags (they are opt-in there).</span></li>
+            <li><span>The session id is regenerated on login and destroyed server-side on logout (anti-fixation, real invalidation).</span></li>
+            <li><span>Sessions have an idle and absolute timeout so a stolen token cannot live forever.</span></li>
+            <li><span>Auth middleware is mounted <em>before</em> the routes it protects, and every early response has a <code>return</code> in front of it.</span></li>
+            <li><span>A CSRF token protects state-changing requests; <code>SameSite</code> is treated as defense in depth, not the whole defense.</span></li>
+            <li><span>Behind a TLS proxy, the framework is told to trust the proxy rather than disabling <code>Secure</code>.</span></li>
+            <li><span>No secrets or authorization data are stored in a client-readable signed cookie (e.g. Flask's default session).</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>After login, the session <strong>cookie is the credential</strong>; protecting it in the browser, on the wire, and across its lifecycle is the whole job.</li>
+            <li>Frameworks ship <strong>insecure-by-default</strong> flags — <code>Secure</code> and often <code>SameSite</code> are off unless you set them. Write all three flags out explicitly.</li>
+            <li>Two invisible wiring bugs — a guard mounted after its routes, or a missing <code>return</code> after an error response — silently disable authentication.</li>
+            <li>Regenerate the session id at every privilege change and invalidate it server-side on logout; a cleared cookie is not a killed session.</li>
+            <li><code>SameSite</code> complements a CSRF token; it does not replace it.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/614.html" target="_blank" rel="noopener">CWE-614</a> · <a href="https://cwe.mitre.org/data/definitions/1004.html" target="_blank" rel="noopener">CWE-1004</a> · <a href="https://owasp.org/Top10/A07_2021-Identification_and_Authentication_Failures/" target="_blank" rel="noopener">OWASP A07:2021</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Session Management Cheat Sheet</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

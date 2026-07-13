@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CODEOWNERS &amp; Commit Signing / Verification — Sentinel</title>
+  <meta name="description" content="Proving who wrote code and who must approve it: CODEOWNERS for review routing and cryptographic signatures for authorship." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23a78bfa' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="codeowners-signing">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>CODEOWNERS &amp; Commit Signing / Verification</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Two questions decide whether a merge can be trusted: who <em>wrote</em> this code, and who was required to <em>approve</em> it?</strong> Git answers neither by default — author fields are free text anyone can forge, and a review can come from anyone with write access. CODEOWNERS routes changes to the people accountable for that code; commit signing binds authorship to a key. Configure both, then <em>require</em> them in branch protection, or they are only suggestions.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>A Git commit records an <code>author</code> and a <code>committer</code> — each a name and email. Git never checks them. You can set <code>user.name</code> and <code>user.email</code> to <em>anyone</em> and commit as them:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code>git config user.name  "Linus Torvalds"
+git config user.email "torvalds@linux-foundation.org"
+git commit -m "totally legit"   # commit now shows Linus as author</code></pre>
+          </div>
+          <p>Push that to a repo you can write to and the history shows a famous name next to your change. Identity in Git is a claim, not a fact. That is the trust boundary: the <strong>source</strong> is "whoever pushed"; the <strong>sink</strong> is "the protected branch other people build and ship." Two independent controls close the gap.</p>
+
+          <p><strong>CODEOWNERS</strong> is a file (in <code>.github/</code>, the repo root, or <code>docs/</code>) that maps path globs to accountable reviewers. With the branch-protection setting <em>Require review from Code Owners</em>, a PR touching <code>/auth/</code> cannot merge until an owner of <code>/auth/</code> approves. It turns "someone reviewed it" into "the <em>right</em> someone reviewed it." One rule to internalize: <strong>the last matching pattern wins</strong> — order is load-bearing.</p>
+
+          <p><strong>Commit signing</strong> attaches a cryptographic signature over the commit object. GitHub verifies it against a registered key and shows a green <em>Verified</em> badge. Signatures come in three flavours: <strong>GPG</strong> (long-lived keys), <strong>SSH</strong> (reuse your auth key), and <strong>gitsign</strong> (Sigstore keyless — a short-lived certificate tied to your OIDC identity, logged to the public Rekor transparency log, so there is no private key to leak). The setting <em>Require signed commits</em> rejects any unsigned or unverifiable commit at push time.</p>
+          <div class="callout note">
+            <div class="callout-title">"Verified" proves a key, not a human</div>
+            The badge means "signed by a key GitHub has on file for an account." It does <em>not</em> prove the person is who the name says, and an unsigned commit is not necessarily malicious. Signing raises the cost of impersonation and makes tampering detectable — it is evidence, layered with CODEOWNERS and <a href="branch-protection.html">Branch Protection</a>, not a lie detector.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>These controls live in config, not application code. The bugs are quiet: a rule that never fires, a policy that is set up but never enforced.</p>
+
+          <h3>CODEOWNERS — the last-match-wins trap</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">.github/CODEOWNERS</span><span class="lang">codeowners</span></div>
+              <pre><code># sensitive paths need the security team
+/auth/**        @acme/security
+/.github/**     @acme/security
+/infra/**       @acme/platform
+
+# ...200 lines later, a catch-all added "to be safe"
+*               @acme/engineers</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">.github/CODEOWNERS</span><span class="lang">codeowners</span></div>
+              <pre><code># general first, specific LAST — last match wins
+*               @acme/engineers
+
+/infra/**       @acme/platform
+/auth/**        @acme/security
+/.github/**     @acme/security   # protect the rules themselves</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a broad pattern (<code>*</code>) placed <em>after</em> specific ones. Because the last matching line wins, that catch-all silently overrides every rule above it — a change to <code>/auth/</code> now only needs any engineer. Read CODEOWNERS bottom-up and ask "what is the last pattern that matches this path?" Also confirm <code>/.github/**</code> is owned, or someone can edit CODEOWNERS itself in the same PR.</div>
+
+          <h3>Signing configured, but never required</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">setup.sh</span><span class="lang">bash</span></div>
+              <pre><code># devs are told to sign, but nothing enforces it
+git config --global commit.gpgsign true
+# branch protection: "Require signed commits" = OFF
+# result: unsigned/forged commits merge just fine</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">setup.sh</span><span class="lang">bash</span></div>
+              <pre><code># SSH signing (reuse the auth key), then ENFORCE server-side
+git config --global gpg.format ssh
+git config --global user.signingkey ~/.ssh/id_ed25519.pub
+git config --global commit.gpgsign true
+git config --global tag.gpgsign true
+
+# enforce on the branch — the config above is advisory without this
+gh api -X PUT repos/acme/app/branches/main/protection/required_signatures</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> local <code>commit.gpgsign true</code> with no matching server-side rule. Client config is a convenience for honest developers; it stops nobody. Verify the enforcement exists on the branch (<code>required_signatures</code> or a ruleset with <code>required_signatures</code>), not just the docs telling people to sign.</div>
+
+          <h3>Releases: tag the artifact, verify before you trust</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">release.yml</span><span class="lang">yaml</span></div>
+              <pre><code>steps:
+  - run: git tag v${{ inputs.version }}      # lightweight, unsigned
+  - run: git push origin v${{ inputs.version }}
+  - run: goreleaser release                  # ships whatever the tag points at</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">release.yml</span><span class="lang">yaml</span></div>
+              <pre><code>steps:
+  - run: git tag -s v${{ inputs.version }} -m "release ${{ inputs.version }}"
+  - run: git verify-tag v${{ inputs.version }}   # fail the job if unsigned/bad
+  - run: git push origin v${{ inputs.version }}
+  - run: goreleaser release</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>git tag</code> without <code>-s</code> (or <code>-a</code> for annotated), and no <code>verify-tag</code>/<code>verify-commit</code> gate before the artifact is built. A lightweight tag is just a movable pointer with no author and no signature; anyone who can push can retarget it. Signed, verified tags make the release point provable. Pairs with <a href="signing.html">artifact signing</a>.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>This is a <strong>configuration hunt</strong>, not a taint trace. You are checking that the controls exist, cover the sensitive paths, and are actually enforced — three separate failures.</p>
+
+          <h4>1. Inventory the config</h4>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># does a CODEOWNERS exist at all, and where?
+rg --files -g '**/CODEOWNERS' .github/ docs/ ./CODEOWNERS
+
+# unsigned tag creation and missing verification in CI
+rg -n "git tag(?!\s+-s)|verify-commit|verify-tag|commit\.gpgsign|gpg\.format" .github/ scripts/</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Broad pattern after specific</td><td><code>*</code> on the last line</td><td class="diff-advanced">Overrides everything above</td></tr>
+                <tr><td>Sensitive path unowned</td><td>no rule for <code>/.github/</code>, <code>/auth/</code></td><td class="diff-advanced">Anyone can edit it</td></tr>
+                <tr><td>Signing on client only</td><td><code>commit.gpgsign</code>, no branch rule</td><td class="diff-core">Advisory, not enforced</td></tr>
+                <tr><td>Signed but not verified</td><td>badge shown, no <code>verify-*</code> gate</td><td class="diff-core">No fail-closed check</td></tr>
+                <tr><td>Owner is a broad team</td><td><code>@org/all-employees</code></td><td class="diff-core">Routing without accountability</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Confirm enforcement with the API</h4>
+          <p>Config in a repo is meaningless unless the branch requires it. Query the live protection state and treat "no rule" as a finding:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">audit-signing.sh</span><span class="lang">bash</span></div>
+            <pre><code># require_signatures must be true on the default branch
+gh api repos/acme/app/branches/main/protection/required_signatures \
+  --jq '.enabled'          # expect: true  (404/false = finding)
+
+# spot-check that recent history is actually signed
+git log --show-signature -20 main \
+  | grep -c "gpg:.*Good signature\|Good \"git\" signature"
+
+# gitsign / Sigstore keyless: verify against the transparency log
+gitsign verify --certificate-identity="dev@acme.com" \
+  --certificate-oidc-issuer="https://accounts.google.com" HEAD</code></pre>
+          </div>
+          <p>The <em>Require Code Owner review</em> flag lives under the same protection object (<code>required_pull_request_reviews.require_code_owner_reviews</code>). A CODEOWNERS with that flag off is decoration. See <a href="branch-protection.html">Branch Protection</a> for the full enforcement surface.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Order CODEOWNERS general → specific.</strong> Because the last match wins, put the catch-all first and the sensitive, narrow rules last. Own <code>/.github/</code> (workflows and CODEOWNERS itself) with a trusted team so the rules can't be edited unreviewed.</li>
+            <li><strong>Turn on <em>Require review from Code Owners</em>.</strong> The file only routes; the branch-protection flag is what blocks the merge. Owners must have write access, or their review does not count.</li>
+            <li><strong>Enforce signing server-side.</strong> Set <em>Require signed commits</em> (or a ruleset with <code>required_signatures</code>) on protected branches. Prefer <strong>gitsign/Sigstore</strong> keyless — no private key to steal — or SSH signing to reuse existing keys.</li>
+            <li><strong>Fail closed in CI.</strong> Gate releases on <code>git verify-tag</code>/<code>verify-commit</code> (or <code>gitsign verify</code>) so a bad ref stops the pipeline instead of shipping.</li>
+            <li><strong>Defense in depth.</strong> Signing detects tampering; CODEOWNERS ensures the right eyes; branch protection makes both mandatory. Layer them, and extend provenance with <a href="signing.html">artifact signing</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">The "Verified badge = trusted" fallacy</div>
+            A green <em>Verified</em> only means the commit was signed by <em>some</em> key registered to <em>some</em> account. It does not prove the change is good, that the human matches the name, or that a compromised laptop didn't sign it. Worse, GitHub's automatic <code>web-flow</code> signing marks commits made through the web UI or a merge as Verified regardless of author — so a badge is <em>not</em> a substitute for a Code Owner actually reviewing the diff. Never wave a change through because it is green.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Missing or unchecked signatures are catalogued as <a href="https://cwe.mitre.org/data/definitions/347.html" target="_blank" rel="noopener">CWE-347: Improper Verification of Cryptographic Signature</a> and the broader <a href="https://cwe.mitre.org/data/definitions/345.html" target="_blank" rel="noopener">CWE-345: Insufficient Verification of Data Authenticity</a>. There is no classic web-app OWASP Top 10 slot for it; the relevant framing is the <a href="https://owasp.org/www-project-top-10-ci-cd-security-risks/" target="_blank" rel="noopener">OWASP Top 10 CI/CD Security Risks</a> (insufficient flow control and pipeline integrity) and the SLSA supply-chain levels.</p>
+          <ul>
+            <li>In March 2021, attackers pushed two malicious commits to the <strong>PHP</strong> <code>php-src</code> repository on the project's self-hosted Git server, <strong>forging them as core maintainers</strong> Rasmus Lerdorf and Nikita Popov. The commits added a backdoor. PHP responded by discontinuing its own server and moving the canonical repository to GitHub — a direct lesson in why author fields alone cannot be trusted.</li>
+            <li>Git's author and committer fields are free text, so <strong>impersonation is a one-line config change</strong> (shown above). Requiring signed commits is what turns "the log says Alice" into "a key Alice controls signed this."</li>
+            <li>The 2020 <strong>SolarWinds</strong> compromise inserted malicious code into the build so the output was signed and shipped as legitimate — a reminder that a signature is only as trustworthy as the system and reviewers behind it. Signatures plus review routing plus provenance, not signatures alone.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Your CODEOWNERS lists <code>/auth/** @acme/security</code> near the top and a <code>* @acme/engineers</code> catch-all on the last line. Who must approve a change to <code>/auth/login.py</code>?</summary>
+            <div class="answer">Any engineer — the security team is <em>not</em> required. GitHub uses the <strong>last</strong> matching pattern, and <code>*</code> matches every path. The broad rule at the bottom silently overrides the specific one above it. Fix it by ordering general → specific: the catch-all first, <code>/auth/**</code> last.</div>
+          </details>
+          <details class="quiz">
+            <summary>A developer has <code>commit.gpgsign = true</code> set globally and every commit shows Verified. Is the repository protected against unsigned commits?</summary>
+            <div class="answer">No. That is client-side config — it makes <em>that</em> developer sign, but stops nobody else. Protection requires the server-side <em>Require signed commits</em> branch rule (or a ruleset with <code>required_signatures</code>), which rejects any unsigned or unverifiable commit at push time regardless of who pushes.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why prefer gitsign/Sigstore keyless signing over a long-lived GPG key?</summary>
+            <div class="answer">Keyless signing issues a short-lived certificate bound to your OIDC identity and records it in a public transparency log (Rekor). There is no long-lived private key sitting on laptops to be stolen, leaked, or forgotten, and verification checks the identity that signed against the log. Long-lived GPG keys are powerful but become a durable secret you must protect and rotate.</div>
+          </details>
+          <details class="quiz">
+            <summary>A pull request is green with a Verified badge on every commit. Is it safe to merge without a Code Owner review?</summary>
+            <div class="answer">No. Verified only proves a registered key signed the commits — it says nothing about whether the change is correct or malicious, and web-UI/merge commits get the badge automatically. Authorship evidence and human review are different controls; you need the Code Owner to actually read the diff.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>A <code>CODEOWNERS</code> file exists and every sensitive path (<code>/auth/</code>, <code>/infra/</code>, <code>/.github/</code>) has an explicit owner.</span></li>
+            <li><span>No broad pattern (<code>*</code>) sits <em>after</em> specific rules — remember the last matching pattern wins.</span></li>
+            <li><span><em>Require review from Code Owners</em> is enabled in branch protection, and listed owners have write access.</span></li>
+            <li><span><em>Require signed commits</em> (or a ruleset <code>required_signatures</code>) is enforced on protected branches, confirmed via the API — not just client config.</span></li>
+            <li><span>Signing uses gitsign/Sigstore or SSH/GPG keys registered to real accounts; no shared or unattributed signing key.</span></li>
+            <li><span>Release tags are created with <code>git tag -s</code> and gated by <code>git verify-tag</code>/<code>verify-commit</code> before artifacts build.</span></li>
+            <li><span>Reviewers do not treat the <em>Verified</em> badge as a substitute for reading the diff.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Git identity is a free-text claim; a one-line config change lets anyone commit as anyone. Signing is what makes authorship provable.</li>
+            <li><strong>CODEOWNERS routes reviews; branch protection enforces them.</strong> The file alone is decoration until <em>Require Code Owner review</em> is on — and the <em>last</em> matching pattern wins, so order carefully.</li>
+            <li>Client-side <code>commit.gpgsign</code> is advisory. Enforce <em>Require signed commits</em> server-side and verify recent history with the API.</li>
+            <li>Prefer keyless (gitsign/Sigstore) signing, sign and <em>verify</em> release tags, and never let a green Verified badge replace an actual Code Owner review.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/347.html" target="_blank" rel="noopener">CWE-347</a> · <a href="https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners" target="_blank" rel="noopener">GitHub: About CODEOWNERS</a> · <a href="https://docs.github.com/en/authentication/managing-commit-signature-verification/about-commit-signature-verification" target="_blank" rel="noopener">GitHub: Commit signature verification</a> · <a href="https://docs.sigstore.dev/cosign/signing/gitsign/" target="_blank" rel="noopener">Sigstore gitsign</a> · <a href="https://owasp.org/www-project-top-10-ci-cd-security-risks/" target="_blank" rel="noopener">OWASP Top 10 CI/CD Security Risks</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

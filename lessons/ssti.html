@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Server-Side Template Injection (SSTI) — Sentinel</title>
+  <meta name="description" content="Rendering user input as a template hands the attacker the template language — often a straight line to code execution. Learn to see it and fix it." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f2545b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="ssti">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Server-Side Template Injection (SSTI)</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>A template engine is a small programming language.</strong> When you build a template out of user input instead of feeding user input <em>into</em> a fixed template, the attacker gets to write in that language — and template languages can usually read objects, call methods, and reach the interpreter that hosts them. That is why SSTI so often ends in remote code execution on the server, not just a defaced page.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Template engines like Jinja2, Twig, Freemarker, or Handlebars exist to mix a fixed layout with dynamic values. You write a template once — <code>Hello {{ name }}</code> — and render it many times with different data. The <code>{{ ... }}</code> is an <strong>expression</strong> the engine evaluates. That is the key fact: everything between the delimiters is code, not text.</p>
+          <p>The safe way to use an engine keeps two things apart: the <strong>template</strong> (trusted, written by developers) and the <strong>context</strong> (the data, which may be untrusted). SSTI happens when untrusted input crosses into the template itself:</p>
+          <div class="code" data-lang="python">
+            <div class="code-bar"><span class="lang">python</span></div>
+            <pre><code># SAFE: input is data, rendered into a fixed template
+render_template("hello.html", name=request.args["name"])
+
+# VULNERABLE: input becomes part of the template source
+render_template_string("Hello " + request.args["name"])</code></pre>
+          </div>
+          <p>In the vulnerable line, if the attacker sends <code>name={{7*7}}</code>, the page renders <code>Hello 49</code>. That <code>49</code> is the smoking gun: the server evaluated the expression. From there the attacker climbs. In Jinja2, ordinary Python objects expose <code>__class__</code>, <code>__mro__</code>, and <code>__subclasses__</code>, which can be walked to reach <code>os</code> or <code>subprocess</code> and run shell commands:</p>
+          <div class="code" data-lang="text">
+            <div class="code-bar"><span class="lang">payload</span></div>
+            <pre><code>{{ ''.__class__.__mro__[1].__subclasses__() }}   ← enumerate every class
+{{ cycler.__init__.__globals__.os.popen('id').read() }}   ← run a command</code></pre>
+          </div>
+          <div class="callout note">
+            <div class="callout-title">This is injection, same as the others</div>
+            The mechanism is identical to <a href="sql-injection.html">SQL injection</a> and <a href="command-injection.html">command injection</a>: an untrusted <strong>source</strong> reaches an <strong>interpreter sink</strong> without being kept separate from that interpreter's code. Here the interpreter is the template engine, and its language is often powerful enough to reach the OS. Hold the source → sink picture; see <a href="trust-boundaries.html">Trust Boundaries</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The tell is always the same: <strong>user input concatenated into the template source</strong>, rather than passed as a named value the template references. Train your eye on the shape across engines.</p>
+
+          <h3>Python — Flask / Jinja2</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">app.py</span><span class="lang">python</span></div>
+              <pre><code>@app.route("/hello")
+def hello():
+    name = request.args.get("name", "")
+    # name is spliced into the template STRING
+    tpl = f"&lt;h1&gt;Hello {name}!&lt;/h1&gt;"
+    return render_template_string(tpl)</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">app.py</span><span class="lang">python</span></div>
+              <pre><code>@app.route("/hello")
+def hello():
+    name = request.args.get("name", "")
+    # fixed template; name is DATA bound to a variable
+    return render_template_string(
+        "&lt;h1&gt;Hello {{ name }}!&lt;/h1&gt;", name=name)</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a variable inside the <em>first argument</em> of <code>render_template_string</code> (or any <code>Template(...)</code> / <code>from_string(...)</code>). The template source must be a constant. In the fix, the attacker's <code>{{7*7}}</code> is escaped and printed literally, because it is now a value, not template code.</div>
+
+          <h3>PHP — Twig</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">page.php</span><span class="lang">php</span></div>
+              <pre><code>// building the template text from a request value
+$src = "&lt;p&gt;Welcome, " . $_GET['user'] . "&lt;/p&gt;";
+$template = $twig-&gt;createTemplate($src);
+echo $template-&gt;render();</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">page.php</span><span class="lang">php</span></div>
+              <pre><code>// fixed template file; user is passed as context data
+echo $twig-&gt;render('welcome.html.twig', [
+    'user' =&gt; $_GET['user'],
+]);</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>createTemplate()</code> / <code>Twig_Template</code> fed a string that concatenates request data. Twig payloads like <code>{{['id']|filter('system')}}</code> or <code>{{_self.env.registerUndefinedFilterCallback('exec')}}</code> reach PHP functions. Templates belong in files under a fixed loader, never assembled per-request.</div>
+
+          <h3>JavaScript — user-supplied templates</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">render.js</span><span class="lang">javascript</span></div>
+              <pre><code>// lodash/underscore template compiled from user input
+const _ = require("lodash");
+app.post("/preview", (req, res) =&gt; {
+  const compiled = _.template(req.body.tpl);   // attacker controls tpl
+  res.send(compiled({ user: req.user }));
+});</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">render.js</span><span class="lang">javascript</span></div>
+              <pre><code>// template is a fixed, developer-authored string
+const TPL = _.template("&lt;p&gt;Hi &lt;%- user.name %&gt;&lt;/p&gt;");
+app.post("/preview", (req, res) =&gt; {
+  res.send(TPL({ user: req.user }));   // req.body is DATA only
+});</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a request field passed as the <em>template argument</em> to <code>_.template()</code>, <code>ejs.render()</code>, <code>Handlebars.compile()</code>, or <code>new Function()</code>-style compilers. <code>lodash.template</code> compiles to JavaScript via <code>Function</code>, so a hostile template is direct <a href="command-injection.html">RCE</a>. The compiled template must come from a constant; only the render <em>data</em> may be user-controlled. Note <code>&lt;%- ... %&gt;</code> is unescaped output — prefer the escaping form for HTML.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>SSTI review is a <strong>sink hunt</strong>: enumerate every place a template is <em>compiled or rendered from a string</em>, then walk backwards to see if untrusted data reaches that string. See <a href="taint-mapping.html">Taint Mapping</a> for the technique. The engines differ, but the dangerous API is always "render/compile <em>this string</em>," as opposed to "render <em>this named file</em> with data."</p>
+
+          <h4>1. Inventory the sinks</h4>
+          <p>Grep for the string-compilation entry points across common engines:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># template compile/render-from-string sinks across stacks
+rg -n "render_template_string|Template\(|from_string|createTemplate|\.compile\(|_\.template\(|new Function\(|Handlebars\.compile" \
+  --type-add 'code:*.{py,js,ts,php,java,rb}' -tcode</code></pre>
+          </div>
+          <p>Each hit is a candidate. It is only a bug if the string argument is built from a request value; a hit whose argument is a string literal is safe.</p>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Render a <em>file</em>, data as kwargs</td><td><code>render_template("x.html", u=u)</code></td><td class="diff-intro">Safe</td></tr>
+                <tr><td>Constant template string + data</td><td><code>render_template_string("Hi {{u}}", u=u)</code></td><td class="diff-intro">Safe</td></tr>
+                <tr><td>Input concatenated into template</td><td><code>Template("Hi " + u)</code></td><td class="diff-advanced">Almost always RCE</td></tr>
+                <tr><td>Input <em>is</em> the template</td><td><code>_.template(req.body.tpl)</code></td><td class="diff-advanced">RCE</td></tr>
+                <tr><td>Format-string first, then render</td><td><code>render_template_string(f"...{u}...")</code></td><td class="diff-advanced">RCE (input pre-injected)</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the pattern as a Semgrep rule</h4>
+          <p>Turn the tell into a rule so it fires on every future PR. This flags a Jinja render-from-string whose argument is not a plain literal:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">ssti-jinja.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: python-ssti-render-string
+    languages: [python]
+    severity: ERROR
+    message: &gt;
+      Template rendered from a non-constant string. Render a fixed
+      template and pass user input as context data instead.
+    patterns:
+      - pattern: render_template_string($TPL, ...)
+      - pattern-not: render_template_string("...", ...)
+      - metavariable-pattern:
+          metavariable: $TPL
+          patterns:
+            - pattern-not: "\"...\""</code></pre>
+          </div>
+          <p>To confirm a suspected sink dynamically, <code>tplmap</code> automates engine fingerprinting and payload generation (send <code>{{7*7}}</code>, <code>${7*7}</code>, <code>&lt;%= 7*7 %&gt;</code> and watch which one evaluates). See <a href="semgrep.html">Writing Semgrep Rules</a> to extend the static rule into taint mode.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Never build the template from input.</strong> The template source must be a developer-authored constant — a file under a fixed loader, or a literal string. User data is passed <em>separately</em> as named context values the template references (<code>{{ name }}</code>). This is the fix in nearly every case.</li>
+            <li><strong>Keep output auto-escaping on.</strong> When input is context data, engines HTML-escape it by default, which also neutralizes <a href="xss.html">XSS</a>. Do not reach for the "raw"/"safe" filter (<code>|safe</code>, <code>&lt;%- %&gt;</code>, <code>{{{ }}}</code>) on untrusted values.</li>
+            <li><strong>If users truly must supply templates</strong> (email themes, report layouts), use a <em>logic-less</em> or explicitly sandboxed engine — Mustache, or Jinja2's <code>SandboxedEnvironment</code> — and treat the sandbox as a hardening layer, not a guarantee.</li>
+            <li><strong>Defense in depth.</strong> Run the renderer with least privilege and in an isolated process/container so a sandbox escape has a small blast radius. See <a href="security-principles.html">Least Privilege</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We strip <code>{{</code> and block bad words" is not a fix</div>
+            Denylisting delimiters or keywords fails endlessly: engines accept alternate syntax (<code>{%...%}</code>, attribute access, <code>|attr()</code>), Unicode and string tricks reconstruct blocked names (<code>request['application']</code>), and different engines use different delimiters. Sandbox escapes for Jinja2 and Twig are also a recurring research target — a sandbox that blocked yesterday's payload may not block tomorrow's. The only durable fix is architectural: input is data rendered into a fixed template, never template source.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>SSTI is catalogued as <a href="https://cwe.mitre.org/data/definitions/1336.html" target="_blank" rel="noopener">CWE-1336 (Improper Neutralization of Special Elements Used in a Template Engine)</a>, a child of the broader <a href="https://cwe.mitre.org/data/definitions/94.html" target="_blank" rel="noopener">CWE-94 (Code Injection)</a>. It falls under OWASP's <strong>A03:2021 – Injection</strong>. The class was popularized by James Kettle's 2015 research, which laid out the "detect → identify engine → escape the sandbox → RCE" methodology still used today.</p>
+          <ul>
+            <li>SSTI has produced critical, remotely-exploitable RCE in widely-used products. Atlassian Confluence's OGNL/Velocity-style injection flaws (2021–2022) are a well-documented example of template/expression injection reaching code execution on internet-facing servers — heavily exploited in the wild.</li>
+            <li>Because template engines double as expression evaluators, a single reflected <code>{{7*7}}</code> that returns <code>49</code> frequently escalates to a full shell, which is why bug-bounty programs pay highly for it.</li>
+            <li>The vulnerable pattern is common precisely because letting users theme emails, dashboards, or invoices with "just a little templating" feels convenient — and quietly exposes the engine's full language.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why does SSTI so often escalate from "prints 49" to full remote code execution, when reflected <a href="xss.html">XSS</a> usually does not?</summary>
+            <div class="answer">XSS runs in the victim's <em>browser</em>; SSTI runs in the <em>server-side</em> template engine, whose language can typically access objects, walk the class hierarchy, and reach runtime globals like <code>os</code> or PHP's <code>system</code>. The <code>{{7*7}}→49</code> proof shows arbitrary expression evaluation is possible; from there the attacker navigates the object graph to an interpreter that runs OS commands. The engine's power, not the delimiters, is what makes it RCE-grade.</div>
+          </details>
+          <details class="quiz">
+            <summary>A teammate fixes SSTI by rejecting any input containing <code>{{</code> or <code>}}</code>. Why is that insufficient?</summary>
+            <div class="answer">Delimiter denylists are trivially bypassed. Engines expose statement blocks (<code>{%...%}</code>), alternate accessors (<code>|attr()</code>, <code>['__class__']</code>), and other engines use entirely different delimiters (<code>${...}</code>, <code>&lt;%= %&gt;</code>). Encoding and string-building reconstruct blocked names at runtime. The bug is that input is treated as template source at all; the fix is to render a fixed template and pass input as bound data.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your product genuinely needs to let users design their own email templates. What is the least-bad approach?</summary>
+            <div class="answer">Use a logic-less engine (e.g. Mustache) or an explicitly sandboxed environment (Jinja2 <code>SandboxedEnvironment</code>) that does not expose attribute access to arbitrary objects, expose only a small, curated set of variables, keep auto-escaping on, and run the renderer isolated with least privilege. Treat the sandbox as one layer, not a guarantee — sandbox escapes are a live research area — and keep the isolation so an escape has minimal blast radius.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every render/compile-from-string sink (<code>render_template_string</code>, <code>Template()</code>, <code>createTemplate</code>, <code>_.template</code>, <code>Handlebars.compile</code>, <code>new Function</code>) is inventoried.</span></li>
+            <li><span>Each sink's template argument is a developer-authored <strong>constant or file</strong> — never concatenated or formatted from a request value.</span></li>
+            <li><span>User input reaches templates only as <strong>named context data</strong>, not as template source.</span></li>
+            <li><span>No pre-formatting (<code>f"..."</code>, <code>+</code>, <code>.format()</code>) injects input into the template string before it is rendered.</span></li>
+            <li><span>Auto-escaping is on; raw/unescaped filters (<code>|safe</code>, <code>&lt;%- %&gt;</code>, <code>{{{ }}}</code>) are not applied to untrusted values.</span></li>
+            <li><span>If users must supply templates, a sandboxed or logic-less engine is used <strong>and</strong> the renderer runs isolated with least privilege.</span></li>
+            <li><span>No fix relies solely on denylisting delimiters or keywords.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>A template engine is an interpreter; if input becomes template <strong>source</strong>, the attacker gets the engine's full language — often a path to server-side <strong>RCE</strong>.</li>
+            <li>The universal tell in review is <strong>user input inside the template string</strong>, not passed as bound data; the universal fix is a <strong>fixed template + separate context</strong>.</li>
+            <li><code>{{7*7}}→49</code> is the detection primitive; different delimiters (<code>${}</code>, <code>&lt;%= %&gt;</code>) fingerprint the engine.</li>
+            <li>Denylisting delimiters and trusting sandboxes are brittle — prefer the architectural fix and keep the renderer isolated.</li>
+            <li>Encode the sink pattern as a <strong>Semgrep rule</strong> so string-built templates cannot silently return.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/1336.html" target="_blank" rel="noopener">CWE-1336</a> · <a href="https://cwe.mitre.org/data/definitions/94.html" target="_blank" rel="noopener">CWE-94</a> · <a href="https://owasp.org/Top10/A03_2021-Injection/" target="_blank" rel="noopener">OWASP A03:2021</a> · <a href="https://portswigger.net/research/server-side-template-injection" target="_blank" rel="noopener">PortSwigger: Server-Side Template Injection</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Weak Cryptography &amp; Insecure Modes — Sentinel</title>
+  <meta name="description" content="The common cryptographic own-goals — broken primitives, ECB penguins, unauthenticated encryption, and roll-your-own schemes — and how to spot and fix them in code." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f2545b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="weak-crypto">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Weak Cryptography &amp; Insecure Modes</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Cryptography fails quietly.</strong> A broken hash, a legacy cipher, or the wrong block mode produces output that <em>looks</em> perfectly random — the tests pass, the bytes are scrambled, and nobody notices until an attacker forges a token, decrypts a database, or spots the shape of your data leaking through the ciphertext. The good news: almost every real-world crypto bug is one of a handful of recognizable shapes, and the fix is nearly always the same — use a modern, authenticated primitive with sane defaults, and never invent your own.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Cryptography gives you three guarantees, and confusing them is where the bugs start. <strong>Confidentiality</strong> hides content. <strong>Integrity</strong> proves the content was not altered. <strong>Authenticity</strong> proves who produced it. Different primitives provide different subsets, and using the wrong tool for the job — or a tool that was strong in 2005 — silently drops a guarantee you assumed you had.</p>
+
+          <h4>Broken primitives</h4>
+          <p>A hash function must be <em>collision resistant</em>: it must be infeasible to find two inputs with the same digest. <strong>MD5</strong> and <strong>SHA-1</strong> no longer meet that bar — collisions are practically computable, which breaks any signature or integrity check built on them. Symmetric ciphers age too: <strong>DES</strong> has a 56-bit key (brute-forceable in hours), and <strong>RC4</strong> has biases that leak plaintext. These are not "a bit weaker" — they are broken, and their presence in code is a finding on sight.</p>
+
+          <h4>Insecure modes</h4>
+          <p>A block cipher like AES encrypts one fixed-size block at a time. A <em>mode</em> defines how you chain blocks to encrypt a whole message. <strong>ECB</strong> (Electronic Codebook) encrypts each block independently, so identical plaintext blocks produce identical ciphertext blocks. The structure of your data survives encryption. The classic demonstration is an image encrypted with ECB — the outline of the subject is still clearly visible, the "ECB penguin":</p>
+          <div class="code" data-lang="text">
+            <div class="code-bar"><span class="lang">concept</span></div>
+            <pre><code>plaintext blocks:  [P][P][X][P][P][X]   (P repeats)
+ECB ciphertext:    [C][C][Y][C][C][Y]   same C for every P  ← pattern leaks
+CBC/CTR/GCM:       [a][b][c][d][e][f]   randomized by IV/nonce ← no pattern</code></pre>
+          </div>
+
+          <h4>Unauthenticated encryption</h4>
+          <p>Encryption alone gives confidentiality but <em>not</em> integrity. With a mode like raw CBC or CTR, an attacker who cannot read the plaintext can still <strong>flip bits</strong> in the ciphertext and cause predictable changes in the decrypted result. Without a check that the ciphertext is untampered, your app decrypts attacker-modified data and trusts it. This is the door to padding-oracle attacks and forged messages. The fix is <strong>authenticated encryption</strong> (AEAD): a mode like AES-GCM or ChaCha20-Poly1305 that encrypts <em>and</em> attaches a tag which decryption verifies before returning any bytes.</p>
+
+          <div class="callout note">
+            <div class="callout-title">Encryption is not integrity, and is not signing</div>
+            "It's encrypted" answers only <em>confidentiality</em>. Ask separately: can an attacker tamper with the ciphertext undetected (integrity)? Can they forge a message as someone else (authenticity)? A weak-crypto review is really a hunt for which of the three guarantees the code <em>assumed</em> but never actually got. Related trust-boundary framing: <a href="trust-boundaries.html">Trust Boundaries</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The bug wears different syntax in every language, but the tells are constant: a named-and-shamed algorithm, the string <code>ECB</code>, a cipher with no tag, or a hand-rolled scheme. Train your eye on the shape.</p>
+
+          <h3>Python — hashing with a broken primitive</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">tokens.py</span><span class="lang">python</span></div>
+              <pre><code>import hashlib
+
+def file_fingerprint(data: bytes) -&gt; str:
+    # MD5 collisions are practical — two files
+    # can share a digest, defeating integrity checks
+    return hashlib.md5(data).hexdigest()</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">tokens.py</span><span class="lang">python</span></div>
+              <pre><code>import hashlib
+
+def file_fingerprint(data: bytes) -&gt; str:
+    # SHA-256: collision resistant, modern default
+    return hashlib.sha256(data).hexdigest()</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> the literal names <code>md5</code>, <code>sha1</code>, <code>DES</code>, <code>RC4</code>, or <code>MD4</code> anywhere near a security decision (integrity, signatures, tokens). Note: for <em>password</em> hashing neither MD5 nor SHA-256 is right — use a slow KDF like argon2 or bcrypt. See <a href="password-storage.html">Password Storage</a>.</div>
+
+          <h3>Java — the ECB default trap</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">Crypto.java</span><span class="lang">java</span></div>
+              <pre><code>// "AES" with no mode == AES/ECB/PKCS5Padding on the JDK.
+// Identical plaintext blocks leak as identical ciphertext.
+Cipher c = Cipher.getInstance("AES");
+c.init(Cipher.ENCRYPT_MODE, key);
+byte[] out = c.doFinal(plaintext);</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">Crypto.java</span><span class="lang">java</span></div>
+              <pre><code>// AES-GCM: authenticated, needs a unique 12-byte nonce
+byte[] nonce = new byte[12];
+SecureRandom.getInstanceStrong().nextBytes(nonce);
+Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+c.init(Cipher.ENCRYPT_MODE, key, new GCMParameterSpec(128, nonce));
+byte[] out = c.doFinal(plaintext);   // prepend nonce to out</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>Cipher.getInstance("AES")</code> with no mode (JDK silently picks ECB), or any explicit <code>"AES/ECB/..."</code>. Also flag CBC without a separate MAC. The fix names an authenticated mode and generates a fresh random nonce per message.</div>
+
+          <h3>Node.js — encryption without authentication</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">seal.js</span><span class="lang">javascript</span></div>
+              <pre><code>const crypto = require("crypto");
+// CBC gives confidentiality but no integrity:
+// an attacker can flip ciphertext bits undetected
+function seal(key, iv, pt) {
+  const c = crypto.createCipheriv("aes-256-cbc", key, iv);
+  return Buffer.concat([c.update(pt), c.final()]);
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">seal.js</span><span class="lang">javascript</span></div>
+              <pre><code>const crypto = require("crypto");
+function seal(key, pt) {
+  const iv = crypto.randomBytes(12);            // unique per message
+  const c = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const ct = Buffer.concat([c.update(pt), c.final()]);
+  const tag = c.getAuthTag();                   // integrity tag
+  return Buffer.concat([iv, tag, ct]);          // verified on open
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a <code>-cbc</code> or <code>-ctr</code> cipher with no companion HMAC, and no <code>getAuthTag()</code> / <code>setAuthTag()</code>. AEAD (<code>-gcm</code>, ChaCha20-Poly1305) makes the tag mandatory, so tampering fails closed. Never reuse an IV/nonce with the same key.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Crypto review is a <strong>sink hunt for named primitives</strong>: the dangerous choices are almost always spelled out as string literals or API names, so they grep well. Enumerate every crypto call, then judge each against a modern baseline.</p>
+
+          <h4>1. Inventory the sinks</h4>
+          <p>Grep for the broken names and the ECB/no-mode shapes across the codebase:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># broken primitives, ECB, and unauthenticated-mode giveaways
+rg -ni "\b(md5|md4|sha1|sha-1|des|3des|rc4|ecb|blowfish)\b|createCipheriv\(|Cipher\.getInstance|new SecretKeySpec|DES(ede)?KeySpec" \
+   --type-add 'code:*.{py,js,ts,java,go,rb,php,cs,kt}' -tcode</code></pre>
+          </div>
+
+          <h4>2. Judge the shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Broken hash for security</td><td><code>md5(...)</code>, <code>sha1(...)</code></td><td class="diff-advanced">Almost always a bug</td></tr>
+                <tr><td>ECB / no mode specified</td><td><code>"AES/ECB/..."</code>, <code>getInstance("AES")</code></td><td class="diff-advanced">Bug — pattern leaks</td></tr>
+                <tr><td>Unauthenticated cipher</td><td><code>aes-256-cbc</code> with no MAC</td><td class="diff-core">Check for integrity tag</td></tr>
+                <tr><td>Static / reused IV or nonce</td><td>hardcoded <code>iv = b"0000..."</code></td><td class="diff-advanced">Bug — breaks the mode</td></tr>
+                <tr><td>AEAD, fresh nonce, modern hash</td><td><code>aes-256-gcm</code> + <code>randomBytes</code></td><td class="diff-intro">Safe</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the pattern as a Semgrep rule</h4>
+          <p>Turn the tell into a rule so it fires on every future PR. This one flags Java's ECB (including the silent no-mode default):</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">weak-cipher-ecb.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: java-aes-ecb-or-default
+    languages: [java]
+    severity: ERROR
+    message: &gt;
+      AES in ECB mode (or no mode, which defaults to ECB) leaks
+      plaintext structure. Use an authenticated mode like
+      AES/GCM/NoPadding with a unique nonce per message.
+    patterns:
+      - pattern-either:
+          - pattern: Cipher.getInstance("AES")
+          - pattern: Cipher.getInstance("AES/ECB/...")
+          - pattern: Cipher.getInstance("DES/...")</code></pre>
+          </div>
+          <p>See <a href="semgrep.html">Writing Semgrep Rules</a> and the deeper method in <a href="reviewing-crypto.html">Reviewing Cryptography</a>.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Pick authenticated encryption by default.</strong> <code>AES-256-GCM</code> or <code>ChaCha20-Poly1305</code> give confidentiality <em>and</em> integrity in one primitive. Prefer a misuse-resistant, high-level library (libsodium / <code>crypto_secretbox</code>, Google Tink, age) that picks safe parameters for you.</li>
+            <li><strong>Use modern hashes for the right job.</strong> SHA-256/SHA-512/SHA-3 for integrity and signatures; HMAC-SHA-256 for keyed integrity; a slow KDF (argon2id, scrypt, bcrypt) for passwords — never a plain fast hash. See <a href="password-storage.html">Password Storage</a>.</li>
+            <li><strong>Generate nonces and keys from a CSPRNG.</strong> A fresh, unique IV/nonce per message from <code>SecureRandom</code> / <code>crypto.randomBytes</code> / <code>os.urandom</code> — never a counter you reset, never a constant. Reusing a GCM nonce under one key is catastrophic. See <a href="rng-weaknesses.html">RNG Weaknesses</a>.</li>
+            <li><strong>Separate key management from encryption.</strong> Keys belong in a KMS/secret store with rotation, not hardcoded. The strongest cipher is worthless with a leaked key. See <a href="key-management.html">Key Management</a>.</li>
+            <li><strong>Prefer TLS and vetted protocols over bespoke handshakes.</strong> Don't reinvent transport security; misusing a good protocol is its own failure class — see <a href="protocol-misuse.html">Protocol Misuse</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We double-hash / add a secret salt to MD5" is not a fix</div>
+            Wrapping a broken primitive in extra steps does not repair it. <code>md5(md5(x))</code>, "encrypt then also base64", or a homemade XOR cipher with a repeating key are all <strong>roll-your-own crypto</strong> — they inherit the underlying weakness and add new ones. The only fix for a broken algorithm is to replace it with a modern, standard, authenticated one. If you find yourself composing primitives by hand, stop and reach for a vetted library.
+          </div>
+          <div class="callout warn">
+            <div class="callout-title">MAC-then-encrypt and other ordering traps</div>
+            When you must combine a cipher and a MAC yourself, the safe order is <strong>encrypt-then-MAC</strong>, and you must verify the tag in <em>constant time</em> before decrypting. Getting this wrong reintroduces padding oracles — which is exactly why AEAD, where the library does it for you, is the real recommendation. See <a href="constant-time.html">Constant-Time Code</a>.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>This class is <a href="https://cwe.mitre.org/data/definitions/327.html" target="_blank" rel="noopener">CWE-327 (Use of a Broken or Risky Cryptographic Algorithm)</a> and <a href="https://cwe.mitre.org/data/definitions/326.html" target="_blank" rel="noopener">CWE-326 (Inadequate Encryption Strength)</a>. It sits under OWASP's <strong>A02:2021 – Cryptographic Failures</strong> (renamed from the older "Sensitive Data Exposure" precisely to point at the <em>cause</em> rather than the symptom).</p>
+          <ul>
+            <li><strong>SHA-1 collisions are real.</strong> In 2017 Google and CWI Amsterdam published <em>SHAttered</em>, producing two distinct PDFs with the same SHA-1 digest. In 2019 the <em>SHA-1 is a Shambles</em> work demonstrated a practical chosen-prefix collision. Any signature or certificate trusting SHA-1 is forgeable.</li>
+            <li><strong>MD5 enabled a nation-state forgery.</strong> The Flame malware (2012) used an MD5 collision to forge a code-signing certificate that appeared to come from Microsoft, letting it spread via Windows Update. Broken hashes are not a theoretical concern.</li>
+            <li><strong>ECB leaks structure in the wild.</strong> The 2013 Adobe breach exposed ~150 million password records encrypted (not hashed) with a block cipher in ECB mode; identical passwords produced identical ciphertext, and combined with unencrypted password hints this let researchers recover enormous numbers of passwords without ever breaking the cipher.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why is AES-ECB unsafe even though AES itself is a strong cipher?</summary>
+            <div class="answer">Because ECB encrypts each block independently and deterministically: identical plaintext blocks always map to identical ciphertext blocks. The cipher is strong, but the <em>mode</em> preserves the plaintext's structure, leaking patterns (the "ECB penguin"). A randomized, authenticated mode (GCM) with a unique nonce per message destroys that structure and detects tampering.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your service encrypts data with AES-256-CBC and stores it. Is confidentiality enough here?</summary>
+            <div class="answer">No. CBC provides confidentiality but not integrity. An attacker with access to the ciphertext can flip bits to cause predictable changes in the decrypted plaintext, and CBC decryption of attacker-supplied data enables padding-oracle attacks. You need authenticated encryption (AES-GCM or encrypt-then-HMAC) so tampering is detected before the plaintext is used.</div>
+          </details>
+          <details class="quiz">
+            <summary>A teammate "strengthens" password storage with <code>md5(md5(password))</code>. What's wrong?</summary>
+            <div class="answer">Two things. First, MD5 is a broken, <em>fast</em> hash — composing it with itself doesn't fix collision weakness and stays trivially brute-forceable on GPUs. Second, passwords need a deliberately <em>slow</em>, salted KDF (argon2id, bcrypt, scrypt), not any fast general-purpose hash. This is roll-your-own crypto; replace it with a standard password KDF.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why is reusing a nonce with AES-GCM under the same key dangerous?</summary>
+            <div class="answer">GCM's security depends on the nonce being unique per key. Reuse lets an attacker XOR two ciphertexts to cancel the keystream (recovering plaintext relationships) and, worse, recover the authentication subkey — which lets them <em>forge</em> valid tags for arbitrary messages, destroying both confidentiality and integrity. Always draw the nonce from a CSPRNG and never repeat it.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>No broken primitives (<code>MD5</code>, <code>SHA-1</code>, <code>DES</code>, <code>3DES</code>, <code>RC4</code>) are used for any security purpose.</span></li>
+            <li><span>No cipher runs in <code>ECB</code> mode, and no <code>getInstance("AES")</code> relies on the silent ECB default.</span></li>
+            <li><span>Encryption uses an authenticated mode (AES-GCM, ChaCha20-Poly1305) or an explicit encrypt-then-MAC with constant-time verification.</span></li>
+            <li><span>Every IV/nonce is unique per message and drawn from a CSPRNG — never hardcoded, reused, or a resettable counter.</span></li>
+            <li><span>Passwords use a slow salted KDF (argon2id/bcrypt/scrypt), not a plain hash.</span></li>
+            <li><span>No home-grown cipher, custom "encryption," or primitive-stacking (<code>md5(md5(...))</code>, XOR schemes) — only vetted libraries.</span></li>
+            <li><span>Keys come from a secret store/KMS with rotation, not hardcoded in source.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Crypto bugs are silent — the output looks random even when a guarantee (confidentiality, integrity, or authenticity) was quietly dropped.</li>
+            <li>The tells grep well: <strong>named broken primitives</strong>, the string <strong>ECB</strong> or a missing mode, a cipher with <strong>no tag</strong>, and <strong>hand-rolled</strong> schemes.</li>
+            <li>Default to <strong>authenticated encryption</strong> (AES-GCM / ChaCha20-Poly1305) with a fresh CSPRNG nonce, and modern hashes for the right job.</li>
+            <li><strong>Never roll your own</strong> — replace broken algorithms with standard ones and let a vetted library pick the parameters.</li>
+            <li>Crypto is only as strong as its <strong>key management</strong> and <strong>randomness</strong>; review those alongside the algorithm.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/327.html" target="_blank" rel="noopener">CWE-327</a> · <a href="https://cwe.mitre.org/data/definitions/326.html" target="_blank" rel="noopener">CWE-326</a> · <a href="https://owasp.org/Top10/A02_2021-Cryptographic_Failures/" target="_blank" rel="noopener">OWASP A02:2021</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Cryptographic_Storage_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Cryptographic Storage Cheat Sheet</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

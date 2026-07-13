@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>URL Schemes, IPC &amp; Jailbreak Detection — Sentinel</title>
+  <meta name="description" content="Inter-app entry points on iOS and the limits of client-side defenses like jailbreak detection." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23fb7185' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="ios-ipc-hardening">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>URL Schemes, IPC &amp; Jailbreak Detection</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Every way another app can reach into yours is an untrusted entry point.</strong> On iOS that means custom URL schemes, universal links, document/share extensions, and pasteboard hand-offs — data arriving from a caller you do not control, crossing a trust boundary into your process. Treat each one like an HTTP endpoint: authenticate the caller where you can, validate every parameter, and never let a link trigger a privileged action on its own. And know the hard truth about jailbreak detection: it is a speed bump, not a wall.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>An iOS app runs in a sandbox, but it is not sealed. The OS provides several channels for one app to hand data to another, and each channel delivers input your app did not create. The two you will review most often are custom URL schemes and universal links.</p>
+          <p>A <strong>custom URL scheme</strong> registers a word — say <code>myapp</code> — so any app (or a web page, or a QR code) can open <code>myapp://pay?to=bob&amp;amount=50</code> and your app is launched with that URL. The catch: <em>schemes are not owned.</em> Any other app can register <code>myapp</code> too, and there is no reliable way to know who sent the link. Input from a scheme is fully attacker-controllable and unauthenticated.</p>
+          <p>A <strong>universal link</strong> is the modern fix for ownership: it is a normal <code>https://</code> URL that opens your app instead of Safari, but <em>only</em> if Apple verified an <code>apple-app-site-association</code> (AASA) file hosted on your domain. Because it is tied to a domain you control, a universal link proves which <em>domain</em> the link belongs to. It still does not prove who <em>clicked</em> it, and the parameters in the path are still attacker-controllable.</p>
+          <p>Here is the mechanism that turns a link into a bug. Your handler parses the URL and acts on it directly:</p>
+          <div class="code" data-lang="text">
+            <div class="code-bar"><span class="lang">text</span></div>
+            <pre><code>myapp://transfer?to=<span>attacker</span>&amp;amount=<span>9999</span>&amp;confirm=<span>true</span></code></pre>
+          </div>
+          <p>If the handler reads <code>confirm=true</code> and moves money without the user tapping anything, a single crafted link — planted in a web page, an SMS, or another app — performs the action. This is the mobile cousin of <a href="csrf.html">CSRF</a>: a request the user never intended, triggered across a trust boundary.</p>
+          <div class="callout note">
+            <div class="callout-title">The caller is a source, your handler is a sink</div>
+            A URL scheme, a universal link, an incoming document, a pasteboard read — each is a <strong>source</strong> of untrusted data. Your <code>application(_:open:options:)</code> and <code>continue userActivity</code> handlers are the <strong>sink</strong>. The entire review is: does untrusted link data drive a security-relevant action without validation or user consent? See <a href="trust-boundaries.html">Trust Boundaries</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The bug shape is consistent: a value pulled straight from an inbound URL flows into an action, a query, or a WebView. Train your eye on the handler entry points.</p>
+
+          <h3>Swift — custom URL scheme handler</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">AppDelegate.swift</span><span class="lang">swift</span></div>
+              <pre><code>func application(_ app: UIApplication, open url: URL,
+    options: [UIApplication.OpenURLOptionsKey: Any]) -&gt; Bool {
+  let c = URLComponents(url: url, resolvingAgainstBaseURL: false)
+  if url.host == "transfer" {
+    let to = c?.queryItems?.first { $0.name == "to" }?.value
+    let amt = c?.queryItems?.first { $0.name == "amount" }?.value
+    // acts directly on attacker-supplied params — no consent
+    Wallet.shared.transfer(to: to!, amount: Int(amt!)!)
+  }
+  return true
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">AppDelegate.swift</span><span class="lang">swift</span></div>
+              <pre><code>func application(_ app: UIApplication, open url: URL,
+    options: [UIApplication.OpenURLOptionsKey: Any]) -&gt; Bool {
+  guard url.scheme == "myapp", url.host == "transfer",
+        let c = URLComponents(url: url, resolvingAgainstBaseURL: false),
+        let to = c.queryItems?.first(where: { $0.name == "to" })?.value,
+        isValidAccount(to),
+        let amt = c.queryItems?.first(where: { $0.name == "amount" })?.value,
+        let n = Int(amt), (1...1000).contains(n)
+  else { return false }
+  // a link may only *prepopulate*; the user confirms in-app
+  router.showTransferReview(to: to, amount: n)
+  return true
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> the handler calls a state-changing method (<code>transfer</code>, <code>delete</code>, <code>login</code>) using query values with no validation and no user confirmation. Fixed version validates every parameter, bounds the amount, and routes to a review screen instead of executing. Links propose; the user disposes.</div>
+
+          <h3>Swift — universal link: don't trust the path blindly</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">SceneDelegate.swift</span><span class="lang">swift</span></div>
+              <pre><code>func scene(_ s: UIScene, continue activity: NSUserActivity) {
+  guard activity.activityType == NSUserActivityTypeBrowsingWeb,
+        let url = activity.webpageURL else { return }
+  // path segment used directly to build a filesystem read
+  let file = url.lastPathComponent            // ../../Library/...
+  let data = try? Data(contentsOf:
+      docsDir.appendingPathComponent(file))
+  preview(data)
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">SceneDelegate.swift</span><span class="lang">swift</span></div>
+              <pre><code>func scene(_ s: UIScene, continue activity: NSUserActivity) {
+  guard activity.activityType == NSUserActivityTypeBrowsingWeb,
+        let url = activity.webpageURL,
+        url.host == "app.example.com" else { return }   // pin the host
+  // map an opaque id through an allow-list; never use raw path
+  guard let id = URLComponents(url: url,
+          resolvingAgainstBaseURL: false)?
+          .queryItems?.first(where: { $0.name == "doc" })?.value,
+        let path = allowedDocs[id] else { return }
+  preview(try? Data(contentsOf: path))
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>lastPathComponent</code> / <code>pathComponents</code> from an inbound URL flowing into a file path, a database key, or a network call. Universal links guarantee the domain, not the parameters — a <code>../</code> or an unexpected id is still yours to reject. See <a href="path-traversal.html">Path Traversal</a>.</div>
+
+          <h3>Swift — jailbreak detection done honestly</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Fragile / misused</span><span class="file">Security.swift</span><span class="lang">swift</span></div>
+              <pre><code>func isJailbroken() -&gt; Bool {
+  return FileManager.default.fileExists(atPath: "/Applications/Cydia.app")
+}
+// single check, called once, result trusted as a gate:
+if isJailbroken() { exit(0) }
+// ...and secrets shipped in the binary because "we detect JB"
+let apiKey = "sk_live_9f3a...ce21"</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Layered signal, not a gate</span><span class="file">Security.swift</span><span class="lang">swift</span></div>
+              <pre><code>// One signal among several; reported to the server for risk scoring.
+func jailbreakSignals() -&gt; [String] {
+  var s = [String]()
+  for p in ["/Applications/Cydia.app", "/bin/sh",
+            "/usr/sbin/sshd", "/private/var/lib/apt"] {
+    if FileManager.default.fileExists(atPath: p) { s.append("file:\(p)") }
+  }
+  if canWriteOutsideSandbox() { s.append("sandbox-escape") }
+  return s
+}
+// Server decides: step-up auth, limit risky actions, monitor.
+// Real protection stays server-side; no secrets in the binary.</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a single boolean <code>isJailbroken()</code> used as a hard gate (<code>if jb { exit() }</code>), or worse, cited as the reason secrets and authorization live client-side. On a jailbroken device the attacker controls the runtime and can patch the function to return <code>false</code> with one <a href="android-reversing.html">Frida</a> hook. Detection informs risk; it never enforces security.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>The review is an entry-point hunt: enumerate every way data enters the app from another app or the web, then walk forward to see whether it drives an action or a sink unchecked. See <a href="taint-mapping.html">Taint Mapping</a>.</p>
+
+          <h4>1. Inventory the inbound handlers and declarations</h4>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># handler entry points + jailbreak-check smells across a Swift/ObjC app
+rg -n "application\(.*open url|continue userActivity|openURL|webpageURL|UIPasteboard|CFBundleURLSchemes|LSApplicationQueriesSchemes|/Applications/Cydia|canOpenURL|fileExists\(atPath:" --type-add 'ios:*.{swift,m,mm,h,plist}' -tios</code></pre>
+          </div>
+          <p>Also open <code>Info.plist</code> and read <code>CFBundleURLTypes</code> (the schemes you register) and the entitlements file for <code>com.apple.developer.associated-domains</code> (your universal-link hosts). Then fetch each host's <code>/.well-known/apple-app-site-association</code> and confirm it is served over HTTPS with the correct app IDs.</p>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Link param drives state change</td><td><code>transfer(to: url.query…)</code></td><td class="diff-advanced">Almost always a bug</td></tr>
+                <tr><td>Path/host used unchecked</td><td><code>lastPathComponent</code> → file/DB/URL</td><td class="diff-advanced">Path/SSRF risk</td></tr>
+                <tr><td>Link data into WKWebView</td><td><code>loadHTMLString(url.param)</code></td><td class="diff-core">XSS / JS-bridge abuse</td></tr>
+                <tr><td>Universal-link host verified</td><td><code>url.host == "app.example.com"</code></td><td class="diff-intro">Good</td></tr>
+                <tr><td>Jailbreak check as a hard gate</td><td><code>if jb { exit(0) }</code></td><td class="diff-core">False sense of safety</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the pattern as a Semgrep rule</h4>
+          <p>Flag inbound-URL query values that reach a call argument without validation. Tune the sink list to your app:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">ios-urlscheme-sink.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: ios-open-url-unvalidated-action
+    languages: [swift]
+    severity: WARNING
+    message: &gt;
+      Value from an inbound URL flows into a state-changing call inside
+      an open-URL handler. Validate params and require user confirmation.
+    patterns:
+      - pattern-inside: |
+          func application(...) { ... }
+      - pattern: $OBJ.$METHOD(..., $C.queryItems ..., ...)
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: (transfer|delete|pay|login|setPassword|authorize)</code></pre>
+          </div>
+          <p>Extend this into Semgrep taint mode — source <code>url</code>/<code>webpageURL</code>, sink your sensitive calls — to follow the value across functions. See <a href="semgrep.html">Writing Semgrep Rules</a>. For dynamic proof, hook the handler with <a href="android-reversing.html">Frida</a> and confirm the guard is real, not just present.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Prefer universal links over custom schemes.</strong> A verified <code>apple-app-site-association</code> ties the link to a domain you own, so no other app can hijack it. Keep custom schemes only for internal, non-sensitive navigation.</li>
+            <li><strong>Validate every parameter at the boundary.</strong> Whitelist hosts/paths, bound numeric ranges, and map opaque ids through an allow-list. Reject and return <code>false</code> on anything unexpected — fail closed.</li>
+            <li><strong>Links propose, users dispose.</strong> An inbound URL may pre-fill a screen; it must never complete a privileged action on its own. Require an explicit in-app tap (and step-up auth for money or account changes).</li>
+            <li><strong>Lock down IPC extensions and the pasteboard.</strong> Treat data from share/document extensions and <code>UIPasteboard</code> as untrusted input. Do not auto-execute deep links read from the clipboard.</li>
+            <li><strong>Keep the real gate server-side.</strong> The server authenticates the user and authorizes each action. Jailbreak detection feeds a risk score at most. Store secrets in the Keychain, never in the binary — see <a href="ios-data-protection.html">Keychain &amp; Data Protection</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"Jailbreak detection protects the app" is the broken fix</div>
+            On a jailbroken device the attacker owns the runtime. Any <code>isJailbroken()</code> check runs in <em>their</em> process and can be patched to return <code>false</code>, its file-existence probes redirected, its syscalls hooked — routinely, with off-the-shelf Frida scripts and objection. Detection raises the effort bar and is fine as one input to server-side risk scoring, but it is not a security control. If your threat model assumes the client is trusted because "we detect jailbreak", you have no control at all. The same logic applies to Android root detection — see <a href="android-storage-ipc.html">Android Storage &amp; IPC</a>.
+          </div>
+          <div class="callout warn">
+            <div class="callout-title">Don't confuse "scheme registered" with "caller trusted"</div>
+            Custom URL schemes are first-come but not exclusive — two apps can claim the same scheme, and there is no authenticated sender. Never use the mere fact that a link arrived on your scheme as proof it came from your own web property or another trusted app.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>The scheme-hijack and unsafe-comparison class is catalogued as <a href="https://cwe.mitre.org/data/definitions/939.html" target="_blank" rel="noopener">CWE-939: Improper Authorization in Handler for Custom URL Scheme</a>. In the OWASP Mobile Top 10 it spans <strong>M4: Insufficient Input/Output Validation</strong> (unvalidated deep-link parameters) and <strong>M8: Security Misconfiguration</strong> (schemes/associated-domains and client-side-only defenses). Related client-side-trust weaknesses fall under <a href="https://cwe.mitre.org/data/definitions/919.html" target="_blank" rel="noopener">CWE-919: Weaknesses in Mobile Applications</a>.</p>
+          <ul>
+            <li>Deep-link and universal-link handling bugs are a recurring finding in mobile assessments: crafted links that trigger account actions, redirect OAuth callbacks, or feed attacker HTML into a WebView. The root cause is nearly always the same — parameters trusted because the link "belongs to the app".</li>
+            <li>Custom-scheme hijacking is a well-documented class: because iOS does not guarantee scheme ownership, a malicious app can register a victim's scheme and intercept links, including sensitive tokens passed in a redirect. This is why OAuth on mobile moved to universal/app links plus PKCE.</li>
+            <li>Jailbreak-detection bypass is a solved problem for attackers. Public tools (Frida, objection, Shadow, and various tweak-based hiders) defeat common checks in seconds. Vendors who relied on it as a gate — rather than layering it into server-side risk decisions — have repeatedly shipped apps whose "protection" was a one-line hook away from off.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why is a custom URL scheme an unauthenticated, attacker-controllable input?</summary>
+            <div class="answer">iOS does not enforce ownership of a scheme — any app can register <code>myapp://</code>, and there is no reliable identity for the sender. A link can also originate from a web page, QR code, SMS, or another app. So both <em>who sent it</em> and <em>what it contains</em> are outside your control. Treat every scheme handler like an unauthenticated public endpoint: validate all parameters and require user consent for sensitive actions.</div>
+          </details>
+          <details class="quiz">
+            <summary>Universal links are verified against your domain. Does that make their parameters safe to use directly?</summary>
+            <div class="answer">No. The AASA verification proves the link belongs to a domain you own; it says nothing about the specific path or query values, which an attacker still fully controls. A universal link to <code>https://app.example.com/doc?id=../../secret</code> is domain-verified and still malicious. Pin the host, then validate every parameter and map ids through an allow-list.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your app calls <code>isJailbroken()</code> and exits if true. Is that a meaningful security control?</summary>
+            <div class="answer">No. On a jailbroken device the attacker controls the runtime and can patch the function to return <code>false</code>, redirect its file checks, or hook the syscalls it uses — routinely, with Frida. Detection can be one input to a <em>server-side</em> risk decision (step-up auth, limit actions, monitor), but it cannot enforce anything on its own, and it is never a reason to ship secrets or authorization logic in the client.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every inbound handler (<code>open url</code>, <code>continue userActivity</code>, extensions, pasteboard reads) is inventoried and treated as untrusted input.</span></li>
+            <li><span>Registered schemes (<code>CFBundleURLTypes</code>) and associated domains are reviewed; universal links are used for anything sensitive, with a valid HTTPS-served AASA file.</span></li>
+            <li><span>Universal-link handlers pin the expected host before using any path or query value.</span></li>
+            <li><span>All deep-link parameters are validated (host/path allow-list, bounded numbers, opaque-id mapping); handlers fail closed on anything unexpected.</span></li>
+            <li><span>No inbound link completes a state-changing or privileged action without an explicit in-app confirmation (and step-up auth where warranted).</span></li>
+            <li><span>Link data never flows unescaped into a <code>WKWebView</code>, a file path, a query, or an outbound URL.</span></li>
+            <li><span>Jailbreak detection is treated as a risk signal reported to the server, not a hard gate; no secrets or authorization decisions live client-side because of it.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Custom URL schemes, universal links, IPC extensions, and the pasteboard are all <strong>untrusted entry points</strong> — the caller is a source, your handler is the sink.</li>
+            <li>Custom schemes have <strong>no owner and no authenticated sender</strong>; prefer <strong>universal links</strong> for anything sensitive, but still validate every parameter.</li>
+            <li><strong>Links propose, users dispose:</strong> an inbound URL may pre-fill a screen but must never complete a privileged action by itself.</li>
+            <li>Jailbreak detection is a <strong>speed bump, not a wall</strong> — a risk signal for the server, never a client-side security gate.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/939.html" target="_blank" rel="noopener">CWE-939</a> · <a href="https://owasp.org/www-project-mobile-top-10/" target="_blank" rel="noopener">OWASP Mobile Top 10</a> · <a href="https://mas.owasp.org/MASTG/" target="_blank" rel="noopener">OWASP MASTG</a> · <a href="https://developer.apple.com/documentation/xcode/supporting-universal-links-in-your-app" target="_blank" rel="noopener">Apple: Supporting Universal Links</a> · <a href="https://developer.apple.com/documentation/xcode/defining-a-custom-url-scheme-for-your-app" target="_blank" rel="noopener">Apple: Custom URL Schemes</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

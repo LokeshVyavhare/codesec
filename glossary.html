@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Glossary — Sentinel</title>
+  <meta name="description" content="Cross-linked glossary of source-code security terms." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%232dd4bf' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="assets/theme.css" />
+</head>
+<body data-page="glossary">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <main id="main" class="page">
+    <div class="section-head"><h2>Glossary</h2><span class="muted" id="gl-count"></span></div>
+    <p class="muted" style="max-width:70ch">The vocabulary of source-code security, cross-linked to the lessons that go deeper.</p>
+    <input class="input" id="gl-search" type="search" placeholder="Search terms…" aria-label="Search glossary" style="margin:14px 0" />
+    <div class="filter-bar" id="gl-alpha"></div>
+    <div id="gl-list"></div>
+  </main>
+
+  <script src="assets/curriculum.js"></script>
+  <script src="assets/aggregates.js"></script>
+  <script src="assets/app.js"></script>
+  <script>
+  document.addEventListener("sentinel:ready", function () {
+    var S = window.Sentinel, el = S.el;
+    var G = (window.GLOSSARY || []).slice().sort(function (a, b) { return a.term.localeCompare(b.term); });
+    document.getElementById("gl-count").textContent = G.length + " terms";
+    var query = "", letter = "all";
+
+    var alpha = document.getElementById("gl-alpha");
+    var letters = ["all"].concat(G.map(function (t) { return t.term[0].toUpperCase(); }).filter(function (v, i, a) { return a.indexOf(v) === i; }));
+    letters.forEach(function (L) {
+      alpha.appendChild(el("span", { "class": "chip" + (L === "all" ? " active" : ""), "data-l": L,
+        onclick: function () { letter = L; [].slice.call(alpha.children).forEach(function (c) { c.classList.toggle("active", c.getAttribute("data-l") === L); }); render(); } }, [L === "all" ? "All" : L]));
+    });
+
+    document.getElementById("gl-search").addEventListener("input", function () { query = this.value.trim().toLowerCase(); render(); });
+
+    var list = document.getElementById("gl-list");
+    function render() {
+      list.innerHTML = "";
+      var shown = G.filter(function (t) {
+        if (letter !== "all" && t.term[0].toUpperCase() !== letter) return false;
+        if (query && (t.term + " " + t.def).toLowerCase().indexOf(query) < 0) return false;
+        return true;
+      });
+      if (!shown.length) { list.appendChild(el("div", { "class": "cmdk-empty" }, ["No matching terms."])); return; }
+      shown.forEach(function (t) {
+        var refs = (t.refs || []).map(function (slug) {
+          var l = S.BY_SLUG[slug]; if (!l) return null;
+          return el("a", { href: S.href(slug), "class": "tag", style: "margin:2px 4px 2px 0;display:inline-block" }, [l.title]);
+        }).filter(Boolean);
+        list.appendChild(el("div", { "class": "card", id: "term-" + t.term.toLowerCase().replace(/[^a-z0-9]+/g, "-"), style: "margin:10px 0" }, [
+          el("div", { style: "font-weight:700;font-size:1.05rem" }, [t.term]),
+          el("p", { "class": "dim", style: "margin:6px 0 8px" }, [t.def]),
+          refs.length ? el("div", {}, refs) : null
+        ]));
+      });
+    }
+    render();
+  });
+  </script>
+</body>
+</html>

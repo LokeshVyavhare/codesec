@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Cross-Site Scripting: Reflected, Stored, DOM &amp; mXSS — Sentinel</title>
+  <meta name="description" content="How untrusted input becomes script in someone else's page, across its reflected, stored, DOM, and mutation forms — and how contextual encoding and CSP stop it." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f2545b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="xss">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Cross-Site Scripting: Reflected, Stored, DOM &amp; mXSS</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Cross-site scripting (XSS) is injection into a web page.</strong> Attacker-controlled text is placed into HTML, JavaScript, or the DOM without being separated from the page's <em>code</em>, so the browser runs it as script — inside your origin, with your user's session. It is the most pervasive web bug there is, and the same mistake wears four faces: reflected, stored, DOM-based, and mutation (mXSS). The fix is contextual output encoding, and a Content-Security-Policy as the net beneath it.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>A web page is a program the browser runs. HTML is markup, but that markup can carry code: <code>&lt;script&gt;</code> tags, <code>onerror=</code> handlers, <code>javascript:</code> URLs. When your server or your JavaScript builds a page by pasting attacker text into that markup, the browser cannot tell which characters you <em>meant</em> as data and which the attacker <em>added</em> as code. That ambiguity is the entire vulnerability — the same source&nbsp;→&nbsp;sink story as <a href="sql-injection.html">SQL injection</a>, but the interpreter is the browser and the payload runs in your user's tab.</p>
+          <p>Say a search page echoes the query back:</p>
+          <div class="code" data-lang="html">
+            <div class="code-bar"><span class="lang">html</span></div>
+            <pre><code>&lt;p&gt;No results for &lt;b&gt;kitten&lt;/b&gt;&lt;/p&gt;</code></pre>
+          </div>
+          <p>Now the attacker sends the query <code>&lt;img src=x onerror=alert(document.cookie)&gt;</code>. Naive concatenation produces:</p>
+          <div class="code" data-lang="html">
+            <div class="code-bar"><span class="lang">html</span></div>
+            <pre><code>&lt;p&gt;No results for &lt;img src=x onerror=alert(document.cookie)&gt;&lt;/p&gt;</code></pre>
+          </div>
+          <p>The image fails to load, the <code>onerror</code> handler fires, and the attacker's JavaScript now runs with the victim's session. From there it can steal cookies and tokens, make authenticated requests as the user, rewrite the page to phish credentials, or pivot into <a href="csrf.html">CSRF</a>-style actions with the user's full authority. Script running inside your origin can do anything the user can.</p>
+          <p>Because the injection point differs, XSS is classed into variants — and the class dictates where you look and how you fix it:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Variant</th><th>Where the payload lives</th><th>Where it renders</th></tr></thead>
+              <tbody>
+                <tr><td><b>Reflected</b></td><td>In the request (URL, form) — bounced straight back</td><td>Server-side template</td></tr>
+                <tr><td><b>Stored</b></td><td>Persisted (DB, comment, profile) then served to others</td><td>Server-side template</td></tr>
+                <tr><td><b>DOM-based</b></td><td>In the request/fragment, never touches the server</td><td>Client-side JS sink</td></tr>
+                <tr><td><b>Mutation (mXSS)</b></td><td>Looks safe until the browser re-parses it</td><td>After <code>innerHTML</code> round-trips the markup</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="callout note">
+            <div class="callout-title">The trust boundary is the point</div>
+            The bug is not "HTML is dangerous." It is that untrusted input (a <strong>source</strong>) reached an HTML/JS interpreter (a <strong>sink</strong>) without being encoded for the context it landed in. Hold that source&nbsp;→&nbsp;sink picture. See <a href="trust-boundaries.html">Trust Boundaries</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>The bug looks different in each variant, but the tell is identical: <strong>untrusted text placed into a markup or script context without encoding for that context.</strong> Train your eye on the shape.</p>
+
+          <h3>Stored / reflected: server-side template (Express + EJS)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">comment.ejs</span><span class="lang">html</span></div>
+              <pre><code>&lt;!-- &lt;%- ... %&gt; writes RAW html, unescaped --&gt;
+&lt;div class="comment"&gt;
+  &lt;%- comment.body %&gt;
+&lt;/div&gt;</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">comment.ejs</span><span class="lang">html</span></div>
+              <pre><code>&lt;!-- &lt;%= ... %&gt; HTML-escapes by default --&gt;
+&lt;div class="comment"&gt;
+  &lt;%= comment.body %&gt;
+&lt;/div&gt;</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> the "raw" / "unescaped" output tag of your template engine on a value that came from a user — EJS <code>&lt;%- %&gt;</code>, Jinja/Django <code>| safe</code> or <code>{% autoescape off %}</code>, Handlebars triple-stache <code>&#123;&#123;&#123; &#125;&#125;&#125;</code>, React <code>dangerouslySetInnerHTML</code>. Escaped output is the default; someone had to <em>choose</em> to bypass it. Grep for those bypass tokens first.</div>
+
+          <h3>DOM-based: a browser sink (vanilla JS)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">profile.js</span><span class="lang">javascript</span></div>
+              <pre><code>// name comes from the URL: ?name=...
+const name = new URLSearchParams(location.search).get("name");
+document.getElementById("greeting").innerHTML =
+  "Hi, " + name;   // &lt;img src=x onerror=...&gt; runs here</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">profile.js</span><span class="lang">javascript</span></div>
+              <pre><code>const name = new URLSearchParams(location.search).get("name");
+// textContent never parses markup — it is data, not code
+document.getElementById("greeting").textContent =
+  "Hi, " + name;</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a <em>source</em> (<code>location</code>, <code>location.hash</code>, <code>document.URL</code>, <code>document.referrer</code>, <code>postMessage</code> data, <code>localStorage</code>) flowing into a <em>sink</em> (<code>innerHTML</code>, <code>outerHTML</code>, <code>insertAdjacentHTML</code>, <code>document.write</code>, <code>el.setAttribute("href", …)</code>, <code>eval</code>). This never hits the server, so server-side escaping and a WAF are blind to it — it is a purely client-side flaw.</div>
+
+          <h3>Rendering user HTML you must keep: sanitize, don't trust</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">post.js</span><span class="lang">javascript</span></div>
+              <pre><code>// rich-text post; author is allowed &lt;b&gt;, &lt;a&gt;, etc.
+// home-grown "sanitizer" strips &lt;script&gt; tags
+const clean = html.replace(/&lt;script[^&gt;]*&gt;/gi, "");
+container.innerHTML = clean;</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">post.js</span><span class="lang">javascript</span></div>
+              <pre><code>import DOMPurify from "dompurify";
+// allow-list parser; strips scripts, on* handlers, javascript: URLs
+container.innerHTML = DOMPurify.sanitize(html, {
+  USE_PROFILES: { html: true }
+});</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a hand-rolled sanitizer built from <code>replace()</code>/regex, or a blocklist of "bad" tags. HTML is not a regular language — <code>&lt;scr&lt;script&gt;ipt&gt;</code>, <code>&lt;svg&gt;</code> vectors, and event-handler attributes walk right past it. When you genuinely must render user HTML, run it through a real allow-list sanitizer (<a href="https://github.com/cure53/DOMPurify" target="_blank" rel="noopener">DOMPurify</a>); when you don't, use <code>textContent</code> and never see the tag at all.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>XSS review is a <strong>sink hunt</strong> on two fronts: server-side template output and client-side DOM writes. Enumerate every sink, then walk backwards to see whether untrusted data reaches it unencoded. See <a href="taint-mapping.html">Taint Mapping</a> for the general technique.</p>
+
+          <h4>1. Inventory the sinks</h4>
+          <p>Grep for raw-output template tags and dangerous DOM APIs across the codebase, then read each hit:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># client-side DOM sinks + server-side raw-output escape hatches
+rg -n "innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|dangerouslySetInnerHTML|\|\s*safe\b|&lt;%-|\{\{\{" \
+  --type-add 'web:*.{js,jsx,ts,tsx,vue,ejs,html,hbs,py}' -tweb</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <p>Most true positives share one of these shapes — a source reaching a sink without contextual encoding:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Raw template output of user data</td><td><code>&lt;%- body %&gt;</code>, <code>&#123;&#123;&#123;body&#125;&#125;&#125;</code>, <code>{{ x|safe }}</code></td><td class="diff-advanced">Almost always a bug</td></tr>
+                <tr><td>Escaped template output</td><td><code>&lt;%= body %&gt;</code>, <code>{{ body }}</code></td><td class="diff-intro">Safe (in HTML body context)</td></tr>
+                <tr><td>Source → DOM sink</td><td><code>el.innerHTML = location.hash</code></td><td class="diff-advanced">DOM XSS</td></tr>
+                <tr><td>User data in a JS/URL/attr context</td><td><code>&lt;a href="{{u}}"&gt;</code>, <code>onclick="{{u}}"</code></td><td class="diff-core">HTML-escaping is the wrong encoder here</td></tr>
+                <tr><td>Sanitized then re-parsed</td><td><code>innerHTML</code> of already-cleaned markup</td><td class="diff-core">Check for mXSS; sanitize last</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the pattern as a Semgrep rule</h4>
+          <p>Turn the tell into a rule so it fires on every future PR. This one flags a request-derived value flowing into <code>innerHTML</code> in the browser:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">dom-xss-innerhtml.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: dom-xss-innerhtml
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: &gt;
+      Untrusted DOM source assigned to innerHTML. Use textContent,
+      or sanitize with DOMPurify before assignment.
+    mode: taint
+    pattern-sources:
+      - pattern: location.search
+      - pattern: location.hash
+      - pattern: document.referrer
+    pattern-sinks:
+      - pattern: $EL.innerHTML = $X
+      - pattern: $EL.insertAdjacentHTML(...)
+    pattern-sanitizers:
+      - pattern: DOMPurify.sanitize(...)</code></pre>
+          </div>
+          <p>See <a href="semgrep.html">Writing Semgrep Rules</a> to extend the source and sink lists; taint mode follows the value from source to sink and cuts false positives dramatically.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Contextual output encoding is the core fix.</strong> Encode untrusted data for the exact place it lands: HTML-entity-encode in an HTML body, attribute-encode inside an attribute, JavaScript-string-encode inside a <code>&lt;script&gt;</code>, URL-encode in a query string. The <em>context</em> chooses the encoder — one size does not fit all.</li>
+            <li><strong>Let the framework escape by default.</strong> React, Angular, Vue, modern template engines auto-escape interpolated values. Idiomatic use is safe; the danger is the deliberate escape hatch (<code>dangerouslySetInnerHTML</code>, <code>| safe</code>, <code>&lt;%- %&gt;</code>). Treat every use of one as a review checkpoint.</li>
+            <li><strong>In the DOM, prefer data APIs to markup APIs.</strong> <code>textContent</code>, <code>setAttribute</code> (for non-URL attributes), and <code>el.classList</code> treat input as data. Reach for <code>innerHTML</code> only when you must render markup — and then sanitize.</li>
+            <li><strong>Sanitize HTML you must keep with a real library.</strong> <a href="https://github.com/cure53/DOMPurify" target="_blank" rel="noopener">DOMPurify</a> uses an allow-list parser; keep it updated and sanitize as the <em>last</em> step before insertion so nothing re-mutates the output.</li>
+            <li><strong>Defense in depth: Content-Security-Policy.</strong> A strict, nonce-based CSP (<code>script-src 'nonce-…' 'strict-dynamic'</code>) means an injected <code>&lt;script&gt;</code> without the nonce simply will not run. It does not fix the bug, but it turns many injections into duds. See <a href="clickjacking-csp.html">Clickjacking &amp; CSP</a>.</li>
+            <li><strong>Harden the cookie.</strong> <code>HttpOnly</code> keeps session cookies out of reach of <code>document.cookie</code>, blunting the classic cookie-theft payload (though not all XSS impact).</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We HTML-escape everything" is not enough — context matters</div>
+            HTML-entity encoding is correct in an HTML body, but <em>wrong</em> in other contexts. Inside <code>&lt;a href="…"&gt;</code>, an attacker value of <code>javascript:alert(1)</code> passes HTML-escaping untouched and still executes on click — you need URL scheme validation. Inside an inline <code>onclick="…"</code> or a <code>&lt;script&gt;</code> block, HTML-escaping does nothing useful and the data runs as code. Blocklist "sanitizers" built from regex are worse still: HTML is not regular, and mXSS payloads that only become dangerous after the browser re-parses them slip past every string filter. Use the encoder that matches the context, and a vetted sanitizer for real markup.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Cross-site scripting is catalogued as <a href="https://cwe.mitre.org/data/definitions/79.html" target="_blank" rel="noopener">CWE-79</a> and sits under OWASP's <strong>A03:2021 – Injection</strong>. It is consistently among the most-reported vulnerability classes on bug-bounty platforms, precisely because building HTML by string concatenation is the convenient path in nearly every stack.</p>
+          <ul>
+            <li>The 2005 <strong>Samy worm</strong> on MySpace used stored XSS to add over a million "friends" in under 24 hours — one of the fastest-spreading pieces of malware ever, and a vivid demonstration of stored XSS's self-propagating reach.</li>
+            <li><strong>Mutation XSS (mXSS)</strong>, documented by researchers at Cure53 (the authors of DOMPurify), showed that markup which looks harmless can become an executable payload after the browser's HTML parser normalizes it on <code>innerHTML</code> — repeatedly bypassing sanitizers that inspected the string before insertion. It is why sanitization must happen last and with a parser-based tool.</li>
+            <li>DOM-based XSS has grown as a share of findings alongside single-page apps: the payload never reaches the server, so server-side logging, escaping, and WAFs never see it — you can only catch it by reviewing client-side JavaScript.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Your server HTML-escapes every value it renders. Are you safe from XSS?</summary>
+            <div class="answer">No, for two reasons. First, encoding must match context: HTML-escaping does nothing inside a <code>&lt;script&gt;</code> block, an inline event handler, or a <code>href</code> that accepts a <code>javascript:</code> URL. Second, server-side escaping is blind to <strong>DOM-based XSS</strong>, where a client-side JavaScript sink (<code>innerHTML</code>, <code>document.write</code>) consumes a source like <code>location.hash</code> that never round-trips through the server.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why is a regex that strips <code>&lt;script&gt;</code> tags an unreliable defense?</summary>
+            <div class="answer">HTML is not a regular language, so a regex cannot parse it correctly. Attackers bypass tag blocklists with event-handler attributes (<code>&lt;img onerror=…&gt;</code>), alternate elements (<code>&lt;svg&gt;</code>), nested/broken tags (<code>&lt;scr&lt;script&gt;ipt&gt;</code>), and mutation payloads that only become dangerous after the browser re-parses them. Use an allow-list parser like DOMPurify, or avoid rendering markup entirely with <code>textContent</code>.</div>
+          </details>
+          <details class="quiz">
+            <summary>How does a strict, nonce-based CSP help even though it doesn't fix the injection?</summary>
+            <div class="answer">A strict CSP tells the browser to run only scripts carrying the server-issued nonce (plus, with <code>'strict-dynamic'</code>, scripts those trusted scripts create). An injected <code>&lt;script&gt;</code> or <code>onerror</code> handler lacks the nonce, so the browser refuses to execute it. The underlying encoding bug still exists, but CSP is a strong second layer that turns many real injections into non-events — defense in depth, not a substitute for encoding.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every raw-output template tag (<code>&lt;%- %&gt;</code>, <code>{{{ }}}</code>, <code>|safe</code>, <code>dangerouslySetInnerHTML</code>) on user data has been individually justified.</span></li>
+            <li><span>All DOM sinks (<code>innerHTML</code>, <code>outerHTML</code>, <code>insertAdjacentHTML</code>, <code>document.write</code>, <code>eval</code>) are inventoried and traced back to their sources.</span></li>
+            <li><span>Untrusted values are encoded for the specific context they land in — HTML body, attribute, JavaScript, and URL are treated differently.</span></li>
+            <li><span>URL/attribute contexts validate the scheme so <code>javascript:</code> and <code>data:</code> URLs cannot execute.</span></li>
+            <li><span>Any HTML that must be rendered goes through a vetted allow-list sanitizer (DOMPurify), applied as the last step before insertion.</span></li>
+            <li><span>No hand-rolled regex/blocklist "sanitizer" is used to strip dangerous markup.</span></li>
+            <li><span>A strict, nonce-based Content-Security-Policy is deployed as a second layer, and session cookies are <code>HttpOnly</code>.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>XSS is injection into a page: untrusted <strong>data</strong> interpreted as markup or script <strong>code</strong> — a source reaching a browser sink without contextual encoding.</li>
+            <li>It has four faces — <strong>reflected, stored, DOM-based, and mutation</strong> — and the variant tells you where to look; DOM XSS lives entirely in client-side JavaScript.</li>
+            <li>The core fix is <strong>context-appropriate output encoding</strong>; let the framework escape by default and treat every escape hatch as a review checkpoint.</li>
+            <li>Render user HTML only through a real <strong>allow-list sanitizer</strong>, applied last; never a regex blocklist.</li>
+            <li>Add a strict <strong>nonce-based CSP</strong> and <code>HttpOnly</code> cookies as defense in depth so a missed sink is not automatically game over.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/79.html" target="_blank" rel="noopener">CWE-79</a> · <a href="https://owasp.org/Top10/A03_2021-Injection/" target="_blank" rel="noopener">OWASP A03:2021</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Cross_Site_Scripting_Prevention_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP XSS Prevention Cheat Sheet</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/DOM_based_XSS_Prevention_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP DOM XSS Cheat Sheet</a> · <a href="https://github.com/cure53/DOMPurify" target="_blank" rel="noopener">DOMPurify</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

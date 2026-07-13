@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Branch Protection, Rulesets &amp; Required Reviews — Sentinel</title>
+  <meta name="description" content="The repository controls that make 'merged to main' mean something: protected branches, rulesets, and required checks." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23a78bfa' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="branch-protection">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Branch Protection, Rulesets &amp; Required Reviews</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>"Merged to <code>main</code>" is a security claim.</strong> It should mean: a human reviewed this, tests passed, and no one rewrote history to sneak it in. By default a fresh GitHub repo makes none of those promises — anyone with write access can push straight to <code>main</code>, force-push over it, or delete it. Branch protection and rulesets are how you turn that implicit trust into an enforced gate that even admins cannot quietly skip.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>A Git branch is just a movable pointer to a commit. "Pushing to <code>main</code>" moves that pointer. Nothing in Git itself asks <em>who</em> moved it or <em>whether the new commit was reviewed</em>. That policy has to live on the server — on GitHub, in <strong>branch protection rules</strong> or the newer <strong>rulesets</strong>.</p>
+          <p>Think of it as a trust boundary drawn around your default branch. On one side: proposed changes in pull requests, from anyone with access. On the other side: the code that ships, gets deployed, or is trusted by downstream consumers. The ruleset is the checkpoint every change must clear to cross that line.</p>
+          <p>A protected branch can require, before a merge is allowed:</p>
+          <ul>
+            <li><strong>A pull request</strong> — no direct pushes to the branch at all.</li>
+            <li><strong>N approving reviews</strong> — at least one other human signed off (see <a href="pr-review.html">Reviewing a Pull Request</a>).</li>
+            <li><strong>Status checks to pass</strong> — named CI jobs (tests, lint, the security scan) must report success on the head commit.</li>
+            <li><strong>Up-to-date branches</strong> — the PR was tested against current <code>main</code>, not a stale base.</li>
+            <li><strong>Code owner review</strong> — the owners of the touched paths approved (see <a href="codeowners-signing.html">CODEOWNERS &amp; Signing</a>).</li>
+            <li><strong>Linear history &amp; no force-push</strong> — history cannot be rewritten or the branch deleted.</li>
+          </ul>
+          <p>Two mechanisms deliver this. Classic <strong>branch protection</strong> is a per-branch settings page. <strong>Rulesets</strong> are the newer model: named, layered policies that target branches (or tags) by pattern, can be evaluated in a non-blocking <em>Evaluate</em> mode first, and — critically — apply to <em>everyone</em> including organization admins unless you deliberately grant a bypass. Prefer rulesets for new work; they compose and audit better.</p>
+          <div class="callout note">
+            <div class="callout-title">The default is "no protection"</div>
+            An empty repo, or a branch that does not match any rule, is wide open to everyone with write access. Protection is opt-in and pattern-matched. A rule on <code>main</code> does nothing for <code>release/*</code>. Enumerate the branches that matter and cover each one.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>Repository policy is configuration, not application code — but it is still reviewable text. GitHub exposes rulesets as JSON (via the API and the import/export button) and as Terraform. The bug is always the same shape: a gate that <em>looks</em> present but is missing, hollow, or bypassable. Train your eye on these three.</p>
+
+          <h3>1. A ruleset that requires a PR but zero reviews</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">ruleset.json</span><span class="lang">json</span></div>
+              <pre><code>{
+  "name": "main",
+  "target": "branch",
+  "conditions": { "ref_name": { "include": ["refs/heads/main"] } },
+  "rules": [
+    { "type": "pull_request",
+      "parameters": {
+        "required_approving_review_count": 0,
+        "dismiss_stale_reviews_on_push": false,
+        "require_code_owner_review": false
+      } }
+  ]
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">ruleset.json</span><span class="lang">json</span></div>
+              <pre><code>{
+  "name": "main",
+  "target": "branch",
+  "enforcement": "active",
+  "conditions": { "ref_name": { "include": ["refs/heads/main"] } },
+  "rules": [
+    { "type": "pull_request",
+      "parameters": {
+        "required_approving_review_count": 1,
+        "dismiss_stale_reviews_on_push": true,
+        "require_code_owner_review": true,
+        "require_last_push_approval": true
+      } }
+  ]
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>required_approving_review_count: 0</code>. A PR is required, but the author can open and merge it alone — a review gate that reviews nothing. Also check <code>enforcement</code> is <code>"active"</code>, not <code>"evaluate"</code> (dry-run) or <code>"disabled"</code>, and that <code>require_last_push_approval</code> is set so a commit pushed <em>after</em> approval re-triggers review.</div>
+
+          <h3>2. Required checks that are not actually required</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">ruleset.json</span><span class="lang">json</span></div>
+              <pre><code>{ "type": "required_status_checks",
+  "parameters": {
+    "strict_required_status_checks_policy": false,
+    "required_status_checks": []
+  } }
+// No checks listed. CI can be red and the merge
+// button stays green. "strict: false" also lets a PR
+// merge without being rebased on current main.</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">ruleset.json</span><span class="lang">json</span></div>
+              <pre><code>{ "type": "required_status_checks",
+  "parameters": {
+    "strict_required_status_checks_policy": true,
+    "required_status_checks": [
+      { "context": "test" },
+      { "context": "codeql / analyze" }
+    ]
+  } }
+// Named checks must report success on the head
+// commit, evaluated against up-to-date main.</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> an empty <code>required_status_checks</code> array, or a job name that no longer matches any workflow (a renamed job silently stops being required). Confirm every listed context maps to a real job in <code>.github/workflows</code>, and pair the security scan (<a href="code-scanning-codeql.html">CodeQL</a>) with the test job here.</div>
+
+          <h3>3. History rewrite left wide open</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">main.tf</span><span class="lang">terraform</span></div>
+              <pre><code>resource "github_branch_protection" "main" {
+  repository_id  = github_repository.app.node_id
+  pattern        = "main"
+  # allows_force_pushes defaults matter here:
+  allows_force_pushes = true
+  allows_deletions    = true
+  # required_pull_request_reviews block omitted entirely
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">main.tf</span><span class="lang">terraform</span></div>
+              <pre><code>resource "github_branch_protection" "main" {
+  repository_id           = github_repository.app.node_id
+  pattern                 = "main"
+  allows_force_pushes     = false
+  allows_deletions        = false
+  required_linear_history = true
+  enforce_admins          = true
+
+  required_pull_request_reviews {
+    required_approving_review_count = 1
+    require_code_owner_reviews      = true
+    dismiss_stale_reviews           = true
+  }
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>allows_force_pushes = true</code> or <code>allows_deletions = true</code> on a default/release branch, and a missing <code>required_pull_request_reviews</code> block. Force-push lets an attacker (or a compromised token) rewrite merged, reviewed history — erasing the audit trail. Also eyeball <code>enforce_admins</code>: without it, the controls stop at the people most worth stopping.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Repository hardening review is a <strong>coverage hunt</strong>: for every branch that ships or is trusted, prove a ruleset gates it, and prove the gate is not hollow or bypassable. You cannot see this in the app code — you read the policy itself, via API or IaC.</p>
+
+          <h4>1. Inventory the rules that exist</h4>
+          <p>If your policy lives in Terraform or exported JSON, grep the IaC for the risky knobs and any branch with no rule at all:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># flag dangerous settings in committed IaC / exported rulesets
+rg -n "allows_force_pushes\s*=\s*true|allows_deletions\s*=\s*true|enforce_admins\s*=\s*false|required_approving_review_count\"?\s*[:=]\s*0|\"enforcement\"\s*:\s*\"(disabled|evaluate)\"" \
+  --type-add 'iac:*.{tf,json,yml,yaml}' -tiac</code></pre>
+          </div>
+
+          <h4>2. Ask the API what is actually enforced</h4>
+          <p>IaC can drift from reality — someone may have toggled a setting in the UI. The source of truth is the live API. List rulesets and read the effective rules for the branch:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># what rules apply to a specific ref, as GitHub actually evaluates them
+gh api repos/OWNER/REPO/rules/branches/main --jq '.[].type'
+
+# classic protection: prove the gate is not hollow
+gh api repos/OWNER/REPO/branches/main/protection \
+  --jq '{admins: .enforce_admins.enabled,
+         reviews: .required_pull_request_reviews.required_approving_review_count,
+         checks: .required_status_checks.contexts,
+         force_push: .allow_force_pushes.enabled}'</code></pre>
+          </div>
+          <p>The dangerous shapes to flag, once you have the effective policy:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>What it means</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>No rule matches the branch</td><td>Direct push &amp; force-push allowed</td><td class="diff-advanced">Open gate</td></tr>
+                <tr><td><code>reviews == 0</code></td><td>PR required but self-mergeable</td><td class="diff-advanced">Hollow gate</td></tr>
+                <tr><td><code>enforce_admins == false</code></td><td>Privileged users skip the gate</td><td class="diff-core">Bypass path</td></tr>
+                <tr><td>Empty required checks</td><td>Red CI still merges</td><td class="diff-core">Hollow gate</td></tr>
+                <tr><td>Force-push / deletion allowed</td><td>History can be rewritten</td><td class="diff-advanced">Audit loss</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Make coverage continuous</h4>
+          <p>A one-time audit rots. Encode the policy as an org ruleset (which applies to many repos by pattern) or assert it in CI with a small script that fails the build when protection weakens:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">assert-protection.sh</span><span class="lang">bash</span></div>
+            <pre><code>set -euo pipefail
+p=$(gh api repos/"$REPO"/branches/main/protection)
+[ "$(jq '.enforce_admins.enabled' <<<"$p")" = true ] || { echo "admins not enforced"; exit 1; }
+[ "$(jq '.required_pull_request_reviews.required_approving_review_count' <<<"$p")" -ge 1 ] \
+  || { echo "reviews < 1"; exit 1; }
+[ "$(jq '.allow_force_pushes.enabled' <<<"$p")" = false ] || { echo "force-push allowed"; exit 1; }</code></pre>
+          </div>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Require a PR with at least one approval</strong> on every branch that ships. No direct pushes. Turn on <code>require_last_push_approval</code> so a commit added after sign-off must be re-approved.</li>
+            <li><strong>Require the real checks</strong> — tests, lint, and the security scan — with the strict "up-to-date branch" option, so the code that merges is the code CI actually validated.</li>
+            <li><strong>Dismiss stale reviews on new pushes</strong> so an approval cannot be inherited by later, unreviewed commits.</li>
+            <li><strong>Block force-push and deletion; require linear history.</strong> This preserves the audit trail: reviewed history stays reviewed.</li>
+            <li><strong>Apply the rule to admins.</strong> Set <code>enforce_admins</code> / do not grant broad ruleset bypass. If a break-glass path is needed, scope it to a specific role and log it.</li>
+            <li><strong>Layer with CODEOWNERS and commit signing</strong> (<a href="codeowners-signing.html">CODEOWNERS &amp; Signing</a>) and least-privilege collaborator roles (<a href="github-access-model.html">GitHub Access Model</a>). Branch protection decides <em>whether</em> a change merges; those decide <em>who</em> may approve and <em>whether</em> commits are authentic.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">The "protected but self-approvable" trap</div>
+            A common broken fix: enable branch protection, require one review — but leave <em>everyone</em> in a team that can review, and let the PR author dismiss reviews or push after approval. An attacker (or a compromised maintainer token) opens a PR, approves with a second controlled account or a stale inherited approval, and merges. One review count without <code>require_last_push_approval</code>, code-owner scoping, and "no self-approval" is a gate with a handle on both sides. Reviews must come from someone who is <em>not</em> the author and cannot be re-triggered away.
+          </div>
+          <div class="callout warn">
+            <div class="callout-title">Watch the bypass list</div>
+            Rulesets let you name actors that bypass them. Every entry is a hole. Audit the bypass list as carefully as the rules themselves — a GitHub App, a deploy bot, or an "admin" team on the bypass list means the gate does not apply to them at all.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Weak branch protection is a <strong>configuration weakness</strong>, not a code bug, so it maps to the CWE classes for missing and mis-scoped controls: <a href="https://cwe.mitre.org/data/definitions/862.html" target="_blank" rel="noopener">CWE-862 Missing Authorization</a> and <a href="https://cwe.mitre.org/data/definitions/732.html" target="_blank" rel="noopener">CWE-732 Incorrect Permission Assignment for Critical Resource</a>. At the program level it falls under OWASP's <strong>A05:2021 – Security Misconfiguration</strong> and the CI/CD-specific taxonomy captures it directly as <strong>OWASP CICD-SEC-1: Insufficient Flow Control Mechanisms</strong>.</p>
+          <ul>
+            <li>The <strong>SLSA</strong> supply-chain framework treats two-person review and protected branches as source-integrity requirements: without them you cannot honestly claim a change was reviewed before it entered the trusted branch. Branch protection is the enforcement point for that claim.</li>
+            <li>Attackers who phish or steal a maintainer's token routinely target repos with no required review, because a single compromised account can then push directly to <code>main</code> or to a release branch and ship malicious code with no second pair of eyes — the pattern behind numerous open-source package-hijack incidents.</li>
+            <li>Allowing force-push to a shared branch is regularly used to <em>hide</em> a malicious change: push it, let a build consume it, then rewrite history so the diff no longer appears — which is exactly why blocking force-push preserves the forensic trail.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>A repo requires a pull request and one approving review. Why might that still let a single person merge unreviewed code?</summary>
+            <div class="answer">Several ways. If the author can approve their own PR, one review is met by the author. If a second account they control (or a colluding one) approves, the count is met without independent review. And without <code>require_last_push_approval</code> / dismiss-stale-reviews, they can get an approval on a benign commit, then push a malicious commit that inherits the old approval. Real review means: not the author, re-triggered on new pushes, and ideally scoped by CODEOWNERS.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your ruleset lists a required status check called <code>ci/test</code>, but PRs merge even when tests fail. What happened?</summary>
+            <div class="answer">The required context name no longer matches any job that reports a status. If the workflow job was renamed (say to <code>test</code>), GitHub waits for a <code>ci/test</code> status that never arrives — and because it never reports failure either, the requirement can be satisfied as "not applicable" or simply never blocks. Required-check names are brittle strings; verify each one maps to a live job, and prefer the strict up-to-date policy.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why does blocking force-push matter for security, not just tidiness?</summary>
+            <div class="answer">Force-push rewrites the branch pointer to a different history. On a shared branch that means reviewed, merged commits can be silently replaced or erased, destroying the audit trail that lets you prove what shipped and when. Blocking force-push (and deletion) and requiring linear history keeps the merged history append-only and forensically trustworthy.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every branch that ships or is trusted (default, <code>release/*</code>, <code>tags</code>) is matched by an active ruleset — no gaps.</span></li>
+            <li><span>A pull request is required with <code>required_approving_review_count &ge; 1</code>; self-approval is not possible.</span></li>
+            <li><span><code>require_last_push_approval</code> and dismiss-stale-reviews are on, so approvals cannot be inherited by later commits.</span></li>
+            <li><span>Required status checks list the real test, lint, and security-scan job names, with the strict up-to-date policy enabled.</span></li>
+            <li><span>Force-push and branch deletion are blocked; linear history is required.</span></li>
+            <li><span>Rules apply to admins (<code>enforce_admins</code>); the ruleset bypass list is empty or scoped and logged.</span></li>
+            <li><span>Code-owner review is required for sensitive paths, layered with CODEOWNERS and commit signing.</span></li>
+            <li><span>Enforcement is <code>active</code>, not <code>evaluate</code> or <code>disabled</code>, and drift is asserted in CI or by an org-level ruleset.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>"Merged to <code>main</code>" only means <em>reviewed and tested</em> if a ruleset enforces it — the default is an open gate.</li>
+            <li>The three failure modes are <strong>missing</strong> (no rule matches the branch), <strong>hollow</strong> (zero reviews, empty checks), and <strong>bypassable</strong> (admins exempt, force-push allowed, self-approval).</li>
+            <li>Read the <em>effective</em> policy from the API, not just the IaC — settings drift.</li>
+            <li>Block force-push and deletion to keep merged history append-only and auditable.</li>
+            <li>Branch protection is the enforcement point; layer it with CODEOWNERS, signing, and least-privilege access.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/862.html" target="_blank" rel="noopener">CWE-862</a> · <a href="https://cwe.mitre.org/data/definitions/732.html" target="_blank" rel="noopener">CWE-732</a> · <a href="https://owasp.org/www-project-top-10-ci-cd-security-risks/CICD-SEC-01-Insufficient-Flow-Control-Mechanisms" target="_blank" rel="noopener">OWASP CICD-SEC-1</a> · <a href="https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets" target="_blank" rel="noopener">GitHub: About rulesets</a> · <a href="https://slsa.dev/spec/v1.0/requirements" target="_blank" rel="noopener">SLSA source requirements</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

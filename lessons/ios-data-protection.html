@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Keychain, Data Protection &amp; ATS — Sentinel</title>
+  <meta name="description" content="iOS gives you strong storage and transport primitives; the bugs come from opting out of them." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23fb7185' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="ios-data-protection">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Keychain, Data Protection &amp; ATS</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>iOS ships with strong storage and transport primitives — and lets you turn each of them off.</strong> The Keychain encrypts secrets and binds them to the passcode; Data Protection encrypts files at rest; App Transport Security forces TLS. Almost every real iOS data-at-rest or data-in-transit finding is not a missing feature — it is a developer <em>opting out</em>: a too-permissive Keychain accessibility flag, a secret dropped in <code>UserDefaults</code>, or an <code>NSAllowsArbitraryLoads</code> that reopens the door to plaintext HTTP.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Start with the threat. An iOS device is a physical object that gets lost, stolen, seized, backed up, and jailbroken. The attacker you are defending against is someone holding the hardware, or someone on the network between the app and your server. iOS gives you three primitives aimed squarely at those two attackers.</p>
+
+          <p><strong>The Keychain</strong> is an OS-managed, encrypted store for small secrets — tokens, passwords, keys. You do not manage the encryption; you hand a secret to the Keychain and choose an <em>accessibility class</em> that decides <em>when</em> the item can be decrypted. That choice is the whole security decision. The classes form a spectrum:</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Accessibility constant</th><th>Decryptable when…</th><th>Leaves device via backup?</th></tr></thead>
+              <tbody>
+                <tr><td><code>WhenPasscodeSetThisDeviceOnly</code></td><td>Device unlocked, passcode set</td><td class="diff-intro">Never</td></tr>
+                <tr><td><code>WhenUnlockedThisDeviceOnly</code></td><td>Device unlocked</td><td class="diff-intro">Never</td></tr>
+                <tr><td><code>WhenUnlocked</code> (default)</td><td>Device unlocked</td><td class="diff-core">Yes</td></tr>
+                <tr><td><code>AfterFirstUnlock</code></td><td>Once unlocked after boot, then always</td><td class="diff-core">Yes</td></tr>
+                <tr><td><code>Always</code> (deprecated)</td><td>Always, even locked</td><td class="diff-advanced">Yes</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>The <code>...ThisDeviceOnly</code> variants keep the key out of iCloud/iTunes backups, so a stolen backup cannot leak the secret. <code>Always</code> means the item is readable while the phone is locked in an evidence bag — never use it.</p>
+
+          <p><strong>Data Protection</strong> is the same idea for files. Each file gets a protection class tied to per-file keys wrapped by the passcode. <code>NSFileProtectionComplete</code> means the file is unreadable whenever the device is locked. The default for most files is <code>CompleteUntilFirstUserAuthentication</code> — encrypted only until the first unlock after boot, then readable. Choosing <code>Complete</code> for sensitive files shrinks the window an attacker has.</p>
+
+          <p><strong>App Transport Security (ATS)</strong> is the transport primitive. By default iOS blocks plaintext HTTP and weak TLS from your app entirely. You have to go out of your way — an <code>Info.plist</code> exception — to send data in the clear. That "going out of your way" is exactly the trust-boundary crossing to hunt for.</p>
+          <div class="callout note">
+            <div class="callout-title">The bug is the opt-out</div>
+            The defaults are safe. Findings live in the code and plist entries that <em>weaken</em> them: a wide Keychain class, a secret written outside the Keychain, or an ATS exception. Review is a search for opt-outs. See <a href="trust-boundaries.html">Trust Boundaries</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>Three shapes cover most iOS storage/transport findings: the wrong Keychain accessibility, a secret stored outside protected storage, and an ATS exception. Train your eye on each.</p>
+
+          <h3>Keychain accessibility (Swift)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">TokenStore.swift</span><span class="lang">swift</span></div>
+              <pre><code>func save(_ token: Data) {
+    let query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrAccount as String: "authToken",
+        kSecValueData as String: token,
+        // readable while locked, and synced into backups
+        kSecAttrAccessible as String:
+            kSecAttrAccessibleAlways
+    ]
+    SecItemAdd(query as CFDictionary, nil)
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">TokenStore.swift</span><span class="lang">swift</span></div>
+              <pre><code>func save(_ token: Data) {
+    let query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrAccount as String: "authToken",
+        kSecValueData as String: token,
+        // only when unlocked, never leaves this device
+        kSecAttrAccessible as String:
+            kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+    ]
+    SecItemAdd(query as CFDictionary, nil)
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> grep for <code>kSecAttrAccessible</code> and read the constant. <code>...Always</code> (readable while locked) and any non-<code>ThisDeviceOnly</code> class for a real secret are the flags. Absence of the attribute entirely means the default <code>WhenUnlocked</code> — acceptable, but note it still syncs to backups.</div>
+
+          <h3>Secret stored outside protected storage (Swift)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">Session.swift</span><span class="lang">swift</span></div>
+              <pre><code>// UserDefaults is an unencrypted plist on disk
+UserDefaults.standard.set(jwt, forKey: "session_jwt")
+UserDefaults.standard.set(apiKey, forKey: "api_key")
+
+// or a plain file with no protection class set
+try data.write(to: url)   // default class only</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">Session.swift</span><span class="lang">swift</span></div>
+              <pre><code>// secrets go in the Keychain, not UserDefaults
+try keychain.set(jwt, key: "session_jwt")   // WhenUnlockedThisDeviceOnly
+
+// sensitive files: encrypt-at-rest until unlock
+try data.write(to: url, options: [.completeFileProtection])
+// == NSFileProtectionComplete</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> any secret-looking value passed to <code>UserDefaults.standard.set</code>, or to a plist/Core Data/SQLite store, or written with <code>Data.write</code> without <code>.completeFileProtection</code>. <code>UserDefaults</code> is a world-readable plist on a jailbroken or backed-up device — never a secret store. See <a href="secrets-exposure.html">Secrets Exposure</a>.</div>
+
+          <h3>App Transport Security exception (Info.plist)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">Info.plist</span><span class="lang">xml</span></div>
+              <pre><code>&lt;key&gt;NSAppTransportSecurity&lt;/key&gt;
+&lt;dict&gt;
+  &lt;!-- disables TLS enforcement app-wide --&gt;
+  &lt;key&gt;NSAllowsArbitraryLoads&lt;/key&gt;
+  &lt;true/&gt;
+&lt;/dict&gt;</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">Info.plist</span><span class="lang">xml</span></div>
+              <pre><code>&lt;!-- No NSAppTransportSecurity key at all: full ATS.
+     If one legacy host truly needs an exception,
+     scope it as narrowly as possible: --&gt;
+&lt;key&gt;NSAppTransportSecurity&lt;/key&gt;
+&lt;dict&gt;
+  &lt;key&gt;NSExceptionDomains&lt;/key&gt;
+  &lt;dict&gt;
+    &lt;key&gt;legacy.internal.example&lt;/key&gt;
+    &lt;dict&gt;
+      &lt;key&gt;NSExceptionMinimumTLSVersion&lt;/key&gt;
+      &lt;string&gt;TLSv1.2&lt;/string&gt;
+    &lt;/dict&gt;
+  &lt;/dict&gt;
+&lt;/dict&gt;</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>NSAllowsArbitraryLoads</code>, <code>NSAllowsArbitraryLoadsInWebContent</code>, or <code>NSExceptionAllowsInsecureHTTPLoads</code> set to <code>true</code>. App-wide arbitrary loads means any endpoint can be plaintext HTTP, defeating TLS entirely. Prefer no ATS key; if you must, scope exceptions per domain.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>This review is a two-front hunt: <strong>storage sinks</strong> (where secrets land) and <strong>plist opt-outs</strong> (where transport is weakened). Walk each secret from where it is received to where it is persisted.</p>
+
+          <h4>1. Inventory the sinks and opt-outs</h4>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># Keychain classes, non-Keychain secret sinks, and ATS/file-protection opt-outs
+rg -n "kSecAttrAccessible|SecItemAdd|UserDefaults\.standard\.set|NSAllowsArbitraryLoads|AllowsInsecureHTTPLoads|NSFileProtection|completeFileProtection" \
+   --type-add 'ios:*.{swift,m,mm,plist}' -tios</code></pre>
+          </div>
+          <p>Then read every hit. A <code>kSecAttrAccessibleAlways</code>, a secret in <code>UserDefaults</code>, or an <code>NSAllowsArbitraryLoads &lt;true/&gt;</code> is a finding on sight.</p>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Locked-readable Keychain class</td><td><code>kSecAttrAccessibleAlways</code></td><td class="diff-advanced">Fix — readable in evidence bag</td></tr>
+                <tr><td>Backup-synced class for a device secret</td><td><code>WhenUnlocked</code> for a device key</td><td class="diff-core">Prefer <code>...ThisDeviceOnly</code></td></tr>
+                <tr><td>Secret in unencrypted store</td><td><code>UserDefaults</code>, plist, plain file</td><td class="diff-advanced">Move to Keychain</td></tr>
+                <tr><td>App-wide ATS disable</td><td><code>NSAllowsArbitraryLoads=true</code></td><td class="diff-advanced">Remove; scope per domain</td></tr>
+                <tr><td>Default file protection on sensitive file</td><td><code>Data.write</code>, no options</td><td class="diff-core">Add <code>.completeFileProtection</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode it as a Semgrep rule</h4>
+          <p>Turn the worst tell into a rule that fires on every PR — a Keychain item that is readable while the device is locked:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">ios-keychain-accessible-always.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: ios-keychain-accessible-always
+    languages: [swift]
+    severity: ERROR
+    message: &gt;
+      Keychain item is decryptable while the device is locked and
+      may sync to backups. Use
+      kSecAttrAccessibleWhenUnlockedThisDeviceOnly.
+    pattern-either:
+      - pattern: kSecAttrAccessibleAlways
+      - pattern: kSecAttrAccessibleAlwaysThisDeviceOnly</code></pre>
+          </div>
+          <p>For a dynamic assessment, run the built app through <strong>MobSF</strong> (Mobile Security Framework): its static analyzer parses <code>Info.plist</code> and flags ATS exceptions, insecure Keychain accessibility, and secrets in <code>UserDefaults</code> automatically. Use it as a backstop, not a substitute for reading the diff.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Default the Keychain to <code>WhenUnlockedThisDeviceOnly</code>.</strong> It is unreadable while locked and never leaves the device in a backup. Step up to <code>WhenPasscodeSetThisDeviceOnly</code> (also requires the user to have a passcode) for the most sensitive items.</li>
+            <li><strong>Secrets belong only in the Keychain.</strong> Not <code>UserDefaults</code>, not a plist, not Core Data, not a hardcoded constant. Tokens, keys, and passwords go to the Keychain; everything else can live in normal storage.</li>
+            <li><strong>Set <code>.completeFileProtection</code> on sensitive files</strong> so they are encrypted whenever the device is locked, not just until first unlock.</li>
+            <li><strong>Leave ATS on.</strong> No <code>NSAppTransportSecurity</code> key is the strongest posture. If a legacy host forces an exception, scope it to that domain and keep a minimum TLS version. Weak transport crypto compounds weak storage — see <a href="weak-crypto.html">Weak Crypto</a>.</li>
+            <li><strong>Defense in depth:</strong> gate the most sensitive Keychain items behind biometrics with an access control (<code>SecAccessControl</code> + <code>.biometryCurrentSet</code>), and keep secrets out of process memory longer than needed. Pair this with hardened IPC so another app cannot pull data out sideways — see <a href="ios-ipc-hardening.html">iOS IPC Hardening</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"We encrypt it ourselves before UserDefaults" is not a fix</div>
+            Rolling your own encryption and stashing ciphertext in <code>UserDefaults</code> just relocates the problem: now you must store the key somewhere, and the only safe place for it was the Keychain all along. Base64, obfuscation, or a key compiled into the binary are trivially reversed on a jailbroken device. Use the Keychain — it binds the encryption to the passcode and the Secure Enclave, which application code cannot replicate.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>These findings map to two CWEs: <a href="https://cwe.mitre.org/data/definitions/312.html" target="_blank" rel="noopener">CWE-312: Cleartext Storage of Sensitive Information</a> (the <code>UserDefaults</code>/plist secret) and <a href="https://cwe.mitre.org/data/definitions/311.html" target="_blank" rel="noopener">CWE-311: Missing Encryption of Sensitive Data</a> (the disabled Data Protection or ATS). In the OWASP Mobile Top 10 they fall under <strong>M9: Insecure Data Storage</strong> and <strong>M5: Insecure Communication</strong>.</p>
+          <ul>
+            <li>Insecure local storage is one of the most consistently reported categories in mobile security assessments: pentest and app-audit surveys year after year find authentication tokens and PII sitting in <code>UserDefaults</code>, unprotected SQLite databases, and app <code>Documents</code> directories readable from an unencrypted backup — no exploit required, just file access.</li>
+            <li><code>NSAllowsArbitraryLoads</code> was widely abused after Apple made full ATS the default in iOS 9: many apps flipped it on globally rather than fix individual endpoints, re-enabling plaintext HTTP and turning any coffee-shop Wi-Fi attacker into a man-in-the-middle. Apple began requiring justification for app-wide exceptions in App Store review precisely because of this pattern.</li>
+            <li>The class of bug is verifiable without any zero-day: attach a jailbroken device or restore an unencrypted backup, and cleartext secrets are simply <em>there</em>. That low bar is why storage hygiene is a staple of every mobile review.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why is <code>kSecAttrAccessibleWhenUnlockedThisDeviceOnly</code> preferred over the default <code>WhenUnlocked</code> for an auth token?</summary>
+            <div class="answer">Both require the device to be unlocked to decrypt. The difference is the <code>ThisDeviceOnly</code> suffix: it prevents the item from being included in iCloud/iTunes backups. Without it, a copy of the secret rides along in every backup, so an attacker who obtains a backup (or restores it onto another device) can recover the token without ever touching the original phone.</div>
+          </details>
+          <details class="quiz">
+            <summary>A reviewer sees a JWT stored via <code>UserDefaults.standard.set</code>. The developer says it is fine because the app is only distributed internally. Is it?</summary>
+            <div class="answer">No. <code>UserDefaults</code> is an unencrypted plist file on disk. On a jailbroken device, in an unencrypted backup, or via forensic extraction, that file is plain text regardless of distribution channel. Internal distribution does not change who can end up holding the hardware. Secrets go in the Keychain, full stop.</div>
+          </details>
+          <details class="quiz">
+            <summary>An app sets <code>NSAllowsArbitraryLoads</code> to <code>true</code> "so the debug server over HTTP works." What is wrong with shipping that?</summary>
+            <div class="answer">The flag is app-wide and applies in production, not just against the debug host. It disables ATS for every connection, so any endpoint can silently fall back to plaintext HTTP or weak TLS, exposing the app to network interception. The fix is to remove the global flag and, if truly needed, add a narrowly scoped <code>NSExceptionDomains</code> entry for the one host — ideally only in a debug build configuration.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every <code>kSecAttrAccessible</code> value has been read; none is <code>...Always</code>, and device secrets use a <code>...ThisDeviceOnly</code> class.</span></li>
+            <li><span>No secret (token, key, password, PII) is written to <code>UserDefaults</code>, a plist, Core Data, or a plain file.</span></li>
+            <li><span>Sensitive files are written with <code>.completeFileProtection</code> (<code>NSFileProtectionComplete</code>), not the default class.</span></li>
+            <li><span>No <code>NSAllowsArbitraryLoads</code> / <code>...InWebContent</code> / <code>NSExceptionAllowsInsecureHTTPLoads</code> is set to <code>true</code> app-wide.</span></li>
+            <li><span>Any ATS exception is scoped to a single domain with a minimum TLS version, and justified.</span></li>
+            <li><span>No encryption key, API key, or secret is hardcoded in source or the binary as a fallback.</span></li>
+            <li><span>The most sensitive Keychain items are gated behind biometric/passcode access control (<code>SecAccessControl</code>).</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>iOS defaults are safe; findings are <strong>opt-outs</strong> — a wide Keychain class, a secret outside the Keychain, or an ATS exception.</li>
+            <li>The Keychain accessibility constant is the whole storage decision: default to <strong><code>WhenUnlockedThisDeviceOnly</code></strong> and never <code>Always</code>.</li>
+            <li><strong>Secrets belong only in the Keychain</strong> — <code>UserDefaults</code> and plists are cleartext on a lost or jailbroken device (CWE-312).</li>
+            <li>Leave <strong>App Transport Security</strong> on; scope any exception to one domain rather than disabling it app-wide (CWE-311).</li>
+            <li>Review is a grep for <code>kSecAttrAccessible</code>, <code>UserDefaults...set</code>, and <code>NSAllowsArbitraryLoads</code>; back it up with MobSF.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/312.html" target="_blank" rel="noopener">CWE-312</a> · <a href="https://cwe.mitre.org/data/definitions/311.html" target="_blank" rel="noopener">CWE-311</a> · <a href="https://owasp.org/www-project-mobile-top-10/" target="_blank" rel="noopener">OWASP Mobile Top 10</a> · <a href="https://mas.owasp.org/MASTG/" target="_blank" rel="noopener">OWASP MASTG</a> · <a href="https://developer.apple.com/documentation/security/keychain_services" target="_blank" rel="noopener">Apple Keychain Services</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

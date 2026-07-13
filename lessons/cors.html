@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CORS Misconfiguration — Sentinel</title>
+  <meta name="description" content="How cross-origin resource sharing pokes a hole in the same-origin policy, how origin reflection and credential leaks happen, and how to configure CORS to deny by default." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f2545b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="cors">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>CORS Misconfiguration</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>CORS is a deliberate hole in the browser's most important security rule.</strong> The same-origin policy stops a page on <code>evil.com</code> from reading responses that belong to <code>bank.com</code>. Cross-Origin Resource Sharing lets a server <em>opt out</em> of that rule for chosen origins — and when the opt-out is too generous, an attacker's page can read a logged-in victim's private data. The bug is not in the browser. It is in one or two response headers your server sends.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>An <strong>origin</strong> is the triple <em>scheme + host + port</em> — <code>https://app.example.com</code>. The <strong>same-origin policy</strong> (SOP) is the browser rule that a document from one origin may <em>send</em> a request to another origin, but may not <em>read the response</em> unless that other origin allows it. This is why a malicious page can't just <code>fetch("https://bank.com/account")</code> and scrape your balance: the request may go out (possibly with your cookies), but the browser hides the response from the calling script.</p>
+          <p>CORS is the negotiated exception. When a page makes a cross-origin request, the browser attaches an <code>Origin</code> header naming the caller. The server answers with <code>Access-Control-Allow-Origin</code> (ACAO). If ACAO names the caller's origin (or is the wildcard <code>*</code>), the browser reveals the response to the script. If not, the script gets an opaque error.</p>
+          <div class="code" data-lang="http">
+            <div class="code-bar"><span class="lang">http</span></div>
+            <pre><code>GET /api/me HTTP/1.1
+Host: api.example.com
+Origin: https://app.example.com
+Cookie: session=…
+
+HTTP/1.1 200 OK
+Access-Control-Allow-Origin: https://app.example.com
+Access-Control-Allow-Credentials: true
+Content-Type: application/json
+
+{"email":"alice@example.com","apiKey":"sk_live_…"}</code></pre>
+          </div>
+          <p>Two headers do the real work. <code>Access-Control-Allow-Origin</code> says <em>who</em> may read the body. <code>Access-Control-Allow-Credentials: true</code> says the request may carry <em>cookies</em> (or HTTP auth) and the response may still be read — this is the switch that turns a data-sharing convenience into an authenticated-data leak.</p>
+          <div class="callout note">
+            <div class="callout-title">CORS relaxes reads; it is not a request firewall</div>
+            A common misconception: CORS "blocks" the attacker's request. It does not. The request often reaches your server and executes. CORS only governs whether the <em>calling script</em> is allowed to <em>read the response</em>. If you rely on CORS to stop state-changing actions, you have confused it with <a href="csrf.html">CSRF</a> defense — a different lesson.
+          </div>
+          <p>Now the trust boundary. The dangerous combination is a server that (a) echoes whatever <code>Origin</code> it receives back into ACAO and (b) also sends <code>Allow-Credentials: true</code>. An attacker hosts a page on <code>evil.com</code>. When a logged-in victim visits it, the page runs <code>fetch("https://api.example.com/me", {credentials:"include"})</code>. The victim's cookies ride along, the server reflects <code>Origin: https://evil.com</code> straight into ACAO, and the browser — seeing its own origin approved — hands the private JSON to the attacker's script. The victim never clicks anything.</p>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>Almost every real CORS bug is one of three shapes: reflecting the origin unconditionally, using the wildcard where credentials flow, or a sloppy allow-list check. Train your eye on the shape of the origin decision.</p>
+
+          <h3>Node / Express — reflecting the Origin header</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">cors.js</span><span class="lang">javascript</span></div>
+              <pre><code>app.use((req, res, next) =&gt; {
+  // echo back whatever origin asked — "it just works"
+  res.set("Access-Control-Allow-Origin", req.headers.origin);
+  res.set("Access-Control-Allow-Credentials", "true");
+  next();
+});</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">cors.js</span><span class="lang">javascript</span></div>
+              <pre><code>const ALLOW = new Set([
+  "https://app.example.com",
+  "https://admin.example.com",
+]);
+app.use((req, res, next) =&gt; {
+  const origin = req.headers.origin;
+  if (ALLOW.has(origin)) {
+    res.set("Access-Control-Allow-Origin", origin);
+    res.set("Access-Control-Allow-Credentials", "true");
+    res.set("Vary", "Origin");   // caches must key on Origin
+  }
+  next();
+});</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>req.headers.origin</code> (or <code>request.headers["origin"]</code>) written straight into <code>Access-Control-Allow-Origin</code> with no membership check. Reflection + <code>Allow-Credentials: true</code> is the canonical exploitable pair. The fix compares the origin against a fixed allow-list and only then reflects it, adding <code>Vary: Origin</code> so a shared cache can't serve one origin's ACAO to another.</div>
+
+          <h3>Python / Flask — wildcard with credentials</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">app.py</span><span class="lang">python</span></div>
+              <pre><code>@app.after_request
+def cors(resp):
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    # some frameworks let this through anyway; some proxies inject it
+    resp.headers["Access-Control-Allow-Credentials"] = "true"
+    return resp</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">app.py</span><span class="lang">python</span></div>
+              <pre><code>from flask_cors import CORS
+# explicit origins; credentials only for those origins
+CORS(app,
+     resources={r"/api/*": {"origins": [
+        "https://app.example.com"]}},
+     supports_credentials=True)</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> the literal string <code>"*"</code> in ACAO <em>alongside</em> <code>Allow-Credentials: true</code>. The spec forbids browsers from honoring that pair, so it fails silently — developers then "fix" it by reflecting the origin, which is worse. If an endpoint truly must be public, use <code>*</code> <em>and</em> never send credentials; the moment cookies matter, you need an explicit allow-list.</div>
+
+          <h3>Weak allow-list check — substring / suffix matching</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">check.js</span><span class="lang">javascript</span></div>
+              <pre><code>function allowed(origin) {
+  // "must contain our domain" — feels safe, isn't
+  return origin.endsWith("example.com") ||
+         origin.includes("example.com");
+}</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">check.js</span><span class="lang">javascript</span></div>
+              <pre><code>const ALLOW = new Set([
+  "https://app.example.com",
+  "https://admin.example.com",
+]);
+function allowed(origin) {
+  return ALLOW.has(origin);   // exact, full-origin match
+}</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>endsWith</code>, <code>includes</code>, <code>startsWith</code>, or a regex without anchors used on the Origin. <code>endsWith("example.com")</code> matches <code>https://evil-example.com</code> and <code>https://example.com.evil.com</code>; <code>includes</code> matches <code>https://example.com.attacker.net</code>. Match the <em>whole</em> origin string against a fixed set. Also treat the literal string <code>"null"</code> as untrusted — sandboxed iframes and some redirects send <code>Origin: null</code>, and allow-listing it hands access to any attacker who can produce a null origin.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>CORS review is a small, high-value hunt: the decision lives in a handful of places — a middleware, a reverse-proxy config, or a cloud/API-gateway setting. Find every place ACAO is set, then ask one question: <em>where does the allowed origin come from, and can the attacker control it?</em> See <a href="trust-boundaries.html">Trust Boundaries</a>.</p>
+
+          <h4>1. Inventory the sinks</h4>
+          <p>Grep for the headers and the common library entry points across code <em>and</em> infra config:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code>rg -n -i "access-control-allow-origin|allow_credentials|allowcredentials|\bcors\b|add_middleware\(CORS|flask_cors|@CrossOrigin" \
+  --type-add 'src:*.{js,ts,py,java,go,rb,php,yml,yaml,conf,tf}' -tsrc</code></pre>
+          </div>
+          <p>Include <code>nginx.conf</code>, <code>*.tf</code> (API Gateway / ALB), and Kubernetes ingress annotations — CORS is frequently set at the edge, not in app code, so a source-only search misses it.</p>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Reflect origin + credentials</td><td>ACAO = <code>req.headers.origin</code>, <code>Allow-Credentials: true</code></td><td class="diff-advanced">Exploitable — reads authed data</td></tr>
+                <tr><td>Wildcard + credentials</td><td>ACAO <code>*</code> with <code>Allow-Credentials: true</code></td><td class="diff-core">Broken; browser ignores it → gets "fixed" wrong</td></tr>
+                <tr><td>Substring/suffix match</td><td><code>origin.endsWith("example.com")</code></td><td class="diff-advanced">Bypassable — attacker registers a lookalike</td></tr>
+                <tr><td><code>Origin: null</code> allowed</td><td>allow-list contains <code>"null"</code></td><td class="diff-advanced">Any sandboxed iframe qualifies</td></tr>
+                <tr><td>Exact allow-list, no credentials on public route</td><td><code>ALLOW.has(origin)</code>; <code>*</code> only where anonymous</td><td class="diff-intro">Safe</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the pattern as a Semgrep rule</h4>
+          <p>Turn the primary tell — reflecting the request origin into ACAO — into a rule that fires on every PR:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">cors-reflect.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: cors-origin-reflection
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: &gt;
+      Access-Control-Allow-Origin is set from the request Origin
+      header. Reflecting the origin (especially with credentials)
+      lets any site read authenticated responses. Use an allow-list.
+    patterns:
+      - pattern-either:
+          - pattern: $RES.set("Access-Control-Allow-Origin", $REQ.headers.origin)
+          - pattern: $RES.setHeader("Access-Control-Allow-Origin", $REQ.headers.origin)
+          - pattern: $RES.header("Access-Control-Allow-Origin", $REQ.headers.origin)</code></pre>
+          </div>
+          <p>The fastest confirmation is dynamic: send a request with <code>Origin: https://evil.com</code> and inspect the response. <code>curl -s -I -H "Origin: https://evil.com" https://api.example.com/me</code> — if the reply echoes <code>Access-Control-Allow-Origin: https://evil.com</code> and <code>Allow-Credentials: true</code>, it is confirmed. See <a href="semgrep.html">Writing Semgrep Rules</a> to extend the static rule.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Deny by default; allow an explicit list.</strong> Keep a fixed set of trusted origins. Compare the incoming <code>Origin</code> for <em>exact, whole-string</em> equality against that set. If it matches, reflect that one origin; if not, send no CORS headers at all (the browser then blocks the read).</li>
+            <li><strong>Never pair the wildcard with credentials.</strong> Reserve <code>Access-Control-Allow-Origin: *</code> for genuinely public, unauthenticated data, and in that case never send <code>Allow-Credentials: true</code>. If a response needs cookies, it needs a named origin.</li>
+            <li><strong>Add <code>Vary: Origin</code>.</strong> Because ACAO now depends on the request's Origin, any shared cache (CDN, proxy) must key on it — otherwise one origin's approval can be served to another. This is a real cache-poisoning vector, not a nicety.</li>
+            <li><strong>Scope narrowly.</strong> Constrain <code>Access-Control-Allow-Methods</code> and <code>Allow-Headers</code> to what the API actually uses. Enable CORS per-route, not globally, so an internal admin endpoint never accidentally opts in.</li>
+            <li><strong>Defense in depth.</strong> CORS decides who reads a response; it does not authenticate or authorize. Keep real <a href="access-control.html">access control</a> on every endpoint and <a href="csrf.html">CSRF</a> protection on every state-changing one. A tight CORS policy is not a substitute for either. See <a href="api-top-10.html">API Security</a>.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">The "just make it work" fixes that reopen the hole</div>
+            Under deadline pressure three broken fixes recur: (1) reflecting <code>req.headers.origin</code> so "any front-end works" — this is the vulnerability itself; (2) a regex like <code>/example\.com/</code> without anchors, which matches <code>evil-example.com.attacker.net</code>; and (3) allow-listing <code>Origin: null</code> to make local files or sandboxed iframes work, which any attacker can send from a sandboxed frame. All three trade a real security boundary for convenience. Anchor and exact-match every origin.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Misconfigured CORS is catalogued as <a href="https://cwe.mitre.org/data/definitions/942.html" target="_blank" rel="noopener">CWE-942: Permissive Cross-domain Policy with Untrusted Domains</a>, and the underlying trust failure is <a href="https://cwe.mitre.org/data/definitions/346.html" target="_blank" rel="noopener">CWE-346: Origin Validation Error</a>. It maps to OWASP <strong>A05:2021 – Security Misconfiguration</strong>, the category that captures insecure default and hand-rolled settings.</p>
+          <ul>
+            <li>The dangerous pattern is <em>structural</em>, not exotic: convenience CORS middleware and copy-pasted "allow all origins" snippets are extremely common in APIs, and origin-reflection with credentials is one of the most frequently reported bugs on bug-bounty platforms because it is easy to test and often high-impact.</li>
+            <li>Impact scales with what the endpoint returns. When the leaked response contains session identifiers, API keys, CSRF tokens, or PII, a single reflected origin can chain into full account takeover — the CORS bug is the read primitive that unlocks the rest.</li>
+            <li>Because CORS is often set at a proxy or API gateway, the app team and the platform team each assume the other owns it. That ownership gap is where over-permissive policies survive review. Check the edge config, not just the code.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>An API sends <code>Access-Control-Allow-Origin: *</code> and returns only public, unauthenticated data. Is that a vulnerability?</summary>
+            <div class="answer">Not by itself. The wildcard is fine for genuinely public data <em>as long as</em> no credentials are involved and the response contains nothing sensitive. The danger appears when <code>*</code> (or a reflected origin) is combined with <code>Allow-Credentials: true</code> or the endpoint returns per-user data. Check what the endpoint actually exposes before calling it safe.</div>
+          </details>
+          <details class="quiz">
+            <summary>A reviewer says "our CORS policy blocks the attacker's request, so we don't need CSRF tokens on this POST." What's wrong?</summary>
+            <div class="answer">CORS does not block the request from being <em>sent</em> or <em>executed</em> — it only controls whether the calling script may <em>read the response</em>. A state-changing POST can still fire cross-origin (simple requests skip the preflight entirely) and mutate data even if the attacker never sees the reply. State-changing endpoints need their own <a href="csrf.html">CSRF</a> defense; CORS is not a substitute.</div>
+          </details>
+          <details class="quiz">
+            <summary>The allow check is <code>origin.endsWith(".example.com")</code>. Why is it unsafe, and how do you fix it?</summary>
+            <div class="answer">Suffix matching trusts any host that ends with those characters. An attacker can register <code>example.com.evil.com</code> or, depending on the exact check, a lookalike, and pass. It also ignores scheme and port. Replace it with exact, whole-origin membership in a fixed set (e.g. <code>ALLOW.has("https://app.example.com")</code>). If you must match subdomains, parse the URL and compare the host against an anchored pattern — never a bare <code>endsWith</code>/<code>includes</code>.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every place that sets <code>Access-Control-Allow-Origin</code> is inventoried — app code <em>and</em> proxy/gateway/ingress config.</span></li>
+            <li><span>No endpoint reflects <code>req.headers.origin</code> into ACAO without an exact allow-list check first.</span></li>
+            <li><span>The wildcard <code>*</code> is never paired with <code>Access-Control-Allow-Credentials: true</code>, and is used only for anonymous, non-sensitive data.</span></li>
+            <li><span>Origin checks use exact, whole-string matching — no <code>endsWith</code>, <code>includes</code>, <code>startsWith</code>, or unanchored regex.</span></li>
+            <li><span>The literal <code>Origin: null</code> is not on any allow-list.</span></li>
+            <li><span><code>Vary: Origin</code> is sent wherever ACAO depends on the request origin, so shared caches can't cross-serve it.</span></li>
+            <li><span><code>Allow-Methods</code> and <code>Allow-Headers</code> are scoped to what the API uses, and CORS is enabled per-route rather than globally.</span></li>
+            <li><span>Access control and CSRF protection are enforced independently — CORS is not relied on for either.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>The same-origin policy hides cross-origin responses; CORS is a server's explicit, per-origin opt-out — and the whole vulnerability lives in one or two response headers.</li>
+            <li>The exploitable pattern is <strong>reflecting the request Origin (or <code>*</code>) together with <code>Allow-Credentials: true</code></strong>, which lets any attacker page read a logged-in victim's private data.</li>
+            <li>Match origins <strong>exactly and whole-string</strong> against a fixed allow-list; treat <code>endsWith</code>, <code>includes</code>, and <code>Origin: null</code> as red flags.</li>
+            <li>CORS governs <em>reading responses</em>, not <em>authorizing requests</em> — keep <a href="access-control.html">access control</a> and <a href="csrf.html">CSRF</a> defenses in place regardless.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/942.html" target="_blank" rel="noopener">CWE-942</a> · <a href="https://cwe.mitre.org/data/definitions/346.html" target="_blank" rel="noopener">CWE-346</a> · <a href="https://owasp.org/Top10/A05_2021-Security_Misconfiguration/" target="_blank" rel="noopener">OWASP A05:2021</a> · <a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/CORS" target="_blank" rel="noopener">MDN: Cross-Origin Resource Sharing</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

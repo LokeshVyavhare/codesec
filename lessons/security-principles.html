@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Defense in Depth, Least Privilege &amp; Secure Defaults — Sentinel</title>
+  <meta name="description" content="The design principles that separate resilient code from code that fails open — and how to spot their absence in review." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%235b9dff' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="security-principles">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Defense in Depth, Least Privilege &amp; Secure Defaults</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Most breaches are not clever — they are the collapse of a single control that everything else quietly depended on.</strong> A handful of old design principles predict which code survives a mistake and which one fails wide open. This lesson teaches three of them — <em>defense in depth</em>, <em>least privilege</em>, and <em>fail-safe defaults</em> — as things you can literally see missing in a diff. Learn to ask of every control: is this a real boundary, or a suggestion?</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Security controls fail. A validator has a bug, a token leaks, a config is wrong, a dependency has a hole. The question is not "will a control fail" but "what happens when it does." Good design assumes failure and arranges the pieces so that one failure is contained. These principles are just concrete ways to arrange for that.</p>
+
+          <h3>Fail-safe defaults</h3>
+          <p>When code cannot decide, which way does it fall? A <strong>fail-safe</strong> (or fail-<em>closed</em>) default denies. A <strong>fail-open</strong> default allows. The difference is one line, and it is the difference between an outage and a breach.</p>
+          <div class="code" data-lang="python">
+            <div class="code-bar"><span class="lang">python</span></div>
+            <pre><code>def can_access(user, doc):
+    try:
+        return check_permission(user, doc)   # network call to authz service
+    except Exception:
+        return True    # &lt;-- service down? let everyone in. FAIL-OPEN.</code></pre>
+          </div>
+          <p>The <code>except</code> block is meant to be defensive. It is the opposite. When the permission service hiccups, every request is granted. The correct default returns <code>False</code>: deny on doubt, and let the request fail loudly rather than leak silently.</p>
+
+          <h3>Least privilege</h3>
+          <p>Every component — a process, a token, a database account, a CI job — should hold the <em>minimum</em> authority needed to do its job, and no more. The reason is blast radius. When (not if) that component is compromised, the attacker inherits exactly its privileges. A web app that connects to Postgres as a superuser hands an attacker the whole database on the first SQL injection. The same app connecting as a role that can only <code>SELECT</code>/<code>INSERT</code> on three tables hands them far less. See <a href="access-control.html">Access Control</a>.</p>
+
+          <h3>Defense in depth</h3>
+          <p>Never let one control be the only thing between an attacker and the asset. Layer independent controls so that defeating one still leaves another. Input validation <em>and</em> parameterized queries. Authentication <em>and</em> per-object authorization. Network segmentation <em>and</em> application authz. The layers must be <strong>independent</strong> — two checks that share the same buggy helper are one control wearing two hats.</p>
+
+          <div class="callout note">
+            <div class="callout-title">A control is only a boundary if the attacker must cross it</div>
+            The sharpest question in review: <em>can this check be skipped?</em> A permission check in the browser is not a boundary — the attacker owns the browser. A check in the API gateway that the service also enforces is a boundary. This is <strong>complete mediation</strong>: every access to a protected resource goes through the check, with no path around it. Think like the attacker looking for the unguarded door — see <a href="attacker-mindset.html">The Attacker Mindset</a>.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>These principles are visible in code. The tells are small — a default value, a role name, a missing second check. Train your eye on the shape.</p>
+
+          <h3>Fail-safe defaults (Python)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">authz.py</span><span class="lang">python</span></div>
+              <pre><code>def is_admin(user):
+    role = user.get("role")
+    if role == "guest":
+        return False
+    return True        # unknown/missing role -&gt; admin</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">authz.py</span><span class="lang">python</span></div>
+              <pre><code>def is_admin(user):
+    # allow-list: only explicit admins pass; everything
+    # else — unknown, missing, malformed — is denied.
+    return user.get("role") == "admin"</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a decision that <code>return True</code> / <code>allow</code> on the <em>fallthrough</em> path, or a blocklist (<code>if role == "guest"</code>) instead of an allow-list. Grep for the shape "deny the known-bad, permit the rest." Flip it: permit the known-good, deny the rest.</div>
+
+          <h3>Least privilege (YAML — cloud &amp; CI)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">deploy.yml</span><span class="lang">yaml</span></div>
+              <pre><code>permissions: write-all     # every scope, every job
+
+policy:
+  Effect: Allow
+  Action: "*"              # any API call
+  Resource: "*"            # on any resource</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">deploy.yml</span><span class="lang">yaml</span></div>
+              <pre><code>permissions:
+  contents: read           # only what this job needs
+  id-token: write
+
+policy:
+  Effect: Allow
+  Action: ["s3:PutObject"]
+  Resource: "arn:aws:s3:::build-artifacts/*"</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> wildcards where a scope belongs — <code>*</code>, <code>write-all</code>, <code>Action: "*"</code>, <code>Resource: "*"</code>, <code>0.0.0.0/0</code>, a DB URL with a superuser account, a container running as root (<code>USER root</code> or no <code>USER</code> line). Each is a component holding more authority than its job requires.</div>
+
+          <h3>Defense in depth &amp; complete mediation (JavaScript)</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">invoices.js</span><span class="lang">javascript</span></div>
+              <pre><code>// UI hides the button for non-owners, so the
+// server "knows" only owners get here.
+app.get("/invoice/:id", auth, (req, res) =&gt; {
+  const inv = db.getInvoice(req.params.id);
+  res.json(inv);          // no owner check on the server
+});</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">invoices.js</span><span class="lang">javascript</span></div>
+              <pre><code>app.get("/invoice/:id", auth, (req, res) =&gt; {
+  const inv = db.getInvoice(req.params.id);
+  if (!inv || inv.ownerId !== req.user.id) {
+    return res.sendStatus(404);   // authorize every access
+  }
+  res.json(inv);
+});</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a control that lives only on the client (a hidden button, a disabled field, a client-side role check) with no matching server enforcement. The browser is attacker-controlled; a UI restriction is not a boundary. Every server handler that returns an object must re-check that <em>this</em> user may see <em>this</em> object.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Unlike injection, these bugs have no single sink. You hunt for the <em>shapes of over-trust</em>: wildcard grants, fail-open fallbacks, and controls that exist in only one place. Start with an inventory.</p>
+
+          <h4>1. Inventory the over-privilege and fail-open shapes</h4>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># wildcard grants + fail-open defaults + root containers
+rg -n "write-all|Action:\s*[\"']\*|Resource:\s*[\"']\*|0\.0\.0\.0/0|GRANT ALL|USER root" \
+   --type-add 'infra:*.{yml,yaml,tf,json,Dockerfile}' -tinfra
+
+# fail-open: returning true/allow from a catch/except/default branch
+rg -n "except[^\n]*:\s*$" -A3 --type py | rg -n "return True|allow"</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Fail-open fallthrough</td><td><code>except: return True</code>, <code>default: allow</code></td><td class="diff-advanced">Almost always a bug</td></tr>
+                <tr><td>Blocklist instead of allow-list</td><td><code>if x == "guest": deny; else allow</code></td><td class="diff-core">Flip to allow-list</td></tr>
+                <tr><td>Wildcard privilege</td><td><code>Action: "*"</code>, superuser DB role</td><td class="diff-core">Scope it down</td></tr>
+                <tr><td>Client-only control</td><td>hidden button, disabled field, no server check</td><td class="diff-advanced">Not a boundary</td></tr>
+                <tr><td>Single point of mediation</td><td>one middleware some routes bypass</td><td class="diff-core">Verify no path around it</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode a rule (Semgrep)</h4>
+          <p>Fail-open defaults are a repeatable, machine-findable shape. This rule flags a bare <code>except</code> that returns a truthy allow:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">fail-open.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: fail-open-on-authz-error
+    languages: [python]
+    severity: ERROR
+    message: &gt;
+      Access decision returns True/allow from an exception
+      handler. Fail closed: deny when a control errors.
+    patterns:
+      - pattern: |
+          try:
+            ...
+          except ...:
+            return True</code></pre>
+          </div>
+          <p>Pair static rules with a cloud-config scanner (Checkov, tfsec, or <code>kube-score</code>) for the IAM and container-privilege shapes, which live in YAML/HCL rather than code. See <a href="access-control.html">Access Control</a> for the authorization side.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Default to deny.</strong> Every decision function returns the <em>safe</em> value on the unknown, error, and fallthrough paths. Use allow-lists (permit known-good), never blocklists (deny known-bad) — you can enumerate what is allowed; you cannot enumerate every attack.</li>
+            <li><strong>Right-size every privilege.</strong> Give each process, token, and account exactly the scopes it uses. Start from zero and add. A least-privilege database role turns a SQL injection from "game over" into "limited damage."</li>
+            <li><strong>Layer independent controls.</strong> Validate input <em>and</em> parameterize the query. Check auth at the gateway <em>and</em> in the service. Ensure the layers do not share the same helper, or a single bug removes all of them at once.</li>
+            <li><strong>Mediate completely.</strong> Route every protected access through one enforcement point the attacker cannot skip — and confirm no handler reaches the resource around it.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"Defense in depth" is not an excuse for a weak layer</div>
+            A tempting broken fix: leave a known-weak check in place because "there's another layer behind it." Depth means <em>independent, individually adequate</em> controls — not one real control propping up a broken one. If a layer would be unacceptable as the only defense, fix it; do not count it. Likewise, adding a WAF in front of an injectable query is defense in depth <em>after</em> you parameterize, never instead of it.
+          </div>
+          <div class="callout tip">
+            <div class="callout-title">Secure by default</div>
+            The best default is the one a hurried developer gets for free. Ship the framework, library, or endpoint <em>closed</em> — auth required, TLS on, verbose errors off, permissions minimal — so that safety is the path of least resistance and opening things up is a deliberate, visible act.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>These principles map to <a href="https://cwe.mitre.org/data/definitions/272.html" target="_blank" rel="noopener">CWE-272: Least Privilege Violation</a> and <a href="https://cwe.mitre.org/data/definitions/1188.html" target="_blank" rel="noopener">CWE-1188: Insecure Default Initialization of Resource</a>, and sit under OWASP's <strong>A04:2021 – Insecure Design</strong> — the category added precisely because many breaches trace to a missing principle rather than a single coding slip.</p>
+          <ul>
+            <li>The 2019 <strong>Capital One</strong> breach is a textbook least-privilege and blast-radius story: a server-side request forgery reached cloud metadata, and the credentials it recovered were over-privileged enough to list and read a large number of S3 buckets. A tightly-scoped role would have sharply limited what one compromised component could reach.</li>
+            <li><strong>Fail-open authentication</strong> is a recurring class: systems that treat an error from the auth backend as "allow" have shipped in VPNs, SSO libraries, and API gateways. The pattern is always the same — an exception path that grants instead of denies.</li>
+            <li><strong>Insecure defaults</strong> remain one of the most common root causes at scale: publicly-readable cloud storage, admin consoles bound to <code>0.0.0.0</code> with default credentials, and databases exposed to the internet out of the box. The vulnerability is the default, not any single user's mistake.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>A permission service throws an exception and the calling code returns <code>True</code> so the site "stays up." What principle is violated, and what should it do?</summary>
+            <div class="answer">Fail-safe defaults. Returning <code>True</code> on error is fail-<em>open</em>: a backend hiccup silently grants everyone access. It should fail <em>closed</em> — return <code>False</code>/deny and surface the error. Availability is not worth a total authorization bypass, and a loud failure gets fixed while a silent grant gets exploited.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your web app runs correctly and connects to Postgres as a superuser. Nothing is broken. Is there a problem?</summary>
+            <div class="answer">Yes — a least-privilege violation (CWE-272). It works, but the blast radius is maximal: the first injection, deserialization bug, or SSRF that reaches the DB now controls everything, including dropping tables and reading other schemas. Give the app a role scoped to exactly the tables and operations it uses. The principle limits damage from <em>other</em> bugs, so its absence is invisible until one lands.</div>
+          </details>
+          <details class="quiz">
+            <summary>A reviewer says "the query is injectable, but we have a WAF, so it's defense in depth." Do you agree?</summary>
+            <div class="answer">No. Defense in depth means <em>independent, individually adequate</em> layers — not a broken layer excused by a second one. A WAF is bypassable and pattern-based; it is a supplement, never a substitute. Parameterize the query, then keep the WAF as an extra layer. A control you would not accept as the only defense should not be counted as a layer.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every access decision fails <strong>closed</strong>: error, unknown, and fallthrough paths deny, not allow.</span></li>
+            <li><span>Authorization uses <strong>allow-lists</strong> (permit known-good), never blocklists (deny known-bad).</span></li>
+            <li><span>No wildcard privileges: no <code>Action: "*"</code>, <code>write-all</code>, superuser DB roles, or containers running as root without justification.</span></li>
+            <li><span>Every server handler re-checks that <em>this</em> user may access <em>this</em> object — client-side checks are not counted as boundaries.</span></li>
+            <li><span>Protected resources go through a single enforcement point with <strong>no path around it</strong> (complete mediation).</span></li>
+            <li><span>Security-relevant defaults ship <strong>closed</strong>: auth required, TLS on, verbose errors off, minimal permissions.</span></li>
+            <li><span>Layered controls are <strong>independent</strong> — no two "layers" share the same helper or single point of failure.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>Controls fail; good design decides <strong>what happens when they do</strong>. Default to deny, and let failures be loud.</li>
+            <li><strong>Least privilege</strong> does not prevent bugs — it caps their blast radius. Scope every process, token, and account to what it actually uses.</li>
+            <li><strong>Defense in depth</strong> means independent, individually adequate layers — never a weak control excused by a stronger one behind it.</li>
+            <li>A control is a boundary only if the attacker <em>must</em> cross it. Client-side checks and skippable middleware are not boundaries.</li>
+            <li>The safest default is the one a hurried developer gets for free: ship <strong>secure by default</strong>.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://cwe.mitre.org/data/definitions/272.html" target="_blank" rel="noopener">CWE-272</a> · <a href="https://cwe.mitre.org/data/definitions/1188.html" target="_blank" rel="noopener">CWE-1188</a> · <a href="https://owasp.org/Top10/A04_2021-Insecure_Design/" target="_blank" rel="noopener">OWASP A04:2021 Insecure Design</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Secure_Product_Design_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Secure Product Design Cheat Sheet</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Software Composition Analysis &amp; Vuln Databases — Sentinel</title>
+  <meta name="description" content="How SCA tools know your dependencies are vulnerable, the databases behind them, and why reachability matters." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23f59e0b' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="sca">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Software Composition Analysis &amp; Vuln Databases</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>Most of your codebase is code you did not write.</strong> Software Composition Analysis (SCA) inventories the open-source packages you pull in and matches them against public vulnerability databases to tell you which ones have known flaws. The mechanism is simpler than it looks — it is a join between "what versions am I using" and "what versions are known bad" — but the value depends entirely on getting both sides of that join right, and on knowing whether the vulnerable code is even reachable from yours.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>An SCA scan is a database lookup, not a code analysis. It has two inputs and does one operation.</p>
+          <p><strong>Input one: your dependency set.</strong> The scanner reads a manifest or, better, a <em>lockfile</em> — <code>package-lock.json</code>, <code>poetry.lock</code>, <code>go.sum</code>, <code>Cargo.lock</code>, <code>pom.xml</code>. A lockfile is the honest source because it pins the exact resolved version of every direct <em>and transitive</em> dependency. The manifest alone often says <code>"^1.2.0"</code>, which is a range, not a fact. Each entry becomes a coordinate: an ecosystem, a package name, and a version — for example <code>npm : lodash : 4.17.15</code>.</p>
+          <p><strong>Input two: an advisory database.</strong> Each advisory says "package X, in versions matching this range, has vulnerability Y." A range looks like <code>&gt;=4.17.0 &lt;4.17.21</code>.</p>
+          <p><strong>The operation: match.</strong> For every dependency coordinate, the scanner asks the database whether that version falls inside any advisory's affected range. If <code>4.17.15</code> is inside <code>&gt;=4.17.0 &lt;4.17.21</code>, it reports a hit. That is the entire core algorithm.</p>
+          <div class="code" data-lang="text">
+            <div class="code-bar"><span class="lang">text</span></div>
+            <pre><code>your lockfile              advisory DB                match?
+npm:lodash:4.17.15    ×    lodash  &gt;=4.17.0 &lt;4.17.21   →  YES  (GHSA-p6mc-m468-83gw)
+npm:express:4.18.2    ×    express &gt;=4.0.0  &lt;4.17.3    →  no   (4.18.2 &gt; range)</code></pre>
+          </div>
+          <p>The hard part is not the comparison — it is that both inputs are messy. Names differ across ecosystems, version schemes vary (semver vs. PEP 440 vs. Maven), and the same flaw may be described by three different databases with three different identifiers. SCA tools spend most of their engineering budget <em>normalizing</em> these two inputs so the join is trustworthy.</p>
+
+          <h3>The databases behind the join</h3>
+          <p>Three databases dominate, and they relate to each other more than they compete.</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Database</th><th>What it is</th><th>Strength</th></tr></thead>
+              <tbody>
+                <tr><td><strong>NVD</strong> (nvd.nist.gov)</td><td>The US government's National Vulnerability Database. Enriches CVE records with CVSS scores and CPE product identifiers.</td><td>Authoritative CVE hub; broad coverage beyond software packages.</td></tr>
+                <tr><td><strong>GHSA</strong> (GitHub Advisory DB)</td><td>GitHub's curated advisories, keyed by <em>package</em> and ecosystem, often mapped to a CVE.</td><td>Precise, package-level affected ranges; fast, human-reviewed.</td></tr>
+                <tr><td><strong>OSV</strong> (osv.dev)</td><td>Google-led open format and aggregator. A machine-readable schema that many sources (including GHSA) export into.</td><td>Distributed, ecosystem-native ranges; built for automation.</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>The key distinction is <strong>how each identifies "affected."</strong> NVD historically leans on <em>CPE</em> strings — coarse product identifiers like <code>cpe:2.3:a:lodash:lodash:*</code> that were designed for enterprise software inventories, not package registries. CPE matching is imprecise: it can miss a package or flag the wrong one. OSV and GHSA instead key on the <em>exact ecosystem coordinate</em> (<code>npm</code>, <code>PyPI</code>, <code>Go</code>, <code>Maven</code>…) with version ranges expressed in that ecosystem's own scheme. That precision is why modern package scanners prefer OSV/GHSA and treat NVD as the CVE-of-record. See <a href="cve-cwe-cvss.html">CVE, CWE &amp; CVSS</a> for how these identifiers fit together.</p>
+          <div class="callout note">
+            <div class="callout-title">A hit is a fact about a version, not about your code</div>
+            SCA proves "you ship a version that appears in an advisory." It does <em>not</em> prove your application calls the vulnerable function. That gap — between <em>present</em> and <em>reachable</em> — is the source of nearly every SCA false positive, and the rest of this lesson is about closing it.
+          </div>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>SCA "code" is mostly the manifests, lockfiles, and CI config that feed the scan. The bug is usually in how you <em>configure the inputs</em>, not in a source file.</p>
+
+          <h3>Scanning the manifest instead of the lockfile</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">ci.yml</span><span class="lang">yaml</span></div>
+              <pre><code># Only package.json is present; no lockfile committed.
+# The scanner sees ranges, not resolved versions.
+- run: |
+    echo '{ "dependencies": { "lodash": "^4.17.0" } }' &gt; package.json
+    osv-scanner --lockfile=package.json   # nothing pinned</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">ci.yml</span><span class="lang">yaml</span></div>
+              <pre><code># Commit the lockfile; scan the resolved graph incl. transitives.
+- run: npm ci                 # installs exactly from package-lock.json
+- run: osv-scanner --lockfile=package-lock.json</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a scan target that is a <em>manifest</em> (<code>package.json</code>, <code>requirements.txt</code> with unpinned ranges) rather than a <em>lockfile</em>. Ranges hide which version actually ships, and they hide transitive dependencies entirely — where most vulnerabilities live. See <a href="transitive-deps.html">Transitive Dependencies</a>.</p></div>
+
+          <h3>A scan that cannot fail the build</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">ci.yml</span><span class="lang">yaml</span></div>
+              <pre><code>- name: Dependency scan
+  run: trivy fs . || true      # swallows the exit code
+  continue-on-error: true      # and CI never goes red</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">ci.yml</span><span class="lang">yaml</span></div>
+              <pre><code>- name: Dependency scan
+  run: trivy fs --exit-code 1 --severity HIGH,CRITICAL .
+  # optional: --ignorefile .trivyignore for triaged, time-boxed waivers</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> <code>|| true</code>, <code>continue-on-error: true</code>, or a missing <code>--exit-code</code>/threshold on a scanner step. A scan whose result is advisory-only trains everyone to ignore it. Fail the build on new HIGH/CRITICAL findings, and route waivers through a reviewed ignore-file, not a silent bypass.</p></div>
+
+          <h3>Suppressing a finding without a reason or an expiry</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">.trivyignore</span><span class="lang">text</span></div>
+              <pre><code># someone added this months ago
+CVE-2021-44228
+CVE-2022-1234
+CVE-2023-9999</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">.trivyignore</span><span class="lang">text</span></div>
+              <pre><code># CVE-2022-1234: vulnerable code path (XML parsing) not reached;
+#   input never untrusted. Reviewed 2026-06-01 by @sec. Expires 2026-09-01.
+CVE-2022-1234</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a suppression list with bare identifiers and no justification, owner, or expiry date. Every waiver is a security decision; an undocumented one is an unreviewed one. <code>CVE-2021-44228</code> (Log4Shell) sitting in an ignore file is the kind of thing you want to notice. See <a href="triage.html">Triage &amp; Prioritization</a>.</p></div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Reviewing SCA is reviewing three things: whether the scan sees the <em>real</em> dependency graph, whether it can <em>fail</em>, and whether suppressions are <em>honest</em>.</p>
+
+          <h4>1. Inventory the inputs and the escape hatches</h4>
+          <p>Find every lockfile (the scan should cover all of them) and every place a scan result is thrown away:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># lockfiles that should ALL be scanned
+rg -n --hidden -g '!node_modules' \
+  '(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|Pipfile\.lock|go\.sum|Cargo\.lock|Gemfile\.lock|pom\.xml|gradle\.lockfile)'
+
+# scan steps that can never fail the build, plus stale suppressions
+rg -n 'continue-on-error:\s*true|\|\|\s*true|--exit-code\s*0|trivyignore|\.osv-scanner\.toml|grype.*fail-on' .github/ ci/ 2>/dev/null</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Scanning a manifest, not a lockfile</td><td><code>--lockfile=requirements.txt</code> with unpinned ranges</td><td class="diff-advanced">Misses transitives + real versions</td></tr>
+                <tr><td>No failure threshold</td><td><code>continue-on-error: true</code>, no <code>--exit-code</code></td><td class="diff-advanced">Findings ignored by design</td></tr>
+                <tr><td>Suppression without justification/expiry</td><td>bare CVE id in <code>.trivyignore</code></td><td class="diff-core">Review each one</td></tr>
+                <tr><td>Reachability-aware pass on a leaf lib</td><td>flagged CVE in code you never call</td><td class="diff-intro">Likely a true false-positive — document it</td></tr>
+                <tr><td>Scanner never updates its DB</td><td>pinned/offline advisory data</td><td class="diff-core">Stale DB = silent misses</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Run a real scanner and read the identifiers</h4>
+          <p>OSV-Scanner reads lockfiles directly and queries the OSV database. This is the canonical package scan:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="file">scan.sh</span><span class="lang">bash</span></div>
+            <pre><code># Scan the whole repo's resolved graph against OSV.
+osv-scanner scan --recursive --format table .
+
+# Fail CI only on serious issues; call-graph analysis for supported
+# ecosystems marks whether the vulnerable symbol is actually reachable.
+osv-scanner scan --recursive --call-analysis=all \
+  --format sarif . &gt; osv.sarif</code></pre>
+          </div>
+          <p>Cross-check identifiers: an OSV record like <code>GHSA-p6mc-m468-83gw</code> usually carries an <code>aliases</code> list mapping it to a <code>CVE-…</code> id. When two tools disagree, comparing the CVE alias and the affected-range in each database tells you which one normalized your package correctly. Dependabot performs the same GHSA-based match automatically on pushed dependencies — see <a href="dependabot.html">Dependabot</a>.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Scan the lockfile, in CI, on every PR.</strong> Commit lockfiles so the scan sees exact, resolved, transitive-inclusive versions. A scan that only runs manually is a scan that runs never.</li>
+            <li><strong>Remediate by upgrading to the fixed version.</strong> The advisory names the first patched version; the fix is almost always "move past the affected range." For deep transitive pins, use an override (<code>overrides</code> in npm, <code>resolutions</code> in yarn, a constraints file in pip) to force the patched version.</li>
+            <li><strong>Use reachability to prioritize, not to dismiss.</strong> Reachability analysis (call-graph / function-level) tells you whether the vulnerable symbol is invoked from your code. Use it to rank what to fix first. A finding you cannot reach today can become reachable after any refactor.</li>
+            <li><strong>Waive with justification, an owner, and an expiry.</strong> Every suppression is a documented, time-boxed decision that a human re-reviews when it lapses. Route them through the scanner's ignore-file, in the repo, in code review.</li>
+            <li><strong>Keep the advisory DB fresh.</strong> New advisories appear daily. A scanner pinned to an old database silently under-reports. Let it update, and re-scan on a schedule, not only on code change — a dependency you did not touch can become vulnerable overnight.</li>
+          </ul>
+          <div class="callout danger">
+            <div class="callout-title">"No reachable finding" is not the same as "no finding"</div>
+            Teams sometimes wire reachability analysis to auto-close anything the call-graph cannot reach. This is dangerous. Reachability is a heuristic: it misses dynamic dispatch, reflection, deserialization gadgets, config-driven code paths, and data-only vulnerabilities (a malicious package version, a regex-DoS reachable via input you overlooked). Use reachability to <em>order</em> the queue, never to <em>silently delete</em> from it. Auto-dismissal turns a prioritization signal into a blind spot.
+          </div>
+          <div class="callout warn">
+            <div class="callout-title">Version bumps can hide behind ranges</div>
+            "Upgrading" a range in the manifest without regenerating the lockfile changes nothing that ships. Always regenerate the lockfile and re-scan to confirm the resolved version actually moved past the affected range.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>Vulnerable and outdated dependencies are OWASP's <a href="https://owasp.org/Top10/A06_2021-Vulnerable_and_Outdated_Components/" target="_blank" rel="noopener"><strong>A06:2021 – Vulnerable and Outdated Components</strong></a>. It is one of the few Top-10 categories with no CVE map of its own, precisely because it is a <em>meta</em>-risk: the danger is inheriting <em>any</em> other weakness class through a package you did not audit. SCA is the primary control for it.</p>
+          <ul>
+            <li><strong>Log4Shell (CVE-2021-44228)</strong> in Apache Log4j was a transitive dependency in a staggering share of Java applications. The lesson was not that the flaw was exotic — it was that most teams could not answer "do we even use Log4j, and where?" without an SCA inventory. SCA turns that from an all-hands fire drill into a query.</li>
+            <li><strong>NVD's coverage lag.</strong> Through 2024 NVD fell badly behind on enriching CVEs with the metadata (CVSS, CPE) that CPE-based scanners rely on. Tools keyed on package-native databases (OSV, GHSA) kept matching correctly while pure-CPE approaches degraded — a concrete argument for ecosystem-precise data over coarse CPE strings.</li>
+            <li><strong>Prevalence.</strong> Industry dependency audits routinely find that the large majority of a typical application's code — and of its known vulnerabilities — lives in transitive dependencies no developer chose directly. You cannot fix what you have not inventoried.</li>
+          </ul>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>Why do OSV and GHSA tend to produce more precise matches than a CPE-based NVD lookup?</summary>
+            <div class="answer">OSV and GHSA key their advisories on the exact ecosystem coordinate — <code>npm : lodash</code>, <code>PyPI : requests</code> — with version ranges in that ecosystem's own scheme. CPE strings were designed as coarse product identifiers for enterprise inventory, so mapping a registry package to a CPE is lossy: it can miss the package entirely or match an unrelated product. Package-native data makes the version-in-range join reliable.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your scanner reports zero findings, but a teammate on the same repo saw a critical CVE last week. What are the likely causes?</summary>
+            <div class="answer">Most likely: the scan is reading a manifest instead of the lockfile (so transitives are invisible), the advisory database is stale/pinned, the finding is suppressed in an ignore-file, or the scan step swallows its exit code and never surfaces results. Check the scan target, the DB freshness, the suppression files, and whether the step can actually fail.</div>
+          </details>
+          <details class="quiz">
+            <summary>Reachability analysis says the vulnerable function is not called. Is it safe to auto-close the finding?</summary>
+            <div class="answer">No — not automatically. Use reachability to prioritize, not to delete. Call-graph analysis misses dynamic dispatch, reflection, deserialization gadgets, and config-driven paths, and it says nothing about data-only risks like a malicious package version or input-reachable regex DoS. Down-rank it, document why, set an expiry, and re-evaluate — but keep it visible.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why does committing a lockfile matter so much for SCA quality?</summary>
+            <div class="answer">A manifest often specifies ranges (<code>^1.2.0</code>) and lists only direct dependencies. A lockfile pins the exact resolved version of every direct <em>and transitive</em> package. SCA matches versions against advisory ranges, so without pinned, complete versions the join is guessing — and most real vulnerabilities live in the transitive dependencies a manifest never shows.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>A lockfile is committed for every ecosystem, and the SCA scan targets the lockfile (not an unpinned manifest).</span></li>
+            <li><span>The scan runs in CI on every PR and can actually fail the build on new HIGH/CRITICAL findings (a real <code>--exit-code</code>/threshold, no <code>|| true</code> or <code>continue-on-error</code>).</span></li>
+            <li><span>Transitive dependencies are in scope, not just direct ones.</span></li>
+            <li><span>The advisory database is kept current, and a scheduled re-scan runs even when code has not changed.</span></li>
+            <li><span>Every suppression/ignore entry has a justification, an owner, and an expiry date, and is reviewed in code review.</span></li>
+            <li><span>Reachability results are used to prioritize, never to auto-dismiss findings.</span></li>
+            <li><span>Remediation moves the <em>resolved</em> version past the affected range (lockfile regenerated and re-scanned to confirm).</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>SCA is a join: <strong>your resolved dependency versions</strong> matched against <strong>advisory version ranges</strong>. Get both inputs right and the rest follows.</li>
+            <li>Scan the <strong>lockfile</strong>, in <strong>CI</strong>, where it can <strong>fail the build</strong> — transitive dependencies are where the vulnerabilities hide.</li>
+            <li><strong>OSV and GHSA</strong> match on package-native coordinates and ranges; <strong>NVD</strong> is the CVE hub but its CPE matching is coarser.</li>
+            <li>A hit means a vulnerable version is <em>present</em>, not that it is <em>reachable</em>. Use reachability to <strong>prioritize</strong>, never to silently close.</li>
+            <li>Every waiver is a <strong>documented, time-boxed decision</strong> — bare suppressions are how Log4Shell hides in plain sight.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://owasp.org/Top10/A06_2021-Vulnerable_and_Outdated_Components/" target="_blank" rel="noopener">OWASP A06:2021</a> · <a href="https://osv.dev/" target="_blank" rel="noopener">OSV.dev</a> · <a href="https://github.com/advisories" target="_blank" rel="noopener">GitHub Advisory Database</a> · <a href="https://nvd.nist.gov/" target="_blank" rel="noopener">NVD</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Vulnerable_Dependency_Management_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Vulnerable Dependency Management Cheat Sheet</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>

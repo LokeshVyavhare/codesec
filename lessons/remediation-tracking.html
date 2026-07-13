@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Risk Acceptance, Tracking &amp; Security Regression Tests — Sentinel</title>
+  <meta name="description" content="Closing the loop: tracking remediation to closure, accepting residual risk on purpose, and preventing regressions with tests." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%2334d399' d='M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="../assets/theme.css" />
+</head>
+<body data-page="lesson" data-lesson="remediation-tracking">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header id="appbar"></header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Course navigation"></aside>
+
+    <main id="main" class="doc">
+      <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+      <div class="doc-head">
+        <h1>Risk Acceptance, Tracking &amp; Security Regression Tests</h1>
+        <div id="lesson-meta"></div>
+      </div>
+
+      <article class="prose">
+        <section id="tldr">
+          <p class="lead"><strong>A finding you don't track is a finding you didn't fix.</strong> Writing the report is the middle of the job, not the end. Every issue needs a decision — fix it, accept it, or defer it — an owner, a deadline, and proof it actually closed. And every real bug you fix needs a test that fails on the old code, so the same hole can't quietly reopen six months later. This lesson closes the loop.</p>
+        </section>
+
+        <section id="how-it-works">
+          <h2>How it works</h2>
+          <p>Security review produces findings. Findings are worthless as a PDF that nobody opens. The value is realized only when each finding reaches one of exactly three terminal states, on purpose, with a name attached:</p>
+          <ul>
+            <li><strong>Fixed</strong> — the code changed, and someone <em>verified</em> the change removes the weakness.</li>
+            <li><strong>Risk accepted</strong> — a person with the authority to own the consequences decided, in writing, not to fix it (for now), and said why.</li>
+            <li><strong>False positive</strong> — the finding was wrong; recorded so it isn't re-reported next quarter.</li>
+          </ul>
+          <p>"We'll get to it" is not a state. An untracked finding decays into a breach the moment the person who remembered it leaves the team. The mechanism you are building is a <strong>ledger</strong>: every finding has an id, a severity, an owner, a due date driven by an <abbr title="Service Level Agreement">SLA</abbr>, a current status, and a link to the evidence that closed it.</p>
+          <div class="callout note">
+            <div class="callout-title">Severity should drive a clock</div>
+            An SLA turns severity into a deadline. A typical policy: Critical fixed in 7 days, High in 30, Medium in 90, Low in 180. The number matters less than the fact that a Critical which is 45 days old becomes <em>visible</em> and <em>escalates on its own</em>, instead of sitting silently in a backlog.
+          </div>
+          <p>Risk acceptance is the honest counterpart to fixing. Sometimes the fix costs more than the risk, or the vulnerable path is unreachable in your deployment, or a dependency has no patch yet. Accepting that risk is legitimate — <em>if</em> it is a deliberate, documented, time-boxed decision by someone accountable, not a silent shrug. The difference between "risk accepted" and "forgotten" is a paper trail.</p>
+        </section>
+
+        <section id="lab">
+          <h2>In code: vulnerable → fixed</h2>
+          <p>Process bugs live in code and config too. Here the "vulnerability" is a broken feedback loop — a suppression with no justification, a fix with no test, a finding with no owner. Train your eye on the shape.</p>
+
+          <h3>A suppression that hides the finding forever</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">report.py</span><span class="lang">python</span></div>
+              <pre><code>def build_query(sort):
+    # silence the scanner and move on
+    q = f"SELECT * FROM t ORDER BY {sort}"  # nosec
+    return db.execute(q)</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">report.py</span><span class="lang">python</span></div>
+              <pre><code>ALLOWED = {"date": "created_at", "name": "full_name"}
+
+def build_query(sort):
+    col = ALLOWED.get(sort)
+    if col is None:
+        raise ValueError("bad sort")
+    return db.execute(f"SELECT * FROM t ORDER BY {col}")</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a bare <code># nosec</code> / <code># nosemgrep</code> / <code>eslint-disable</code> / <code>@SuppressWarnings</code> with no ticket, no reason, no expiry. A suppression is a <em>risk-acceptance decision written in code</em> — it must carry the same paperwork. Naked suppressions are how a scanner reports "0 findings" over a real bug.</div>
+
+          <h3>When a suppression is legitimate, annotate it</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">upload.js</span><span class="lang">javascript</span></div>
+              <pre><code>// eslint-disable-next-line security/detect-non-literal-fs-filename
+fs.readFile(path, cb);</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">upload.js</span><span class="lang">javascript</span></div>
+              <pre><code>// Risk accepted: SEC-1421. `path` is validated by isInsideBase()
+// on line 12; traversal is not reachable here.
+// Owner: a.rivera  Reviewed: 2026-06-01  Re-review: 2026-12-01
+// eslint-disable-next-line security/detect-non-literal-fs-filename
+fs.readFile(path, cb);</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a disable comment with no adjacent <em>why</em>. The fixed form names a ticket, the compensating control, the owner, and a re-review date. In review, reject any suppression you couldn't defend to an auditor.</div>
+
+          <h3>A security fix with no regression test</h3>
+          <div class="lab">
+            <div class="code lab-bad">
+              <div class="code-bar"><span class="lab-label">✗ Vulnerable</span><span class="file">test_auth.py</span><span class="lang">python</span></div>
+              <pre><code># Fixed the auth bypass in review of PR #204.
+# (No test added — the next refactor can silently reopen it.)
+
+def test_login_ok():
+    assert login("alice", "correct-pw").ok</code></pre>
+            </div>
+            <div class="code lab-good">
+              <div class="code-bar"><span class="lab-label">✓ Fixed</span><span class="file">test_auth.py</span><span class="lang">python</span></div>
+              <pre><code>def test_login_ok():
+    assert login("alice", "correct-pw").ok
+
+def test_login_rejects_operator_injection():
+    # Regression for SEC-1188: {"$ne": null} must NOT authenticate.
+    res = login("alice", {"$ne": None})
+    assert res.ok is False</code></pre>
+            </div>
+          </div>
+          <div class="tell"><b>The tell:</b> a PR that changes security-relevant code but touches no test file. A fix without a failing-then-passing test is a fix on trust. Write the test so it <em>fails on the pre-fix code</em> — that's what proves it guards the right thing. See <a href="testing-landscape.html">the testing landscape</a>.</div>
+        </section>
+
+        <section id="finding">
+          <h2>Finding it in a source review</h2>
+          <p>Two hunts here: find <strong>un-justified suppressions</strong> (silent risk acceptance) and find <strong>security fixes shipped without a regression test</strong>.</p>
+
+          <h4>1. Inventory every suppression</h4>
+          <p>Suppressions are the sinks of a broken remediation process. Enumerate them, then read each one for a justification:</p>
+          <div class="code" data-lang="bash">
+            <div class="code-bar"><span class="lang">bash</span></div>
+            <pre><code># every scanner/linter suppression across the tree
+rg -n "nosec|nosemgrep|eslint-disable|@SuppressWarnings|# noqa|# type: ignore|pragma: allowlist" \
+  --type-add 'code:*.{py,js,ts,java,go,rb,php}' -tcode</code></pre>
+          </div>
+
+          <h4>2. Flag the dangerous shapes</h4>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Shape</th><th>Example</th><th>Verdict</th></tr></thead>
+              <tbody>
+                <tr><td>Bare suppression</td><td><code># nosec</code> alone on a line</td><td class="diff-advanced">Silent risk acceptance — reject</td></tr>
+                <tr><td>Blanket file/repo ignore</td><td><code>nosemgrep</code> in a top-level config, whole rule off</td><td class="diff-advanced">Hides future bugs too</td></tr>
+                <tr><td>Suppression + ticket + expiry</td><td>reason, owner, re-review date</td><td class="diff-intro">Defensible</td></tr>
+                <tr><td>Security fix, no test diff</td><td>auth/crypto/query change, no <code>*_test</code> touched</td><td class="diff-core">Ask for a regression test</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>3. Encode the policy as a Semgrep rule</h4>
+          <p>Make "no naked suppressions" a rule that fires on every PR. This flags a Python <code># nosec</code> that has no ticket reference on the line:</p>
+          <div class="code" data-lang="yaml">
+            <div class="code-bar"><span class="file">no-bare-suppression.yml</span><span class="lang">yaml</span></div>
+            <pre><code>rules:
+  - id: bare-security-suppression
+    languages: [python]
+    severity: WARNING
+    message: &gt;
+      Security suppression without a tracked justification. Add a
+      ticket id (e.g. SEC-1234), an owner, and a re-review date.
+    patterns:
+      - pattern-regex: '#\s*nosec(?!.*SEC-\d+)'</code></pre>
+          </div>
+          <p>Pair it with a CI gate: fail the job when a diff changes files under <code>auth/</code> or <code>crypto/</code> but adds no lines to any <code>*_test.*</code> file. That single check converts "please remember to test the fix" into policy. See <a href="shift-left.html">shifting left</a> for wiring these into the pipeline.</p>
+        </section>
+
+        <section id="fixing">
+          <h2>Fixing it</h2>
+          <ul>
+            <li><strong>Give every finding a ledger row.</strong> Id, severity, owner, SLA due date, status, and a link to the fixing PR or the acceptance record. An issue tracker with a security label works fine — the tool matters far less than the discipline. Findings that only live in a report are already lost.</li>
+            <li><strong>Make risk acceptance a first-class artifact.</strong> A real acceptance names the residual risk, the compensating controls, the accepting owner, and an <em>expiry date</em> that forces re-review. Store it as versioned data next to the code, not in a chat message.</li>
+            <li><strong>Verify closure — don't take "done" on trust.</strong> Re-run the exploit, re-run the scanner, or read the diff. "Marked resolved" and "actually fixed" are different claims. This links back to <a href="writing-findings.html">writing good findings</a>: a finding with clear reproduction steps is a finding you can verify closed.</li>
+            <li><strong>Every fixed bug gets a regression test.</strong> The test should reproduce the original attack and fail on the pre-fix code. That is what stops the bug from silently returning during a later refactor.</li>
+          </ul>
+          <div class="callout tip">
+            <div class="callout-title">Expiry beats memory</div>
+            The single highest-leverage field on a risk-acceptance record is the re-review date. Environments change: the "unreachable" path gets a new caller, the un-patched dependency ships a patch. An acceptance that never expires is indistinguishable from an ignored finding.
+          </div>
+          <div class="callout danger">
+            <div class="callout-title">"We closed the ticket" is not verification</div>
+            Closing a tracker ticket, muting a scanner alert, or merging a PR titled <code>fix: SEC-1188</code> proves that <em>someone intended</em> to fix it — not that the weakness is gone. Broken "fixes" are common: the patch guards one entry point while another still reaches the sink, or the fix is correct but a follow-up refactor reverts it because no test locked it in. Verify against the original reproduction, then add the test that keeps it verified.
+          </div>
+        </section>
+
+        <section id="real-world">
+          <h2>Real-world</h2>
+          <p>This lesson maps to <strong>process</strong>, not a single CWE — but process failure is repeatedly the root cause behind catalogued breaches. The pattern is almost always the same: the vulnerability was <em>known</em> and simply never tracked to closure.</p>
+          <ul>
+            <li>The 2017 <strong>Equifax</strong> breach exposed data on roughly 147 million people. The entry point was a critical, <em>publicly disclosed and patched</em> Apache Struts vulnerability (CVE-2017-5638). The patch existed; the organization's process failed to track the vulnerable system to remediation, and it stayed exposed for months. It is the canonical example of a tracking failure, not a novel exploit.</li>
+            <li>Industry vulnerability-management reports consistently show <strong>mean time to remediate</strong> stretching into many weeks or months for high-severity issues — the window in which known bugs are exploited. The gap between "found" and "fixed" is where most damage happens, and it is a tracking problem.</li>
+            <li>Regression is real: bugs fixed once and reintroduced later are common enough that "add a test that reproduces the bug" is standard practice in mature security programs precisely because human memory does not scale across refactors and team turnover.</li>
+          </ul>
+          <p>For structured guidance, NIST SP 800-40 (patch and vulnerability management) and the OWASP <a href="https://owasp.org/www-project-vulnerability-management-guide/" target="_blank" rel="noopener">Vulnerability Management Guide</a> both formalize the find → track → remediate → verify loop this lesson teaches.</p>
+        </section>
+
+        <section id="quiz">
+          <h2>Self-check</h2>
+          <details class="quiz">
+            <summary>A developer closes a security ticket and says the bug is fixed. Why isn't that enough to mark the finding resolved?</summary>
+            <div class="answer">Closing a ticket records <em>intent</em>, not <em>outcome</em>. The fix may guard one path while another still reaches the sink, or it may be correct but incomplete, or a later change may have reverted it. Resolution requires verification: re-run the original reproduction, re-scan, or read the diff against the finding. Trust the evidence, not the status field.</div>
+          </details>
+          <details class="quiz">
+            <summary>Your scanner shows zero findings on a file, but you know a real bug lives there. What should you check first?</summary>
+            <div class="answer">Look for a suppression — a <code># nosec</code>, <code>nosemgrep</code>, <code>eslint-disable</code>, or a rule disabled in config. Suppressions are risk-acceptance decisions written in code. A legitimate one carries a ticket, a reason, an owner, and a re-review date; a bare one is a silently accepted (or hidden) vulnerability.</div>
+          </details>
+          <details class="quiz">
+            <summary>Why must a regression test for a security fix fail on the <em>pre-fix</em> code?</summary>
+            <div class="answer">If the test passes on the old, vulnerable code, it isn't actually exercising the weakness — it proves nothing. A test that fails before the fix and passes after it demonstrates that it guards the specific behavior you changed. That is what prevents a future refactor from silently reopening the hole.</div>
+          </details>
+          <details class="quiz">
+            <summary>What single field turns a risk acceptance from "documented" into "safe over time"?</summary>
+            <div class="answer">An expiry / re-review date. Environments change — an "unreachable" path gains a caller, an unpatched dependency ships a patch. Without a forced re-review, an acceptance is indistinguishable from a forgotten finding.</div>
+          </details>
+        </section>
+
+        <section id="checklist">
+          <h2>Review checklist</h2>
+          <ul class="checklist interactive" data-checklist>
+            <li><span>Every finding has a ledger row: id, severity, owner, SLA due date, status, and a link to its fixing PR or acceptance record.</span></li>
+            <li><span>Severity drives a deadline; overdue high-severity items escalate automatically rather than sitting silently in a backlog.</span></li>
+            <li><span>Every scanner/linter suppression (<code>nosec</code>, <code>nosemgrep</code>, <code>eslint-disable</code>, <code>@SuppressWarnings</code>) carries a ticket, a reason, an owner, and a re-review date.</span></li>
+            <li><span>No blanket, whole-rule or whole-repo suppressions that would also hide future bugs.</span></li>
+            <li><span>Each risk acceptance names the residual risk, compensating control, accountable owner, and an expiry date.</span></li>
+            <li><span>Every security fix ships with a regression test that fails on the pre-fix code and passes after.</span></li>
+            <li><span>Closed findings were verified against the original reproduction — not just marked resolved.</span></li>
+          </ul>
+        </section>
+
+        <section id="takeaways">
+          <h2>Key takeaways</h2>
+          <ul>
+            <li>A finding has exactly three honest end-states: <strong>fixed and verified</strong>, <strong>risk accepted in writing</strong>, or <strong>false positive</strong>. "Later" is not one of them.</li>
+            <li>Track every finding with an owner, an SLA-driven deadline, and evidence of closure — the ledger, not the report, is where remediation happens.</li>
+            <li>Suppressions are risk-acceptance decisions in code; demand the same paperwork, and reject the naked ones.</li>
+            <li>Verify closure against the original reproduction, and lock it in with a regression test that fails on the old code.</li>
+            <li>Most famous breaches were <strong>known bugs that weren't tracked to closure</strong> — this loop is the fix for that failure mode.</li>
+          </ul>
+          <p class="dim">Further reading: <a href="https://owasp.org/www-project-vulnerability-management-guide/" target="_blank" rel="noopener">OWASP Vulnerability Management Guide</a> · <a href="https://csrc.nist.gov/pubs/sp/800/40/r4/final" target="_blank" rel="noopener">NIST SP 800-40r4 (Patch Management)</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Vulnerability_Disclosure_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Vulnerability Disclosure Cheat Sheet</a></p>
+        </section>
+      </article>
+
+      <div id="complete-bar"></div>
+      <div id="pager"></div>
+      <div id="related"></div>
+    </main>
+
+    <nav id="toc" class="toc" aria-label="On this page"></nav>
+  </div>
+
+  <script src="../assets/curriculum.js"></script>
+  <script src="../assets/search-index.js" onerror="this.dataset.missing=1"></script>
+  <script src="../assets/app.js"></script>
+</body>
+</html>
